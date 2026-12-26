@@ -42,7 +42,8 @@ Separate calls can observe different committed revisions. Search ranking,
 embeddings, and direct filesystem reads are outside this snapshot guarantee.
 
 Search reports `projection_pending` while visible canonical revisions still
-need a derived-text rebuild, including when other pages already produce hits.
+need a derived-text rebuild, including when other pages already produce hits
+(a page migration 153 left serving its pre-upgrade index does not count).
 The resident owner rebuilds queued Markdown and code using revision-checked
 snapshots. `gbrain reindex-code --force --no-embed` repairs code metadata through
 that owner without changing canonical files or revisions. Exact compatible
@@ -188,7 +189,7 @@ outcomes and reasons, never values), and `classified` counts the batch:
 
 | Classification | Meaning | Next step |
 | --- | --- | --- |
-| `structurally_additive` | Only additive metadata changed: a `contacts` list with entries appended after every stored entry (order and repeats kept), an activity date that moved forward (`updated`, `last_*`, `*_last_used`), or a field present on one side only. | Preview with `--auto-additive`, then apply. |
+| `structurally_additive` | Only additive metadata changed: a `contacts` list with entries appended after every stored entry (order and repeats kept) or whose stored rows changed only by an activity date moving forward (a row's `last_used`), an activity date that moved forward (`updated`, `last_*`, `*_last_used`), or a field present on one side only. | Preview with `--auto-additive`, then apply. |
 | `additive_with_suggestions` | The above, plus body or timeline lines inserted without changing or removing any stored line. | Read the inserted lines, then preview with `--auto-additive --accept-suggested`. |
 | `review_required` | Stored text changed or was removed; or a policy, privacy, title, type, tag, alias or fence change; or a date that moved backward, changed format or is in the future. | Resolve manually as above, after asking the user. |
 | `formatting_only` | The parsed content already agrees. | Preview; the result is the database content. |
@@ -226,9 +227,14 @@ another model call. Not every legacy maintenance writer runs on the managed path
 
 ### Lint repairs waiting on a managed brain
 
-The maintenance cycle's lint phase repairs fixable page problems (an LLM
-preamble, a wrapping code fence, a missing `created` date) through the
-coordinator, the same guarded write `put_page` uses. Lint reads each page's
+The maintenance cycle's lint phase unwraps a page that is wrapped whole in a
+Markdown code fence, through the coordinator, the same guarded write `put_page`
+uses. It names every note it changed in `details.changed` and on stderr
+(`[lint] changed <file>`). A first line that opens like an assistant's reply
+("Of course. Here is the page.") is only reported: the phase leaves it as
+written, because it may be the note's own text, and lists the note in
+`details.first_lines_left` (up to 50). Remove that line yourself if it is one.
+Lint reads each page's
 revision before the file bytes it repairs, checks those bytes against that
 revision with the coordinator's own comparison (formatting differences do not
 count), and submits against it. A file that disagrees with its database copy is
@@ -252,6 +258,7 @@ own `fix` and a link to this section:
 ```json
 {
   "issues": 4, "fixed": 2, "fix_pending": 1, "lint_fix": true, "write_path": "coordinator",
+  "changed": ["notes/meeting-example.md", "notes/plan-example.md"],
   "pending": [{
     "file": "people/alice-example.md", "rule": "managed-write-pending", "fixable": false,
     "code": "managed_write_pending", "reason": "file_database_drift",
@@ -262,7 +269,7 @@ own `fix` and a link to this section:
 
 | `reason` | Cause | Next step |
 | --- | --- | --- |
-| `file_database_drift` | The file was edited outside a coordinated write, or it is older than the database copy. | Run the `fix` (a reconcile preview), then resolve and apply it as described in [Repair a file/database disagreement](#repair-a-filedatabase-disagreement). |
+| `file_database_drift` | The file was edited outside a coordinated write, or it is older than the database copy. | Run the `fix` (a reconcile preview), then resolve and apply it as described in [Repair a file/database disagreement](#repair-a-filedatabase-disagreement). A source with `persistence.adopt_local_edits.source.<id>` on adopts a one-sided edit for `remember`, `capture`, `add_timeline_entry` and `append_page` instead ([file_database_drift](write-refusals.md#file_database_drift)). |
 | `held_file` | Sync holds the file because it cannot import it. | Run the hold repair in `fix` (for example `gbrain repair frontmatter --source workspace`), as in [held files](repair.md#held-files). |
 | `canonical_file_missing` | The file was removed while lint ran. | Recover the file or import the deletion; reconciliation does not restore missing files. |
 | `revision_changed` | Another write published the page while lint ran. | Nothing; the next cycle lints the current revision. `fix` reads the page as it is now. |
@@ -354,15 +361,17 @@ its chunks are built after commit; see
 
 Nonterminal receipts may include a validated `diagnostic` with `age_ms`,
 `assessment` (`pending`, `blocked`, or `stalled`), a closed `reason`, and
-`next_action` (`poll` or `inspect_owner`). An optional `observed_at` is the
-observation time, not the last useful progress time. Older servers may omit
+`next_action` (`poll` or `inspect_owner`). An optional `owner` block (`last_active`)
+appears when the worktree's owner host runs no consumer and has been quiet past
+the stale window ([stale owner](troubleshooting.md#owner-host-stale)). An optional
+`observed_at` is the observation time, not the last useful progress time. Older servers may omit
 diagnostics. A fallback without fresh dependency evidence omits the observation
 timestamp; it does not claim that a cached row is current.
 
 | Observation | Recommended polling |
 | --- | ---: |
-| No known blocker, younger than 30 seconds | 1 second |
-| No known blocker, 30 seconds to under 2 minutes | 5 seconds |
+| No known blocker or unreleased refresh wait, younger than 30 seconds | 1 second |
+| No known blocker or unreleased refresh wait, 30 seconds to under 2 minutes | 5 seconds |
 | Ordinary contention or an earlier write | 5 seconds |
 | At least 2 minutes old, or an operator-required blocker | 30 seconds; inspect the existing owner |
 
@@ -372,6 +381,18 @@ Request age starts at durable acceptance; lease renewals do not reset it.
 `cause_unknown` is an honest lack of evidence. `waiting_on_earlier_write` never
 identifies another caller's request. Recovery, owner binding, native capability
 and pool-capacity reasons can require inspection without granting repair authority.
+
+For a `queued` receipt with `deferred.refresh_id`, poll the original request.
+When the linked refresh can be read, `deferred.refresh_state` shows its phase
+(`draining`, `fenced`, `merged`, `syncing`, `recovery_required`, `completed`,
+or `aborted`) and `deferred.refresh_released` says whether that barrier has
+lifted.
+`deferred.refresh_resumed: true` means a resume attempt was recorded, even
+if the phase stayed `syncing`. It does not guarantee success. An
+unreleased refresh can report `blocked` / `writer_busy` even after two minutes.
+That means the worktree is reserved, not that the process is alive. Compare
+phases across polls; an unchanged phase alone does not prove a stall. Release
+is not a commit, and missing refresh details do not prove release.
 
 **Say to your agent:** *“Keep the original request ID. Tell me whether this write
 is committed or needs the existing owner's inspection; don't submit a duplicate.”*
@@ -383,7 +404,8 @@ arguments with that UUID. When `next_action` is `inspect_owner`, ask the operato
 to inspect first instead of repeatedly submitting mutations.
 
 `write_pending` means accepted work remains outstanding; the CLI exits 10 for it
-(0 with `--accept-pending`) and waits 30 s by default (`--wait <seconds>`,
+(0 with `--accept-pending`, except for a receipt whose `diagnostic.owner` names a stale
+owner) and waits 30 s by default (`--wait <seconds>`,
 `GBRAIN_WRITE_WAIT_MS`, `persistence.write_wait_ms`); see
 [CLI exit status for writes](../protocol/MEMORY_VERBS_v1.md#cli-exit-status-for-writes).
 The admin health indicators count it as `accepted_pending`, outside the error
@@ -492,7 +514,10 @@ punctuation and whitespace into token boundaries. The database shortlists
 candidate pages and chunks that contain every token, and discovery streams the
 shortlist in batches of 128 and verifies each row exactly. A subject-scoped withdrawal reads
 only that entity's page plus the provenance of that entity's matching facts;
-a subjectless (`*`) withdrawal shortlists across the source. Recorded
+a subjectless (`*`) withdrawal shortlists across the source. It reads only the
+pages that hold a facts fence (`idx_pages_facts_fence`) and, in a source of more
+than 20,000 chunks, only the chunks that hold a table row or open like the claim
+(`idx_content_chunks_claim_key`). Recorded
 provenance uses the fact fingerprint index.
 
 The limits are 256 affected pages in a target manifest no larger than 1 MiB, a
@@ -503,12 +528,27 @@ on providers. `withdrawal_capacity` or `withdrawal_provenance` refuses the
 attempt before ledger, expiry, revision or chunk changes. Matching malformed
 fences need canonical repair.
 
+A facts fence that crosses a forced segment cut is verified in bounded batches
+of at most 16,384 rows (and 8 MiB of serialized rows) per lookup up to the
+24 MiB withdrawal fence read bound, so single fences over 16,384 rows no longer
+refuse `split_fence_rows` or require splitting. The batched lookups stay
+subject to the 10-second scan budget alongside that 24 MiB read bound, so a
+fence within both still refuses `withdrawal_capacity` when its lookups outlast
+the budget. Each page section holds at most
+one facts fence, and segmented derived passes (such as `extract_facts`) still
+enforce an 8 MiB single-block bound; keep a page's single facts fence under
+8 MiB by copying older or archival facts onto a separate page and verifying
+them there before removing them from the original page, rather than opening a
+second facts fence on the same page.
+
 When the claim itself is carried by more than 256 pages, the refusal names the
 matched count and up to 20 matched pages. Reduce the matched set, then retry:
 forget the entity-scoped copies of the fact first (each withdrawal changes only
 its own entity's pages), or edit the claim out of pages that should not carry
-it. Time-budget refusals on a common claim need host-operator investigation,
-not an unchanged retry, source deletion or a forced cursor reset. There is no
+it. A refusal that names a time limit leaves the fact active: retry when the
+database is less busy. Do not save the text on another page to forget it there:
+people who cannot read it now could read it on that page. Never delete the source or
+force a cursor reset. There is no
 override that trades away complete discovery.
 
 Queued legacy `source_scan` effects upgrade through the same discovery, keyed
@@ -571,17 +611,21 @@ page revision and current writer grant. Confined writers, unchanged pages,
 disabled extraction, dream-generated content and pages whose frontmatter sets
 `facts_backstop: false` (`skipped: "opted_out"`, #6232) do not enqueue work.
 Removing that line queues extraction again, even with an unchanged body.
-Extraction reads only `compiled_truth`, so a write that leaves it unchanged on
-a live page that was already eligible records
-`facts_backstop: { skipped: "body_unchanged" }` and queues nothing. Title,
-tag, frontmatter and timeline edits fall in this case, as does
-`gbrain repair timeline` writing back rows the database already holds. If an
-extraction of that page is still pending (its effect not yet handed off, or
-its job not yet finished), the write queues anyway, because its new revision
-supersedes the pending one. A page that becomes eligible, or a deleted page
-written again, is extracted even with the same body. A body-preserving write
-does not extract an eligible page that was never extracted; its facts are
-extracted when the body next changes. For conversation-shaped pages
+Extraction reads only `compiled_truth`, so a write that leaves extractable
+content unchanged on a live, already-covered page records
+`facts_backstop: { skipped: "body_unchanged" }` and queues nothing. Durable
+coverage in `page_extraction_state` tracks covered revisions and extractable
+content hashes across queue wipes and non-body revision advances (title, tag,
+frontmatter, timeline, and managed fence writes), rather than relying solely on
+pending effects or completed jobs. If a page's durable coverage is currently
+held (`budget_exhausted` or `ambiguous_held`) at the same extractable content
+and policy, repeating the write records `facts_backstop: { skipped: "held" }`
+and waits for operator inspection or `gbrain jobs retry <id>` instead of
+re-spending. If an extraction of that page is still pending, the write advances
+or queues coverage for the new revision. A page that becomes eligible, or a
+deleted page written again, is extracted even with the same body. A
+body-preserving write does not extract an eligible page that was never
+extracted; its facts are extracted when the body next changes. For conversation-shaped pages
 (`conversation`, `meeting`, `slack`, `email`, `imessage`), `gbrain
 extract-conversation-facts --dry-run` previews a backfill without model calls,
 and `--max-cost-usd` caps its spend.
@@ -821,7 +865,16 @@ candidate checkout; exclude GBrain ownership metadata when copying a candidate.
 A managed reclone reserves the configured recovery capacity before cloning and
 checks the full staged manifest before replacing the directory. If the old
 checkout is missing, its last verified manifest must still match the logical
-source; a stale remote is never accepted as recovery. Incomplete directory
+source; a stale remote is never accepted as recovery. A reclone deletes the old
+checkout, so it refuses and names what only that checkout has: files that aren't
+in Git, staged content, stashes, branches and tags the remote doesn't have, and
+linked working copies. If there are other branches or tags, it asks the remote.
+It checks again right before the swap and before it deletes a folder. Files Git
+ignores, such as `.env`, are deleted without a question; copy them first. So are
+commits that only `git reflog` still shows, and commits of the checked-out branch
+when its files are the same as the remote's. Don't save into the checkout while
+the command runs: a file saved in the instant of the deletion is lost.
+Incomplete directory
 replacement blocks that root until its recorded recovery finishes. Neither
 recovery nor lifecycle administration reverses a committed fact withdrawal.
 
@@ -857,14 +910,18 @@ automatic expiry walker still coordinates each expired source separately.
 from a pending or uncertain administrative result and repeat the same command,
 arguments, and `--request-id` after recovery.
 
-Default admission limits are enforced atomically:
+Default admission limits are enforced atomically. The two cumulative ones,
+lifetime request IDs and terminal receipt bytes, are opt-in: gbrain's own
+receipt bookkeeping never refuses, pauses or throttles a write unless the
+operator sets one ([receipt housekeeping](#receipt-housekeeping) keeps the
+storage in check instead).
 
 | Reservation | Per principal | Per brain |
 | --- | ---: | ---: |
 | Outstanding requests | 100 | 1,000 |
-| Queued intent bytes | 32 MiB | 256 MiB |
-| Lifetime request IDs | 2,000,000 | 8,000,000 |
-| Terminal receipt reservation | 16 GiB | 64 GiB |
+| Queued intent bytes | 64 MiB | 256 MiB |
+| Lifetime request IDs | no cap unless set | no cap unless set |
+| Terminal receipt reservation | no cap unless set | no cap unless set |
 | Recovery bytes | — | 1 GiB, also 256 MiB per worktree (with `pages.segmented_storage on`: twice `pages.max_bytes` plus 2 MiB, at least 256 MiB) |
 
 Completion space is reserved at admission. Beforeimage/recovery bytes are
@@ -873,7 +930,11 @@ work; it does not discard an accepted request to make room. Terminal diagnostic
 compaction has a default eligibility threshold of 30 days and preserves replay IDs, digests, terminal
 outcomes, and frozen memory-verb result fields. Pending/recovering requests are
 not evicted, and receipts with unfinished effects stay retained without
-blocking compaction of later receipts. Lifetime IDs and replay protection are
+blocking compaction of later receipts. A caller's refused write that
+`gbrain repair failed-writes` could still replay (a writer-guard or
+`source_changed` refusal of a `put_page`, `add_timeline_entry` or
+`remember` that no later request wrote, removed or repeated) keeps its intent
+at any age; `gbrain repair receipt-compaction --include-failures` drops it explicitly. Lifetime IDs and replay protection are
 not silently reset.
 
 Each admission reserves at least 16 KiB of receipt bytes. When the request
@@ -882,9 +943,10 @@ the same statement to what the receipt keeps (its intent, authority, outcome,
 error, effects and 4 KiB of slack), so a `remember`, a maintenance write or a
 conflict gives most of its 16 KiB back at once; a page write whose embedding or
 Git effect is still queued keeps its reservation until compaction. A compacted
-receipt keeps about 4 KiB. The cumulative defaults cover one principal
-admitting 5,000 writes a day for at least a year ([growth model](#growth-model)).
-Every limit and the retention window are brain-wide database settings:
+receipt keeps about 4 KiB. A cap you set on lifetime IDs or receipt bytes
+refuses at the cap and pauses background producers at 80% of it; the
+[growth model](#growth-model) sizes one. Every limit and the retention window
+are brain-wide database settings:
 
 ```bash
 gbrain config set persistence.limits.principal_lifetime_ids 500000
@@ -892,20 +954,23 @@ gbrain config set persistence.limits.principal_terminal_bytes 3221225472
 gbrain config set persistence.receipt_retention_days 7
 ```
 
-**Say to your agent:** *"Doctor says my brain is near its write capacity. Raise the limit it names."*
+**Say to your agent:** *"Is anything in my brain's write bookkeeping limiting my writes?"*
 
 Keys are `persistence.limits.<limit>` for `principal_outstanding`,
 `brain_outstanding`, `principal_intent_bytes`, `brain_intent_bytes`,
 `principal_lifetime_ids`, `brain_lifetime_ids`, `principal_terminal_bytes`,
 `brain_terminal_bytes`, `brain_recovery_bytes` and `worktree_recovery_bytes`,
-each a nonnegative integer. `gbrain doctor` (`persistence_capacity`) forecasts
+each a nonnegative integer; `gbrain config unset` removes a cumulative cap
+again. With no cumulative cap set, `gbrain doctor` (`persistence_capacity`)
+reports receipt storage against the housekeeping target. With one set, it forecasts
 each cumulative cap from the full last-7-day admission aggregate: it warns when
 a principal or the brain uses 80% of its lifetime IDs or receipt bytes or would
 run out within `persistence.capacity.warn_days` (30) days, and fails at 95% or
 within `persistence.capacity.fail_days` (7) days. Receipt bytes are forecast at
 their compacted (net) size once compaction can start; the finding's `basis`
 says which rate it used. It prints the `gbrain config set` command with a value
-that covers about one more year at that rate; `persistence_request_growth`
+that covers about one more year at the window's mean rate (a bulk day in the
+last 24 hours shortens the days left, but is not projected for a year); `persistence_request_growth`
 uses the same threshold and value, and a `write_quota_exhausted` refusal
 carries the same command. Raising a cap is a mitigation: lifetime IDs remain
 permanent replay protection.
@@ -913,8 +978,9 @@ permanent replay protection.
 <a id="growth-model"></a>
 ### Growth model
 
-The defaults come from this model, sized for an autopilot brain that admits
-5,000 requests a day for 365 days. Configured values are never changed.
+Size a cap you choose to set from this model, which covers an autopilot brain
+that admits 5,000 requests a day for 365 days (the old defaults, before
+GBRA-108 made both caps opt-in). Configured values are never changed.
 
 - **Request IDs** are permanent, so they grow by the admission rate:
   5,000 × 365 = 1,825,000. The principal default is 2,000,000; the brain
@@ -951,6 +1017,33 @@ gbrain doctor --only persistence_capacity,persistence_request_growth --json
 
 **Say to your agent:** *"How many days of write capacity does my brain have left?"*
 
+<a id="receipt-housekeeping"></a>
+### Receipt housekeeping
+
+Receipt storage grows with the retention window times the admission rate,
+plus about 4 KiB per compacted receipt, which keeps its request ID replayable.
+While receipts not yet compacted (terminal, held by no recovery) reserve more
+than `persistence.housekeeping.receipt_target_bytes` (default 8 GiB; 0 turns it
+off), the resident consumer's compaction pass also compacts receipts older than
+7 days, oldest first, up to 100 a pass: settled page writes, and the refusals
+of producers that write again from current content (maintenance pages and
+managed sync, file import, reconcile and file repair page writes). Job
+receipts (`submit_job`), a subagent's own page writes (a deferred synthesis
+postprocess compares them with the page), connector writes and every other refusal keep their
+intent until the retention window (a caller's replayable refusal until a
+later write resolves it): `gbrain repair failed-writes` replays a caller's
+refused write from it, conversation facts resubmit a frozen
+extraction, atom retries and connector held-item retries read it. Receipts
+with unfinished effects, an open sync or a recovery are kept as before. An explicit `persistence.receipt_retention_days`
+is the operator's choice, and housekeeping leaves it alone. Compacted
+receipts never count toward the target: nothing can shrink them further, so a
+large brain whose compacted receipts alone pass 8 GiB is not held above it.
+On a brain that several hosts write to, these defaults hold once every one of them runs this version: an older gbrain still enforces its old caps and its 30-day retention, and the `gbrain config set persistence.limits.*` that its `write_quota_exhausted` refusal suggests would turn a cap on for every host, so upgrade the other hosts instead of raising it.
+
+While storage stays above the target, `persistence_capacity` warns the brain
+host's operator (`actor: host_admin`) with the read-only
+`gbrain repair receipt-compaction --json` preview. Writes are not affected.
+
 <a id="counter-drift"></a>
 ### Counter drift and compaction health
 
@@ -979,12 +1072,16 @@ Two read-only doctor checks watch the receipt-bytes accounting:
 <a id="quota-near-exhaustion"></a>
 ### Quota near exhaustion
 
-When `persistence_capacity` warns or fails, or a write is refused with
-`write_quota_exhausted`:
+This applies only to a cap the operator set. When `persistence_capacity`
+names one, or a write is refused with `write_quota_exhausted`:
 
 1. Read the finding: `gbrain doctor --only persistence_capacity --json`.
    `details.resources[]` names the scope, resource, days left and `basis`;
-   `fix` is the reversible unblock.
+   `fix` is the reversible unblock. `details.outstanding[]` lists an
+   outstanding-request cap at 90% or more whose oldest request is over ten
+   minutes old (a healthy drain near the line stays ok), with the sources holding its slots;
+   requests that stopped settling (or wait behind a slow publication) hold them, so when it is the only finding, `fix`
+   is that source's read-only `gbrain sources writer status`, not a raise.
 2. Run the `gbrain config set <key> <value>` it prints on the brain host
    (undo with `gbrain config unset <key>`). Writes resume at once; retry the
    refused write with the same `request_id`.
@@ -992,21 +1089,34 @@ When `persistence_capacity` warns or fails, or a write is refused with
 
 Raising a receipt-bytes cap is safe: the counter tracks bytes that are really
 stored, and compaction frees the window's reservations as receipts age out.
+Check `persistence.receipt_retention_days` first: a window raised for a
+recovery holds every receipt's reservation that much longer and multiplies the
+window part of the recommended value, so `gbrain config unset
+persistence.receipt_retention_days` (back to 30 days) is the smaller step once
+the recovery is done.
 
-**Warnings before the wall.** A cap at or past 80%, or one that runs out
+**Warnings before the wall.** A cap you set that is at or past 80%, or one that runs out
 within `persistence.capacity.warn_days` (default 30), adds the
-`[gbrain notice write_capacity_low]` notice (kind `info`) with the same
-`gbrain config set` command. Write and sync receipts carry it at most once an
-hour per process per scope (a remote client sees only the brain and its own
+`[gbrain notice write_capacity_low]` notice (kind `info`). It rides
+receipts and status output whatever the call did, so it opens with "This
+notice is not a refusal" and its fix is the read-only `gbrain doctor --only persistence_capacity --json`; the
+`gbrain config set` command stays in doctor's finding for the brain host. Write and sync receipts carry it at most once an
+hour per engine per scope (a remote client sees only the brain and its own
 principal); `gbrain sync status`, doctor and autopilot cycle output carry it
-every time. `gbrain notices mute write_capacity_low` mutes it on receipts;
-doctor still reports it. When a cap passes
+every time. `gbrain notices mute write_capacity_low` mutes it and skips the 7-day
+forecast walk on receipts, `gbrain sync status` and cycle output;
+doctor and `/metrics` still read live. When a cap passes
 `persistence.capacity.background_pause_pct` (default 80) background
 producers pause and `[gbrain notice write_capacity_backpressure]` (kind
-`degraded`) fires once when the pause starts. Every notice reads a capacity
-snapshot that refreshes at most once a minute; no write computes a forecast.
+`degraded`, never muted) still fires once when the pause starts via a
+lightweight counter-only check. Every notice reads a capacity
+snapshot that refreshes at most once a minute in-process, and one-shot CLI
+processes share it across invocations through a mode-`0600`
+`capacity-snapshot.json` file under `GBRAIN_HOME` (TTL controlled by
+`GBRAIN_CAPACITY_SHARED_TTL_MS`, default 5 minutes, `0` disables); no write
+computes a forecast.
 
-**Alerting (hosted operators).** The admin `/metrics` endpoint exports
+**Alerting (hosted operators).** For a cap you set, the admin `/metrics` endpoint exports
 `gbrain_write_capacity_used`, `gbrain_write_capacity_limit` and
 `gbrain_write_capacity_days_to_exhaustion`, labelled `scope` and `resource`
 (`lifetime_ids` or `terminal_bytes`), from the same snapshot. The public

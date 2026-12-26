@@ -29,9 +29,9 @@ import { assertManagedFilesystemWrite, hasFilesystemPublication, managedFilesyst
  */
 
 import {
-  existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, rmSync, statSync, renameSync, appendFileSync,
+  existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, rmSync, statSync, renameSync, appendFileSync, realpathSync, readdirSync, openSync, readSync, closeSync,
 } from 'fs';
-import { join, dirname, relative, isAbsolute } from 'path';
+import { join, dirname, relative, resolve, isAbsolute, sep } from 'path';
 import { execFileSync, execSync } from './spawn.ts';
 import { execFileBounded } from './bounded-child-exec.ts';
 import {
@@ -42,6 +42,9 @@ import { findResolverFile, RESOLVER_FILENAMES } from './resolver-filenames.ts';
 import { redactSecretsInText } from './minions/handlers/shell-redact.ts';
 import { ensureGbrainHome, resolveGbrainHome } from './gbrain-home.ts';
 import { binaryOnPath } from './execution-env.ts';
+import { assertCrontabUnchanged, crontabLines, readUserCrontab } from './user-crontab.ts';
+import { probeBlock, spliceBlock } from './managed-block.ts';
+import { openUserFile } from './user-file.ts';
 import { loadFilingRules, type FilingRulesDoc } from './filing-audit.ts';
 import { classifyGitCheckout } from './git-checkout.ts';
 import { OperationError, opError } from './ops/contract.ts';
@@ -49,8 +52,9 @@ import { readFix } from './ops/op-fix.ts';
 // Bundled into the --compile binary as the fallback taxonomy for repos that
 // don't ship their own — see resolveFilingRules().
 import filingRulesDoc from '../../skills/_brain-filing-rules.json';
-import { gitChildEnv } from './git-env.ts';
-import { commitAndPush, commitPathsLocked, readIntegrateConflict } from './git/commit-push.ts';
+import { GIT_PATHSPEC_ENV_VARS, gitChildEnv } from './git-env.ts';
+import { commitAndPush, commitPathsLocked, readCredentialRefusal, readIntegrateConflict, SOURCE_ROOT_CONFIG } from './git/commit-push.ts';
+import { isHostAbsolutePath, relativeEscapesRoot } from './path-confine.ts';
 
 export { execFileBounded, type BoundedExecOptions } from './bounded-child-exec.ts';
 
@@ -93,6 +97,8 @@ export interface HardenOpts {
 export interface UnhardenOpts {
   repoPath: string;
   sourceId: string;
+  dryRun?: boolean;
+  verifyCronOwnership?: boolean;
   logger?: (line: string) => void;
 }
 
@@ -102,6 +108,7 @@ const HOOK_BANNER = '# gbrain brain-durability post-commit hook (v0.42.44+)';
 const HELPER_BANNER = '# gbrain brain-commit-push helper (v0.42.44+)';
 const AGENTS_BEGIN = '<!-- BEGIN gbrain-brain-durability (managed; do not edit between markers) -->';
 const AGENTS_END = '<!-- END gbrain-brain-durability -->';
+const AGENTS_BLOCK = { begin: AGENTS_BEGIN, end: AGENTS_END, label: 'durability', rerun: 'gbrain sources harden' };
 const HELPER_REL = 'scripts/brain-commit-push.sh';
 const CRED_MANAGED_KEY = 'gbrain.durability.managedcredential';
 
@@ -215,13 +222,13 @@ if [ ! -x "$_cli" ]; then
   exit 0
 fi
 # Detach so the commit returns instantly; the CLI logs its own outcome.
-( "$_cli" git commit-push --push-only --require-clean ) </dev/null >/dev/null 2>&1 &
+( "$_cli" git commit-push --push-only --require-clean --scan-secrets ) </dev/null >/dev/null 2>&1 &
 disown 2>/dev/null || true
 exit 0
 `;
 }
 
-function renderCommitPushHelper(): string {
+export function renderCommitPushHelper(): string {
   return `#!/usr/bin/env bash
 ${HELPER_BANNER}
 ${PROTOCOL_LINE}
@@ -230,22 +237,30 @@ ${PROTOCOL_LINE}
 #   scripts/brain-commit-push.sh "message" <path> [path ...]
 #   scripts/brain-commit-push.sh --push-only
 #   scripts/brain-commit-push.sh --pull
-# Delegates to \`gbrain git commit-push\` (lock, path-scoped commit, in-memory
+# Delegates to a gbrain whose \`git commit-push\` scans every push (lock, path-scoped commit, in-memory
 # merge, fast-forward-only checkout). Without a capable gbrain it only commits
-# the paths under the lock and pushes; a rejected push fails loudly. It never
-# runs pull --rebase, stash or reset. Guide: docs/guides/shared-checkout-git.md
+# the paths under the lock and pushes nothing (only gbrain scans the unpublished
+# commits for secrets first), exiting 4. It never runs pull --rebase, stash or reset. Guide: docs/guides/shared-checkout-git.md
 set -euo pipefail
 unset $(git rev-parse --local-env-vars) 2>/dev/null || true
+unset ${GIT_PATHSPEC_ENV_VARS.join(' ')}
 
 _managed_git="$(git rev-parse --git-dir 2>/dev/null || echo .git)"
 if [ -e "$_managed_git/gbrain-managed.json" ] || [ -e .gbrain-managed ]; then
-  echo "writer_coordinator_required: submit managed changes through persistence" >&2; exit 1
+  {
+    echo "Error [writer_coordinator_required]: this checkout is a managed canonical worktree; its persistence owner is the only Git writer of pages, so this helper committed nothing."
+    echo "Why: a page file committed around the owner, or left uncommitted, is out of step with the database."
+    echo "Fix: save pages through gbrain (put_page, edit_page, remember or capture; gbrain put <slug> with the page on stdin). Commit files that are not pages with gbrain git commit-push -m '<msg>' -- <paths>."
+    echo "Next: ask_user"
+    echo "Docs: docs/guides/shared-checkout-git.md#outcomes"
+  } >&2
+  exit 1
 fi
 
 _gbrain_cli() {
   local c
   for c in "$(command -v gbrain 2>/dev/null || true)" "$(git config --local --get gbrain.cliPath 2>/dev/null || true)"; do
-    [ -n "$c" ] && [ -x "$c" ] && "$c" git commit-push --help >/dev/null 2>&1 && { printf '%s' "$c"; return 0; }
+    [ -n "$c" ] && [ -x "$c" ] && "$c" git commit-push --help 2>&1 | grep -q -e '--scan-timeout' && { printf '%s' "$c"; return 0; }
   done
   return 1
 }
@@ -261,7 +276,7 @@ _run() {
 }
 if _cli="$(_gbrain_cli)"; then
   case "\${1:-}" in
-    --push-only) if [ -n "\${2:-}" ]; then _run --push-only --branch "$2"; else _run --push-only; fi ;;
+    --push-only) if [ -n "\${2:-}" ]; then _run --push-only --scan-secrets --branch "$2"; else _run --push-only --scan-secrets; fi ;;
     --pull) _run --pull ;;
   esac
   _msg="\${1:?usage: brain-commit-push.sh <message> <path> [paths...]}"; shift
@@ -271,55 +286,165 @@ fi
 
 # ── Fallback: no gbrain that knows \`git commit-push\` on this machine ──────────
 _branch="$(git symbolic-ref --quiet --short HEAD)" || { echo "detached HEAD: check out a branch first" >&2; exit 1; }
-echo "[brain-commit-push] gbrain git commit-push unavailable; using the minimal locked commit + push" >&2
+# Named paths whose bytes HEAD lacks after the commit: git add stages nothing, exit 0, for an edit flagged
+# assume-unchanged or skip-worktree and for a file inside a nested repository (NUL-separated, so no path is quoted).
+_unindexed() {
+  local p
+  for p in "$@"; do
+    if [ -e "$p" ] && [ ! -d "$p" ] && ! git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then printf '%s\\n' "$p"; fi
+  done
+  return 0
+}
+_unstaged() {
+  local e p d disk
+  while IFS= read -r -d '' e; do
+    case "$e" in
+      [a-zS]\\ *) p="\${e#??}"
+        if [ -L "$p" ]; then disk="$(printf '%s' "$(readlink -- "$p")" | git hash-object --stdin)"
+        elif [ -e "$p" ]; then disk="$(git hash-object -- "$p")"
+        else case "$e" in [sS]*) continue ;; esac; disk=""; fi
+        [ "$disk" = "$(git rev-parse -q --verify "HEAD:./$p" || true)" ] || printf '%s\\n' "$p" ;;
+    esac
+  done < <(git ls-files -v -z -- "$@")
+  while IFS= read -r -d '' e; do
+    case "$e" in ?\\ *) ;; *) printf '%s\\n' "\${e#???}" ;; esac
+  done < <(git status --porcelain -z --untracked-files=all --no-renames -- "$@")
+  _unindexed "$@"
+  for p in "$@"; do
+    [ -d "$p" ] || continue
+    d="$(dirname -- "$p")"
+    while [ "$d" != "." ] && [ "$d" != "/" ]; do
+      if [ -e "$d/.git" ]; then printf '%s\\n' "$p"; break; fi
+      d="$(dirname -- "$d")"
+    done
+  done
+  return 0
+}
+_skipped=""
+_report_skipped() {
+  [ -n "$_skipped" ] || return 0
+  {
+    echo "Error [commit_paths_skipped]: git did not commit these named path(s); the other named paths were $1:"
+    printf '%s\\n' "$_skipped" | sed 's/^/  /'
+    echo "Why: git add stages nothing and still exits 0 for a modified file flagged assume-unchanged or skip-worktree, or a file inside a nested Git repository."
+    echo "Fix: read the flags with git ls-files -v -- <path> and ask the user (a skip-worktree flag is often set on purpose to keep local edits out of commits); to commit the edits clear them (git update-index --no-assume-unchanged -- <path>, and separately git update-index --no-skip-worktree -- <path>), or move the file out of the nested repository, then rerun."
+    echo "Next: ask_user"
+  } >&2
+}
+_finish() {
+  [ -z "$_skipped" ] && exit 0
+  _report_skipped "committed, and already on the remote"
+  exit 1
+}
+echo "[brain-commit-push] gbrain git commit-push unavailable; using the minimal locked commit, which pushes nothing" >&2
 _log="\${GBRAIN_HOME:-$HOME}/.gbrain/brain-push.log"
 mkdir -p "$(dirname "$_log")" 2>/dev/null || true
+# The absolute lock path, as gbrain spells it: the marker below must name this exact lock.
+_gp="$(git rev-parse --git-path brain-commit.lock)"
+_gd="$(cd "$(dirname "$_gp")" && pwd -P)"
+_lock="$_gd/brain-commit.lock"
 if command -v flock >/dev/null 2>&1; then
-  exec 8>"$(git rev-parse --git-path brain-commit.lock)"
+  exec 8>"$_lock"
   flock -w "\${GBRAIN_COMMIT_LOCK_WAIT_SECONDS:-\${GBRAIN_PUSH_LOCK_WAIT_SECONDS:-60}}" 8 || { echo "commit_lock_busy: another writer holds the commit lock" >&2; exit 1; }
-  exec 9>"$(git rev-parse --git-path gbrain-push.lock)"
+  exec 9>"$_gd/gbrain-push.lock"
   flock -w "\${GBRAIN_COMMIT_LOCK_WAIT_SECONDS:-\${GBRAIN_PUSH_LOCK_WAIT_SECONDS:-60}}" 9 || { echo "commit_lock_busy: another writer holds the push lock" >&2; exit 1; }
-  export BRAIN_COMMIT_LOCK_HELD=1
+  export BRAIN_COMMIT_LOCK_HELD="$_lock" GBRAIN_COMMIT_VIA="$_lock"
 else
   echo "[brain-commit-push] flock not found: committing without the writer lock (install gbrain or flock)" >&2
 fi
 case "\${1:-}" in
   --pull)
     git fetch --no-tags origin "$_branch"
-    exec git -c core.hooksPath=/dev/null merge --ff-only --no-autostash "origin/$_branch" ;;
+    # In a sparse checkout git overwrites a local file without checking, so look first.
+    if [ "$(git config --type=bool --get core.sparseCheckout 2>/dev/null)" = true ]; then
+      cd "$(git rev-parse --show-toplevel)"
+      _mine="$(git diff --name-only --diff-filter=A -z --no-renames HEAD "origin/$_branch" | while IFS= read -r -d '' _p; do
+        _at="$_p"; _d="$(dirname -- "$_p")"
+        while [ "$_d" != "." ]; do { [ -L "$_d" ] || { [ -e "$_d" ] && [ ! -d "$_d" ]; }; } && _at="$_d"; _d="$(dirname -- "$_d")"; done
+        { [ -e "$_at" ] || [ -L "$_at" ]; } || continue
+        git ls-files --error-unmatch -- ":(literal)$_at" >/dev/null 2>&1 && continue
+        [ -f "$_p" ] && [ ! -L "$_p" ] && [ "$(git hash-object -- "$_p")" = "$(git rev-parse "origin/$_branch:$_p")" ] && continue
+        printf '  %s\\n' "$_at"
+      done)"
+      if [ -n "$_mine" ]; then
+        printf 'NOT UPDATED: the incoming commits hold a file where this machine has its own; nothing was changed. Move or rename it, then run this again:\\n%s\\n' "$_mine" >&2
+        exit 1
+      fi
+    fi
+    git -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore --no-autostash "origin/$_branch" && exit 0
+    echo "NOT UPDATED: git did not move this checkout, and no file here was changed. If git lists a file above, move or rename it (or commit your edit), then run this again." >&2
+    exit 1 ;;
   --push-only) ;;
   *)
     _msg="\${1:?usage: brain-commit-push.sh <message> <path> [paths...]}"; shift
     [ "$#" -gt 0 ] || { echo "refusing a repo-wide commit: pass explicit path(s)" >&2; exit 2; }
-    git add -A -- "$@"
-    if git diff --cached --quiet -- "$@"; then echo "nothing to commit"; else git commit --only -m "$_msg" -- "$@"; fi ;;
+    _specs=()
+    for _p in "$@"; do
+      [ -n "$_p" ] || { echo "refusing a repo-wide commit: empty path" >&2; exit 2; }
+      _specs+=(":(literal)$_p")
+    done
+    git add -A -- "\${_specs[@]}"
+    _commit=()
+    _orphans="$(_unindexed "$@")"
+    for _p in "$@"; do printf '%s\\n' "$_orphans" | grep -xF -- "$_p" >/dev/null || _commit+=(":(literal)$_p"); done
+    if [ "\${#_commit[@]}" -eq 0 ] || git diff --cached --quiet -- "\${_commit[@]}"; then echo "nothing to commit"; else git commit --only -m "$_msg" -- "\${_commit[@]}"; fi
+    _skipped="$(_unstaged "$@" | sort -u)" ;;
 esac
 _head="$(git rev-parse HEAD)"
-if git push origin "$_head:refs/heads/$_branch" >>"$_log" 2>&1; then
-  echo "$(date -u +%FT%TZ) [push] ok $_branch $(git rev-parse --short "$_head")" >>"$_log"; exit 0
+exec 9>&- 8>&-
+unset BRAIN_COMMIT_LOCK_HELD GBRAIN_COMMIT_VIA
+# Never push without gbrain: its push scans every unpublished commit for secrets first, and this script cannot.
+if [ "$(git ls-remote origin "refs/heads/$_branch" 2>/dev/null | cut -f1)" = "$_head" ]; then
+  echo "$(date -u +%FT%TZ) [push] ok-already-on-remote $_branch $(git rev-parse --short "$_head")" >>"$_log"; _finish
 fi
-echo "$(date -u +%FT%TZ) [push] LOCAL-ONLY, NEEDS ATTENTION: $_branch @ $(git rev-parse --short "$_head") push rejected; run gbrain git commit-push --push-only" >>"$_log"
-echo "PUSH FAILED — the commit is local-only. Install gbrain, then run: gbrain git commit-push --push-only (it merges remote commits safely). Never git pull --rebase here." >&2
+echo "$(date -u +%FT%TZ) [push] LOCAL-ONLY, NEEDS ATTENTION: $_branch @ $(git rev-parse --short "$_head") not pushed: gbrain is not installed, and only gbrain scans the commits before it pushes. Run: gbrain git commit-push --push-only" >>"$_log"
+echo "NOT PUSHED — the commit is local-only. Install gbrain, then run: gbrain git commit-push --push-only (it scans the unpublished commits for secrets, then merges remote commits safely and pushes). Never git pull --rebase here." >&2
+_report_skipped "committed locally, not pushed"
 exit 4
 `;
 }
 
 // ── Managed AGENTS/RESOLVER block (taxonomy from filing rules; no drift) ─────
 
+/** Top-level folders that hold gbrain plumbing rather than filed content. */
+const NON_CONTENT_DIRS = new Set(['skills', 'scripts', 'node_modules']);
+
+/** Folder names rendered into the durability block: no dot-folders, markup, newlines or code-span breakers. */
+const SAFE_FOLDER_NAME = /^[A-Za-z0-9_][A-Za-z0-9_ .-]*$/;
+const MAX_DERIVED_FOLDERS = 50;
+
 /**
  * Resolve the filing-rules taxonomy for `repoPath`: prefer the repo's own
  * `skills/_brain-filing-rules.json`, then `_brain-filing-rules.json` at the
- * repo root, else the bundled default. Fails open — a missing or malformed
- * repo file must never break `sources harden`.
+ * repo root. Without one (#7629), a repo that already keeps content in
+ * top-level folders gets those folders, each bundled rule that lives under one
+ * keeping its kind; a repo with no content folder yet gets the bundled default,
+ * the convention a new brain starts from. Fails open — a missing or malformed
+ * repo file must never break `sources harden`. Only plain folder names are
+ * listed (at most 50), so repo content cannot add text to the block.
  */
-function resolveFilingRules(repoPath: string): FilingRulesDoc {
+function resolveFilingRules(repoPath: string): { rules: FilingRulesDoc; from: string } {
   for (const dir of [join(repoPath, 'skills'), repoPath]) {
     try {
       const rules = loadFilingRules(dir);
-      if (rules) return rules;
-    } catch { /* malformed — fall through to the bundled default */ }
+      if (rules) return { rules, from: dir === repoPath ? '`_brain-filing-rules.json`' : '`skills/_brain-filing-rules.json`' };
+    } catch { /* malformed — fall through */ }
   }
-  return filingRulesDoc as FilingRulesDoc;
+  const bundled = filingRulesDoc as FilingRulesDoc;
+  let folders: string[] = [];
+  try {
+    folders = readdirSync(repoPath, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && SAFE_FOLDER_NAME.test(d.name) && !NON_CONTENT_DIRS.has(d.name))
+      .map((d) => d.name)
+      .sort()
+      .slice(0, MAX_DERIVED_FOLDERS);
+  } catch { /* unreadable — use the bundled default */ }
+  if (folders.length === 0) return { rules: bundled, from: "gbrain's default taxonomy" };
+  const rules = folders.flatMap((folder) => {
+    const known = (bundled.rules ?? []).filter((r) => String(r.directory || '').split('/')[0] === folder);
+    return known.length > 0 ? known : [{ kind: 'existing folder', directory: `${folder}/` }];
+  });
+  return { rules: { ...bundled, rules }, from: "this repository's top-level folders" };
 }
 
 function renderTaxonomyLines(rules: FilingRulesDoc): string {
@@ -343,7 +468,7 @@ function renderTaxonomyLines(rules: FilingRulesDoc): string {
  * <source> --enable` (and `--pat-file`) regenerates it there.
  */
 function renderManagedBlock(repoPath: string, managed?: { sourceId: string }): string {
-  const rules = resolveFilingRules(repoPath);
+  const { rules, from } = resolveFilingRules(repoPath);
   const regeneratedBy = managed ? `gbrain sources writer git-durability ${managed.sourceId} --enable` : 'gbrain sources harden';
   const writeRules = managed ? `2. **Page writes go through gbrain, never through git.** This checkout is the
    managed canonical worktree of gbrain source \`${managed.sourceId}\`: the persistence
@@ -358,9 +483,11 @@ function renderManagedBlock(repoPath: string, managed?: { sourceId: string }): s
    HEAD and never pulls, so a pull, rebase, reset or checkout of page paths moves
    files under it. To bring in remote commits run
    \`gbrain sources refresh ${managed.sourceId}\`. Files that are not pages (this file,
-   \`MEMORY.md\`, daily notes) are yours: \`git add\` and \`git commit\` them with plain
-   git; they reach the remote on the owner's next push, or push them by hand
-   with \`git push\` (never \`--force\`).` : `2. **Every write is committed AND pushed — push is never deferred.** After any
+   \`MEMORY.md\`, daily notes) are yours: commit them with
+   \`gbrain git commit-push -m "<msg>" -- <paths>\`, which commits only those paths
+   under this checkout's commit lock and never fetches, pushes or moves the
+   checkout. They reach the remote on the owner's next push, or publish them with
+   \`gbrain git commit-push --push-only --keep-checkout\` (never \`git push --force\`).` : `2. **Every write is committed AND pushed — push is never deferred.** After any
    persistent write, run \`scripts/brain-commit-push.sh "<msg>" <path>\` (or
    \`gbrain git commit-push -m "<msg>" -- <path>\`). It commits only the paths you
    name, takes this checkout's writer lock, merges remote commits without
@@ -382,7 +509,7 @@ function renderManagedBlock(repoPath: string, managed?: { sourceId: string }): s
 ## Brain durability rules (always on)
 
 1. **Deterministic filing — never use /tmp as storage.** Every persistent output
-   goes to its taxonomy path (canonical, from \`skills/_brain-filing-rules.json\`):
+   goes to its taxonomy path (from ${from}):
 ${renderTaxonomyLines(rules)}
    Writing to /tmp, scratch dirs, or outside the repo is forbidden for anything
    meant to persist.
@@ -399,29 +526,21 @@ export function patchManagedDurabilityBlock(repoPath: string, sourceId: string, 
 /** Patch the active resolver file with the managed block (idempotent). */
 function patchResolverFile(repoPath: string, dryRun: boolean, managed?: { sourceId: string }): { status: StepStatus; detail: string } {
   const existing = findResolverFile(repoPath);
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- repoPath is the operator's own checkout and the name is a literal
   const target = existing ?? join(repoPath, RESOLVER_FILENAMES[1]); // default AGENTS.md
   const block = renderManagedBlock(repoPath, managed);
   const name = relative(repoPath, target) || target;
 
-  let current = '';
-  if (existsSync(target)) current = readFileSync(target, 'utf-8');
-
-  let next: string;
-  const b = current.indexOf(AGENTS_BEGIN);
-  const e = current.indexOf(AGENTS_END);
-  if (b !== -1 && e !== -1 && e > b) {
-    const before = current.slice(0, b);
-    const after = current.slice(e + AGENTS_END.length);
-    next = before + block + after;
+  try {
+    const file = openUserFile(target), current = file.text;
+    let next: string;
+    if (current.trim().length === 0) next = block + '\n';
+    else if (probeBlock(AGENTS_BLOCK, current).state === 'absent') next = current.replace(/\s*$/, '') + '\n\n' + block + '\n';
+    else next = spliceBlock(AGENTS_BLOCK, current, block.slice(AGENTS_BEGIN.length + 1, -AGENTS_END.length - 1));
     if (next === current) return { status: 'ok', detail: `${name}: durability rules already current` };
-  } else if (current.trim().length === 0) {
-    next = block + '\n';
-  } else {
-    next = current.replace(/\s*$/, '') + '\n\n' + block + '\n';
-  }
-
-  if (dryRun) return { status: 'fixed', detail: `${name}: would write durability rules (dry-run)` };
-  writeFileSync(target, next);
+    if (dryRun) return { status: 'fixed', detail: `${name}: would write durability rules (dry-run)` };
+    file.write(next);
+  } catch (e) { return { status: 'needs_attention', detail: `${name} left unchanged: ${(e as Error).message}` }; }
   return { status: 'fixed', detail: `${name}: durability rules written` };
 }
 
@@ -443,10 +562,10 @@ function gitDirPath(repoPath: string, rel: string): string {
 
 function pathContains(parent: string, child: string): boolean {
   const rel = relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !relativeEscapesRoot(rel);
 }
 
-function resolveHooksDir(repoPath: string): { dir: string; tracked: boolean } {
+export function resolveHooksDir(repoPath: string): { dir: string; tracked: boolean } {
   let hooksPath = '';
   try {
     hooksPath = execFileSync('git', ['-C', repoPath, 'config', '--get', 'core.hooksPath'], {
@@ -465,7 +584,7 @@ function resolveHooksDir(repoPath: string): { dir: string; tracked: boolean } {
 }
 
 /** Ensure a repo-relative path is in the git exclude file so our hook stays untracked. */
-function ensureExcluded(repoPath: string, relPath: string): void {
+export function ensureExcluded(repoPath: string, relPath: string): void {
   const exclude = gitDirPath(repoPath, 'info/exclude');
   try {
     mkdirSync(dirname(exclude), { recursive: true });
@@ -589,13 +708,14 @@ export async function isDurabilityHardenedAsync(repoPath: string): Promise<boole
  * remote, froze `last_sync_at` (HEAD never moved), and a later `sync --full`
  * delete-reconcile treated the never-committed pages as disposable.
  *
- * #6530: commits only `<path>` (`commit --only`), under the checkout's commit
- * lock when it frees within a short budget; a writer that holds it longer
- * (a push on a slow network) does not stall the page write, and the commit
- * still lands path-scoped (the shared checkout only ever fast-forwards, so it
- * cannot be reverted by that writer). index.lock contention is retried
- * briefly. Never throws; returns false when nothing was committed — the DB
- * row and the on-disk file remain the durable sinks either way.
+ * #6530: commits only `<path>` (`commit --only`), always under the checkout's
+ * commit lock. GBRA-180: a writer that holds the lock past the short budget
+ * no longer gets a lockless commit racing it on the shared index; the page
+ * write stands, the file goes into the pending ledger, and the next locked
+ * write-through (or `gbrain git commit-push --pending`) commits it. A commit
+ * git refuses unstages the path again, so nothing is left staged for another
+ * writer's commit to sweep up. Never throws; returns false when nothing was
+ * committed — the DB row and the on-disk file remain the durable sinks.
  *
  * `git add -- <path>` stages a removal as readily as an edit, so
  * `deletePageThrough` reuses this helper with `action: 'delete write-through'`
@@ -605,11 +725,11 @@ export function commitWriteThroughFile(
   repoPath: string,
   absPath: string,
   slug: string,
-  action: 'write-through' | 'delete write-through' = 'write-through',
+  action: 'write-through' | 'delete write-through' | 'restore write-through' = 'write-through',
 ): boolean {
   try {
     const rel = relative(repoPath, absPath);
-    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
+    if (!rel || relativeEscapesRoot(rel)) return false;
     return commitPathsLocked(repoPath, [absPath], `gbrain: ${action} ${slug}`, { lockWaitMs: WRITE_THROUGH_LOCK_WAIT_MS }) !== null;
   } catch {
     return false;
@@ -627,12 +747,14 @@ export interface PushLogOutcome {
   detail: string;
   /** UTC timestamp parsed from the log line, when found. */
   at?: string;
+  /** Where the outcome came from; integrate_conflict is per-repo and never expires by push-log recency. */
+  source?: 'integrate_conflict' | 'credential_refused' | 'push_log';
 }
 
 const PUSH_LOG_OK = /^(\S+) \[push\] (?:ok|ok-after-rebase|ok-after-merge|ok-already-on-remote) (\S+)\b/;
-const PUSH_LOG_LOCAL_ONLY = /^(\S+) \[push\] (?:LOCAL-ONLY|CONFLICT), NEEDS ATTENTION: (\S+) /;
+const PUSH_LOG_LOCAL_ONLY = /^(\S+) \[push\] (?:LOCAL-ONLY|CONFLICT|SKIPPED), NEEDS ATTENTION: (\S+) /;
 
-export type PushLogKind = 'ok' | 'ok-after-merge' | 'nothing' | 'local-only' | 'conflict' | 'lock-timeout' | 'checkout-lagging';
+export type PushLogKind = 'ok' | 'ok-after-merge' | 'nothing' | 'local-only' | 'refused' | 'conflict' | 'lock-timeout' | 'checkout-lagging' | 'skipped';
 
 /**
  * #6530: one `brain-push.log` line per `gbrain git commit-push` outcome, in the
@@ -643,12 +765,14 @@ export function appendPushLog(kind: PushLogKind, branch: string, sha: string, de
   try {
     const at = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     const short = sha ? sha.slice(0, 7) : '-';
-    const clean = (detail ?? '').replace(/\s+/g, ' ').slice(0, 200);
+    const clean = (detail ?? '').replace(/\s+/g, ' ').slice(0, kind === 'skipped' ? 2000 : 200);
     const line = kind === 'ok' ? `[push] ok ${branch} ${short}`
       : kind === 'ok-after-merge' ? `[push] ok-after-merge ${branch} ${short}`
       : kind === 'nothing' ? `[push] ok-already-on-remote ${branch} ${short}`
       : kind === 'lock-timeout' ? `[push] lock-timeout ${branch}`
       : kind === 'checkout-lagging' ? `[push] checkout-lagging ${branch} ${short} ${clean}`
+      : kind === 'skipped' ? `[push] SKIPPED, NEEDS ATTENTION: ${branch} @ ${short} git did not commit named path(s), ${clean}. Run: gbrain errors commit_paths_skipped`
+      : kind === 'refused' ? `[push] LOCAL-ONLY, NEEDS ATTENTION: ${branch} @ ${short} the push was refused (${clean}). Run: gbrain git commit-push --push-only`
       : kind === 'conflict' ? `[push] CONFLICT, NEEDS ATTENTION: ${branch} local and remote changed the same file. Run: gbrain git commit-push --push-only --resolve <path>=ours|theirs`
       : `[push] LOCAL-ONLY, NEEDS ATTENTION: ${branch} @ ${short} could not reach the remote. Run: gbrain git commit-push --push-only`;
     const p = pushLogPath();
@@ -658,6 +782,7 @@ export function appendPushLog(kind: PushLogKind, branch: string, sha: string, de
   } catch { /* best-effort */ }
 }
 const PUSH_LOG_LOCK_TIMEOUT = /^(\S+) \[push\] lock-timeout (\S+)\b/;
+const PUSH_LOG_TAIL_BYTES = 64 * 1024;
 
 /**
  * Best-effort read of the most recently logged push outcome for `branch`,
@@ -676,15 +801,33 @@ const PUSH_LOG_LOCK_TIMEOUT = /^(\S+) \[push\] lock-timeout (\S+)\b/;
 export function getLastPushOutcome(branch: string, repo?: string): PushLogOutcome {
   const conflict = repo ? readIntegrateConflict(repo) : null;
   if (conflict && conflict.branch === branch) {
-    return { status: 'needs_attention', at: conflict.at,
+    return { status: 'needs_attention', at: conflict.at, source: 'integrate_conflict',
       detail: `unresolved integrate_conflict on ${branch} (${conflict.paths.join(', ')}): run gbrain git commit-push --push-only --expect-remote ${String(conflict.remote).slice(0, 12)} --resolve <path>=ours|theirs` };
+  }
+  const refused = repo ? readCredentialRefusal(repo) : null;
+  if (refused) {
+    const answered = refused.helpers.find(h => h.answered);
+    return { status: 'needs_attention', at: refused.at,
+      detail: `push_credential_refused since ${refused.since}: ${refused.url} refused the credential git used (${refused.kind === 'not_found' ? 'repository not found, HTTP 404' : 'HTTP 403'}${answered ? `, from ${answered.helper} (${answered.scope ?? 'scope unknown'})${refused.username ? ` for ${refused.username}` : ''}` : ''}); fix the credential, then run gbrain git commit-push --push-only` };
   }
   const log = pushLogPath();
   if (!existsSync(log)) return { status: 'unknown', detail: 'no push attempts logged yet' };
 
   let lines: string[];
   try {
-    lines = readFileSync(log, 'utf-8').split('\n');
+    const size = statSync(log).size;
+    if (size <= PUSH_LOG_TAIL_BYTES) {
+      lines = readFileSync(log, 'utf-8').split('\n');
+    } else {
+      const fd = openSync(log, 'r');
+      const buf = Buffer.alloc(PUSH_LOG_TAIL_BYTES);
+      try {
+        const read = readSync(fd, buf, 0, buf.length, size - PUSH_LOG_TAIL_BYTES);
+        const text = buf.toString('utf-8', 0, read);
+        const nl = text.indexOf('\n');
+        lines = (nl === -1 ? text : text.slice(nl + 1)).split('\n');
+      } finally { closeSync(fd); }
+    }
   } catch (e) {
     return { status: 'unknown', detail: `push log unreadable: ${(e as Error).message}` };
   }
@@ -855,15 +998,16 @@ export function durabilityJobStatus(
   } else if (binaryOnPath('crontab')) {
     try {
       const tab = execSync('crontab -l 2>/dev/null', { encoding: 'utf-8', env: process.env });
-      if (tab.includes(cronLabel(sourceId))) {
+      if (tab.split('\n').some(l => l && hasCronMarker(l, `# ${cronLabel(sourceId)}`))) {
         kind = 'crontab';
         live = true; // the line exists; cron itself is the OS's liveness domain
       }
-    } catch { /* no crontab for this user */ }
+    } catch { // silent-read-ok: crontab -l exits non-zero when no user crontab exists
+    }
   }
   let logFresh: boolean | undefined;
   try {
-    const log = join(process.env.HOME || '', '.gbrain', 'brain-pull.log');
+    const log = join(gbrainHome(), 'brain-pull.log');
     if (existsSync(log)) {
       logFresh = Date.now() - statSync(log).mtimeMs <= 2 * intervalSec * 1000;
     }
@@ -885,7 +1029,7 @@ source ~/.zshrc 2>/dev/null || source ~/.bashrc 2>/dev/null || true
 # both the classic .git-dir layout AND worktrees/submodules (where the git
 # marker is a FILE), so a bare dir test would wrongly disable a live worktree.
 if ! git -C '${q(repoPath)}' rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  echo "$(date -u +%FT%TZ) [cron] not a git work tree, skipping: ${q(repoPath)}" >> "${q(logPath)}" 2>/dev/null || true
+  printf '%s [cron] not a git work tree, skipping: %s\n' "$(date -u +%FT%TZ)" '${q(repoPath)}' >> '${q(logPath)}' 2>/dev/null || true
   exit 0
 fi
 exec '${q(cli)}' sources pull --path '${q(repoPath)}' --branch '${q(branch)}'
@@ -900,20 +1044,24 @@ function writeCronWrapper(sourceId: string, repoPath: string, branch: string): s
   return wrapper;
 }
 
-export function generateBrainPullPlist(label: string, wrapperPath: string, home: string, intervalSec: number): string {
-  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const xmlEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+export function generateBrainPullPlist(label: string, wrapperPath: string, gbrainDir: string, intervalSec: number): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>${esc(label)}</string>
-  <key>ProgramArguments</key><array><string>${esc(wrapperPath)}</string></array>
+  <key>Label</key><string>${xmlEsc(label)}</string>
+  <key>ProgramArguments</key><array><string>${xmlEsc(wrapperPath)}</string></array>
   <key>StartInterval</key><integer>${intervalSec}</integer>
-  <key>StandardOutPath</key><string>${esc(home)}/.gbrain/brain-pull.log</string>
-  <key>StandardErrorPath</key><string>${esc(home)}/.gbrain/brain-pull.err</string>
+  <key>StandardOutPath</key><string>${xmlEsc(gbrainDir)}/brain-pull.log</string>
+  <key>StandardErrorPath</key><string>${xmlEsc(gbrainDir)}/brain-pull.err</string>
 </dict>
 </plist>`;
 }
+
+export const plistMatchesWrapper = (plistBody: string, wrapperPath: string): boolean =>
+  plistBody.includes(`<string>${xmlEsc(wrapperPath)}</string>`);
 
 export function installDurabilityCron(
   sourceId: string,
@@ -936,58 +1084,155 @@ export function installDurabilityCron(
         'Run `gbrain sources harden <id>` on a persistent machine to add the scheduled pull.',
     };
   }
+  if (platform !== 'darwin' && /[\r\n]/.test(cronWrapperPath(sourceId))) return { status: 'needs_attention', detail: 'crontab install refused: wrapper path contains a newline' };
   const wrapper = dryRun ? cronWrapperPath(sourceId) : writeCronWrapper(sourceId, repoPath, branch);
-  const home = process.env.HOME || '';
+  const runtimeEnv = process.env;
   if (platform === 'darwin') {
     const plistPath = launchdPlistPath(sourceId);
     if (dryRun) return { status: 'fixed', detail: `would install launchd ${cronLabel(sourceId)} every ${intervalSec}s (dry-run)` };
     mkdirSync(dirname(plistPath), { recursive: true });
-    writeFileSync(plistPath, generateBrainPullPlist(cronLabel(sourceId), wrapper, home, intervalSec));
-    try { execSync(`launchctl unload "${plistPath}" 2>/dev/null`, { stdio: 'ignore' }); } catch { /* */ }
-    try { execSync(`launchctl load "${plistPath}"`, { stdio: 'ignore' }); } catch { /* loaded best-effort */ }
+    writeFileSync(plistPath, generateBrainPullPlist(cronLabel(sourceId), wrapper, gbrainHome(), intervalSec));
+    try { execFileSync('launchctl', ['unload', plistPath], { stdio: 'ignore', env: runtimeEnv }); } catch { /* */ }
+    try { execFileSync('launchctl', ['load', plistPath], { stdio: 'ignore', env: runtimeEnv }); } catch { /* loaded best-effort */ }
     return { status: 'fixed', detail: `launchd ${cronLabel(sourceId)} every ${intervalSec}s` };
   }
   // Linux: crontab line, deduped on the label marker.
   const minutes = Math.max(1, Math.round(intervalSec / 60));
   const marker = `# ${cronLabel(sourceId)}`;
-  const cronLine = `*/${minutes} * * * * ${wrapper} ${marker}`;
+  const cronLine = `*/${minutes} * * * * ${shq(wrapper).replace(/%/g, '\\%')} ${marker}`;
   if (dryRun) return { status: 'fixed', detail: `would install crontab (every ${minutes}m) (dry-run)` };
-  // env: process.env on both calls — Bun otherwise resolves `crontab` against
+  // env: runtimeEnv on the write (readUserCrontab passes it too) — Bun otherwise resolves `crontab` against
   // the STARTUP env snapshot, making runtime PATH changes (and PATH-shimmed
   // test fakes) invisible (the workspace-push.ts / status.ts precedent).
-  let existingCron = '';
-  try { existingCron = execSync('crontab -l 2>/dev/null', { encoding: 'utf-8', env: process.env }); } catch { /* none */ }
-  const kept = existingCron.split('\n').filter(l => l && !l.includes(marker));
+  let existingCron: string;
+  try { existingCron = readUserCrontab(); } catch (e) { return { status: 'needs_attention', detail: `crontab install refused: ${(e as Error).message}` }; }
+  const kept = crontabLines(existingCron).filter(l => !hasCronMarker(l, marker));
   const next = [...kept, cronLine, ''].join('\n');
   try {
-    execSync('crontab -', { input: next, stdio: ['pipe', 'ignore', 'ignore'], env: process.env });
+    assertCrontabUnchanged(existingCron);
+    execFileSync('crontab', ['-'], { input: next, stdio: ['pipe', 'ignore', 'ignore'], env: runtimeEnv });
     return { status: 'fixed', detail: `crontab every ${minutes}m` };
   } catch (e) {
-    return { status: 'needs_attention', detail: `crontab install failed: ${(e as Error).message.slice(0, 120)}` };
+    return { status: 'needs_attention', detail: `crontab install failed: ${(e as Error).message.slice(0, 160)}` };
   }
 }
 
-function removeDurabilityCron(sourceId: string): boolean {
+function hasCronMarker(line: string, marker: string): boolean {
+  let idx = line.indexOf(marker);
+  while (idx !== -1) {
+    const end = idx + marker.length;
+    if (end === line.length || /\s/.test(line[end]!)) return true;
+    idx = line.indexOf(marker, end);
+  }
+  return false;
+}
+
+function parseSingleQuotedShellArg(line: string, flag: string): string | null {
+  const needle = `${flag} '`;
+  const start = line.indexOf(needle);
+  if (start === -1) return null;
+  let i = start + needle.length;
+  let out = '';
+  while (i < line.length) {
+    if (line[i] === "'") {
+      if (line.slice(i, i + 4) === "'\\''") {
+        out += "'";
+        i += 4;
+        continue;
+      }
+      return out;
+    }
+    out += line[i]!;
+    i++;
+  }
+  return null;
+}
+
+export function extractCronWrapperRepoPath(body: string): string | null {
+  for (const line of body.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('exec ') || !trimmed.includes(' sources pull ')) continue;
+    return parseSingleQuotedShellArg(trimmed, '--path');
+  }
+  return null;
+}
+
+function canonicalComparePath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- comparison-only normalization for operator-configured repo paths (never opens or writes the resolved path)
+    return resolve(p);
+  }
+}
+
+function cronWrapperMatchesRepoPath(sourceId: string, expectedRepoPath: string): boolean {
+  if (!expectedRepoPath || !isHostAbsolutePath(expectedRepoPath)) return false;
+  const wrapper = cronWrapperPath(sourceId);
+  if (!existsSync(wrapper)) return false;
+  let body: string;
+  try { body = readFileSync(wrapper, 'utf-8'); } catch { // silent-read-ok: unreadable wrapper fails closed (cannot prove ownership)
+    return false;
+  }
+  const captured = extractCronWrapperRepoPath(body);
+  if (!captured || !isHostAbsolutePath(captured)) return false;
+  const capturedCanon = canonicalComparePath(captured);
+  if (capturedCanon === canonicalComparePath(expectedRepoPath)) return true;
+  try {
+    if (capturedCanon === canonicalComparePath(resolveRepoRoot(expectedRepoPath))) return true;
+  } catch { // silent-read-ok: checkout may already be deleted or outside a git repo; direct match above already ran
+  }
+  return false;
+}
+
+export function removeDurabilityCron(sourceId: string, dryRun = false, expectedRepoPath?: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (expectedRepoPath !== undefined && !cronWrapperMatchesRepoPath(sourceId, expectedRepoPath)) return false;
+  const runtimeEnv = process.env;
+  const wrapper = cronWrapperPath(sourceId);
+  const defangWrapper = () => {
+    try { if (existsSync(wrapper)) rmSync(wrapper); } catch { // silent-read-ok: best-effort wrapper defang; preserve primary plist/crontab error
+    }
+  };
   let removed = false;
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     const plistPath = launchdPlistPath(sourceId);
     if (existsSync(plistPath)) {
-      try { execSync(`launchctl unload "${plistPath}" 2>/dev/null`, { stdio: 'ignore' }); } catch { /* */ }
-      rmSync(plistPath); removed = true;
+      let owned = expectedRepoPath === undefined;
+      if (!owned) {
+        try { owned = plistMatchesWrapper(readFileSync(plistPath, 'utf-8'), wrapper); } catch { // silent-read-ok: unreadable plist fails closed (cannot prove ownership)
+          owned = false;
+        }
+      }
+      if (owned) {
+        if (!dryRun) {
+          try { execFileSync('launchctl', ['unload', plistPath], { stdio: 'ignore', env: runtimeEnv }); } catch { // silent-read-ok: launchd job may already be unloaded
+          }
+          try { rmSync(plistPath); } catch (err) { defangWrapper(); throw err; }
+        }
+        removed = true;
+      }
     }
   } else {
     const marker = `# ${cronLabel(sourceId)}`;
-    try {
-      const cur = execSync('crontab -l 2>/dev/null', { encoding: 'utf-8' });
-      if (cur.includes(marker)) {
-        const next = cur.split('\n').filter(l => l && !l.includes(marker)).join('\n') + '\n';
-        execSync('crontab -', { input: next, stdio: ['pipe', 'ignore', 'ignore'] });
-        removed = true;
+    let cur = '';
+    try { cur = readUserCrontab(); } catch (err) {
+      if (existsSync(wrapper)) { if (!dryRun) defangWrapper(); throw err; } // without a wrapper gbrain has no job here
+    }
+    const matchesCronLine = (l: string) => hasCronMarker(l, marker) && (expectedRepoPath === undefined || l.includes(shq(wrapper).replace(/%/g, '\\%')) || l.includes(wrapper));
+    const lines = crontabLines(cur);
+    if (lines.some(matchesCronLine)) {
+      if (!dryRun) {
+        const kept = lines.filter(l => !matchesCronLine(l));
+        const next = kept.length > 0 ? kept.join('\n') + '\n' : '';
+        try { assertCrontabUnchanged(cur); execFileSync('crontab', ['-'], { input: next, stdio: ['pipe', 'ignore', 'ignore'], env: runtimeEnv }); } catch (err) { defangWrapper(); throw err; }
       }
-    } catch { /* none */ }
+      removed = true;
+    }
   }
-  const wrapper = cronWrapperPath(sourceId);
-  if (existsSync(wrapper)) { rmSync(wrapper); removed = true; }
+  if (existsSync(wrapper)) {
+    if (!dryRun) rmSync(wrapper);
+    removed = true;
+  }
   return removed;
 }
 
@@ -1020,7 +1265,8 @@ export function acceptPat(opts: { patFile?: string }): AcceptPatResult | null {
 // ── Orchestration ───────────────────────────────────────────────────────────
 
 function isGitRepo(repoPath: string): boolean {
-  return existsSync(join(repoPath, '.git'));
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- repoPath is an operator-configured local checkout validated absolute by isHostAbsolutePath; '.git' is a constant segment
+  return !!repoPath && isHostAbsolutePath(repoPath) && existsSync(join(repoPath, '.git'));
 }
 
 /**
@@ -1029,6 +1275,26 @@ function isGitRepo(repoPath: string): boolean {
  * the source dir while the enclosing repo owns `.git` — hardening must
  * assert/operate on the PARENT repo, not fail on the subdir's missing `.git`.
  */
+/**
+ * GBRA-180: a source whose root sits below the checkout toplevel (a brain folder inside a larger repository)
+ * records that root in `gbrain.sourceRoot`, so `gbrain git commit-push` refuses commits and publishes that
+ * change files outside it. A source at the toplevel records nothing unless another source already narrowed
+ * the checkout. Best-effort.
+ */
+function recordSourceRoot(top: string, sourcePath: string): void {
+  const run = (args: string[]) => execFileSync('git', ['-C', top, 'config', '--local', ...args], {
+    stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000, env: gitChildEnv({ ...GIT_ENV }) }).toString();
+  try {
+    const rel = relative(realpathSync(top), realpathSync(sourcePath)).split(sep).join('/');
+    if (relativeEscapesRoot(rel)) return;
+    let current: string[] = [];
+    try { current = run(['--get-all', SOURCE_ROOT_CONFIG]).split('\n').map(v => v.trim()).filter(Boolean); } catch { /* unset */ }
+    const value = rel || '.';
+    if (current.includes(value) || (!rel && !current.length)) return;
+    run(['--add', SOURCE_ROOT_CONFIG, value]);
+  } catch { /* best-effort: without it commit-push treats the whole checkout as the root */ }
+}
+
 function resolveRepoRoot(path: string): string {
   try {
     return execFileSync('git', ['-C', path, 'rev-parse', '--show-toplevel'], {
@@ -1061,6 +1327,7 @@ function pullDetail(o: PullOutcome): { status: StepStatus; detail: string } {
     case 'advanced': return { status: 'fixed', detail: `advanced ${o.from.slice(0, 7)}→${o.to.slice(0, 7)}` };
     case 'skipped_dirty': return { status: 'skipped', detail: 'working tree dirty — pull skipped (in-progress edits preserved)' };
     case 'skipped_busy': return { status: 'skipped', detail: 'another writer holds the commit lock — pull skipped; the next run catches up' };
+    case 'blocked':
     case 'conflict_aborted': return { status: 'needs_attention', detail: o.detail };
   }
 }
@@ -1129,6 +1396,7 @@ export async function hardenBrainRepo(opts: HardenOpts): Promise<DurabilityRepor
       gitConfigSet(repoPath, 'merge.autoStash', 'false');
       gitConfigSet(repoPath, 'pull.ff', 'only');
     } catch { /* best-effort: the helper still resolves gbrain from PATH */ }
+    recordSourceRoot(repoPath, opts.repoPath);
   }
   // 4. committed helper
   push('helper', installHelper(repoPath, dryRun));
@@ -1174,12 +1442,13 @@ function commitScaffolding(repoPath: string, branch: string, redact: (s: string)
   const resolver = findResolverFile(repoPath);
   if (resolver) paths.push(relative(repoPath, resolver));
   try {
-    const r = commitAndPush({ repo: repoPath, paths, cwd: repoPath, message: 'chore(gbrain): install brain durability scaffolding' });
+    const r = commitAndPush({ repo: repoPath, paths, cwd: repoPath, message: 'chore(gbrain): install brain durability scaffolding', allowOutsideSourceRoot: true });
     if (r.branch !== branch) return { status: 'needs_attention', detail: `checkout is on ${r.branch}, not ${branch}` };
     if (r.outcome === 'nothing_to_commit') return { status: 'ok', detail: 'scaffolding already committed' };
     return { status: 'fixed', detail: `committed + pushed durability scaffolding${r.checkout === 'lagging' ? ` (checkout lagging: ${r.lagging_reason})` : ''}` };
   } catch (e) {
-    return { status: 'needs_attention', detail: redact(`scaffolding commit/push failed: ${(e as Error).message.slice(0, 140)}`) };
+    const code = (e as { code?: unknown }).code;
+    return { status: 'needs_attention', detail: redact(`scaffolding commit/push failed${typeof code === 'string' ? ` (${code})` : ''}: ${(e as Error).message.slice(0, 140)}`) };
   }
 }
 
@@ -1197,13 +1466,51 @@ function headMatchesOrigin(repoPath: string, branch: string): boolean {
  *  committed content (helper, resolver block) intact. Idempotent. */
 export async function unhardenBrainRepo(opts: UnhardenOpts): Promise<DurabilityStep[]> {
   const { repoPath, sourceId } = opts;
+  const dryRun = opts.dryRun === true;
   const steps: DurabilityStep[] = [];
-  const cronRemoved = removeDurabilityCron(sourceId);
-  steps.push({ step: 'cron', status: cronRemoved ? 'fixed' : 'skipped', detail: cronRemoved ? 'cron removed' : 'no cron' });
-  const hookRemoved = isGitRepo(repoPath) ? uninstallLocalHook(repoPath) : false;
-  steps.push({ step: 'hook', status: hookRemoved ? 'fixed' : 'skipped', detail: hookRemoved ? 'hook removed' : 'no gbrain hook' });
-  const credRemoved = isGitRepo(repoPath) ? removeCredentialWiring(repoPath) : false;
-  steps.push({ step: 'credential', status: credRemoved ? 'fixed' : 'skipped', detail: credRemoved ? 'credential wiring removed' : 'no gbrain credential wiring' });
+  const failures: Error[] = [];
+  const runStep = (step: StepName, fn: () => boolean, okMsg: string, skipMsg: string) => {
+    try {
+      const done = fn();
+      steps.push({ step, status: done ? 'fixed' : 'skipped', detail: done ? (dryRun ? `would remove ${okMsg} (dry-run)` : `${okMsg} removed`) : skipMsg });
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      failures.push(err);
+      steps.push({ step, status: 'needs_attention', detail: `${step} teardown failed: ${err.message.slice(0, 120)}` });
+    }
+  };
+  runStep('cron', () => removeDurabilityCron(sourceId, dryRun, opts.verifyCronOwnership ? repoPath : undefined), 'cron', 'no cron');
+  const gitRepo = isGitRepo(repoPath);
+  runStep('hook', () => (gitRepo ? (dryRun ? isDurabilityHardened(repoPath) : uninstallLocalHook(repoPath)) : false), 'hook', 'no gbrain hook');
+  runStep('credential', () => (gitRepo ? (dryRun ? gitConfigGet(repoPath, CRED_MANAGED_KEY, true) === 'true' : removeCredentialWiring(repoPath)) : false), 'credential wiring', 'no gbrain credential wiring');
   opts.logger?.(steps.map(s => `[${s.step}] ${s.status}: ${s.detail}`).join('\n'));
+  if (failures.length > 0) throw new Error(failures.map(f => f.message).join('; '));
   return steps;
+}
+
+/**
+ * Best-effort post-commit durability teardown for a deleted source row.
+ * Fail-closed on ownership: skips teardown when repoPath is absent/non-absolute,
+ * and verifies the cron wrapper's captured --path matches repoPath before removing
+ * any host crontab/launchd entry so a mounted brain cannot disable another brain's job.
+ */
+export async function teardownDeletedSourceDurability(
+  sourceId: string,
+  repoPath: string | null | undefined,
+  logger?: (line: string) => void,
+): Promise<void> {
+  if (!repoPath || !isHostAbsolutePath(repoPath)) return;
+  try {
+    await unhardenBrainRepo({
+      repoPath,
+      sourceId,
+      verifyCronOwnership: true,
+      ...(logger ? { logger } : {}),
+    });
+  } catch (e) {
+    console.error(
+      `[gbrain] source row "${sourceId}" is deleted, but durability teardown failed (non-fatal): ${(e as Error).message}. ` +
+      `Residue may remain${repoPath ? ` at ${repoPath}` : ''} (git hardening / cron entry / stored credential) — \`gbrain doctor\` surfaces it.`,
+    );
+  }
 }

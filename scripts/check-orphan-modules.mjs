@@ -42,6 +42,9 @@ const SELF = 'scripts/check-orphan-modules.mjs';
 // even tests. SHRINK-ONLY: a stale entry (module became reachable or was
 // deleted) fails the guard so the list can't rot.
 const ALLOWLIST = new Map([
+  ['src/core/engine-sql/writer-status.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
+  ['src/core/shared-skills/rust-publication.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
+  ['src/core/engine-sql/projection-backlog.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
   // Empty: every module is reachable from an entrypoint or a test.
 ]);
 
@@ -54,6 +57,15 @@ const ALLOWLIST = new Map([
 // reason 'script-reachable', which the guard verifies.
 const PERMITTED_TEST_ONLY = [
   { path: 'src/core/bootstrap/template-repo.ts', reason: 'script-reachable' },
+
+  { path: 'src/core/google/provenance.ts', reason: 'held: Google provenance lister (GST-3849 PR 1) lands ahead of its callers, the per-account purge and eval suppression in the approved Google Workspace plan; the PR that wires the first caller removes this entry' },
+  { path: 'src/core/oidc/config.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/discovery.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/errors.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/grant-projection.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/index.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/jwt.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/verifier.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
   { path: 'src/eval/longmemeval/diagnostics.ts', reason: 'script-reachable' },
   { path: 'src/eval/longmemeval/evidence-brief.ts', reason: 'held: eval-only wave 1 brief builder (10x memory advantage plan A3), loaded by path from gbrain-evals eval/runner/pilot; product wiring is plan item A8, conditional on the A5 pilot' },
   { path: 'src/eval/longmemeval/evidence-packet.ts', reason: 'script-reachable' },
@@ -66,6 +78,7 @@ const PERMITTED_TEST_ONLY = [
   { path: 'src/core/progressive-batch/orchestrator.ts', reason: 'held: TODOS.md keeps an open item to re-compose progressive-batch with --workers on the 3 reindex sites (callers dropped in the v0.41.17.0 merge)' },
   { path: 'src/core/progressive-batch/retrofit-wrap.ts', reason: 'held: progressive-batch re-compose item still open in TODOS.md' },
   { path: 'src/core/progressive-batch/stage-report.ts', reason: 'held: progressive-batch re-compose item still open in TODOS.md' },
+  { path: 'src/commands/sources-writer-movement.ts', reason: 'held: released updaters from about v0.60.150 to v0.60.248 import this path into the old process after the swap, so it stays a leaf no current runtime imports (GST-2688, test/upgrade-old-updater-leaf.test.ts)' },
   { path: 'src/core/ingestion/daemon.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision (public gbrain/ingestion export, docs/guides/data-ingestion.md)' },
   { path: 'src/core/ingestion/dedup.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision' },
   { path: 'src/core/ingestion/skillpack-load.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision' },
@@ -73,6 +86,9 @@ const PERMITTED_TEST_ONLY = [
   { path: 'src/core/ingestion/sources/gstack-learnings.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision' },
   { path: 'src/core/ingestion/sources/inbox-folder.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision (docs/guides/data-ingestion.md promises the inbox folder)' },
   { path: 'src/core/ingestion/sources/markdown-greenfield.ts', reason: 'held: ingestion cluster awaits a wire-up vs delete product decision (docs/migrations/v0.41.2-markdown-greenfield.md)' },
+  { path: 'src/service-connect/grants.ts', reason: 'held: GBrain Connect PR 1 lands the read-only runtime ahead of its command; the PR that adds the command removes these entries' },
+  { path: 'src/service-connect/main.ts', reason: 'held: GBrain Connect PR 1 lands the read-only runtime ahead of its command; the PR that adds the command removes these entries' },
+  { path: 'src/service-connect/runtime.ts', reason: 'held: GBrain Connect PR 1 lands the read-only runtime ahead of its command; the PR that adds the command removes these entries' },
 ];
 
 const RULES = {

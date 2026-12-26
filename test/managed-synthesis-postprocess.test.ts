@@ -12,18 +12,25 @@ import { OperationError } from '../src/core/ops/contract.ts';
 import { acquireWorktree, getWorktreeBinding } from '../src/core/persistence/ownership.ts';
 import { __setMaintenanceWriteWaitForTests } from '../src/core/persistence/maintenance-wait.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
+import { registerLocalWriter } from '../src/core/persistence/identity.ts';
+import { operationsByName } from '../src/core/operations.ts';
 import { clientRequestUuid } from '../src/core/persistence/preconditions.ts';
-import { COMMITTED_OUTPUT_REQUESTS_SQL, journaledPageSlug } from '../src/core/cycle/synthesize-postprocess.ts';
+import { COMMITTED_OUTPUT_REQUESTS_SQL, journaledPageSlug, POSTPROCESS_CONFLICTS_KEY } from '../src/core/cycle/synthesize-postprocess.ts';
 import { POSTPROCESS_PENDING_KEY } from '../src/core/cycle/synthesize-postprocess-deferral.ts';
 import { requestIndexesCheck } from '../src/commands/doctor/checks/persistence-requests.ts';
 import { PERSISTENCE_REQUEST_ID_INDEX } from '../src/core/persistence/schema.ts';
 import { buildIndexOnline } from '../src/core/schema-migrations/helpers.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
+import { runCompactionPass } from '../src/core/persistence/compaction-pass.ts';
+import { RECEIPT_TARGET_KEY } from '../src/core/persistence/limits.ts';
+import { declarePersistenceProtocol } from '../src/core/persistence/protocol.ts';
+import { isTerminal as isTerminalRequest, type RequestState as PersistenceRequestState } from '../src/core/persistence/model.ts';
 import { configureGateway, resetGateway, __setChatTransportForTests, __setEmbedTransportForTests, __setDecideTransportForTests } from '../src/core/ai/gateway.ts';
 import { flushDecideWrites } from '../src/core/ai/decide/store.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import * as staleEmbedding from '../src/core/embed-stale.ts';
 import { testBackends } from './helpers/test-backends.ts';
+import { freezeCorpusSessions } from './helpers/frozen-corpus.ts';
 import { childCommittedOrdinaryCycle, interruptAfterChild, laterQuote, managedSynthesisFixture, outputSlug, type SynthesisFixture } from './helpers/managed-synthesis-fixture.ts';
 
 const backends = testBackends();
@@ -108,6 +115,21 @@ test('managed native synthesis quarantines interpretations around valid evidence
       }
     }
   }, 1, [supported, ...unsupported, 'Related context: [[people/example]].'].join('\n\n'));
+}, 120_000);
+
+test('GBRA-60: a child that verifies and stamps writes each output once; postprocessing counts its repair and publishes nothing', async () => {
+  await managedSynthesisFixture(engines, async ({ engine, sourceId, opts }) => {
+    const report = await runPhaseSynthesize(engine, opts);
+    expect(report.status).toBe('ok');
+    expect((report.details.synthesis as { quote_verify: { pages_repaired: number } }).quote_verify.pages_repaired).toBe(1);
+    const slug = await outputSlug(engine, sourceId);
+    const page = (await engine.readPageSnapshot(slug, { sourceId }))!.page;
+    expect({ stamped: page.frontmatter.dream_generated, invented: page.compiled_truth.includes('"an entirely invented') }).toEqual({ stamped: true, invented: false });
+    const [{ n: versions }] = await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM page_versions v JOIN pages p ON p.id=v.page_id WHERE p.source_id=$1 AND p.slug=$2', [sourceId, slug]);
+    const [{ n: postprocessed }] = await engine.executeRaw<{ n: number }>(
+      "SELECT count(*)::int AS n FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_maintenance_page'", [sourceId, slug]);
+    expect({ versions, postprocessed }).toEqual({ versions: 0, postprocessed: 0 });
+  }, 1, undefined, true);
 }, 120_000);
 
 /**
@@ -241,17 +263,29 @@ test('#6616: a committed output that does not match source, incarnation, revisio
       expect(await loadCommittedSynthesisOutputs(engine, { ...authority, writer }, ids)).toEqual([]);
     }
     const spent = calls();
+    const originalSlug = await outputSlug(engine, sourceId);
     for (const [input, output] of [
       [{ ...tool.input, slug: 'wiki/personal/reflections/unrelated' }, tool.output],
       [tool.input, { ...tool.output, revision: randomUUID() }],
       [tool.input, { ...tool.output, state: 'queued' }],
     ]) {
+      await engine.unsetConfig(POSTPROCESS_CONFLICTS_KEY);
       await engine.executeRaw(`UPDATE subagent_tool_executions SET input=$2::text::jsonb,output=$3::text::jsonb WHERE job_id=$1 AND tool_name='brain_put_page'`,
         [ids[0], JSON.stringify(input), JSON.stringify(output)]);
       expect(await loadCommittedSynthesisOutputs(engine, authority, ids)).toEqual([]);
+      // #12095: an unmatched output is still refused (never verified or stamped), and settles once as recovery_required instead of wedging the phase.
       const refused = await runPhaseSynthesize(engine, opts);
-      expect(refused.status).toBe('fail');
-      expect(refused.error?.code).toBe('SYNTH_PHASE_FAIL');
+      expect(refused.status).toBe('warn');
+      expect(refused.details.pages_written).toBe(0);
+      expect(refused.details.postprocess_conflicts).toEqual([
+        expect.objectContaining({
+          slug: String(input.slug),
+          source_id: sourceId,
+          code: 'recovery_required',
+          fix: expect.objectContaining({ argv: ['gbrain', 'sources', 'writer', 'status', '--source', sourceId, '--json'] }),
+        }),
+      ]);
+      expect((await engine.readPageSnapshot(originalSlug, { sourceId }))!.page.frontmatter.dream_generated).toBeUndefined();
       expect(calls()).toBe(spent);
     }
   });
@@ -336,6 +370,29 @@ test('a maintenance-only frontmatter drift after the child commit is adopted (#6
     expect(replay.status).toBe('ok');
     expect(replay.details.pages_written).toBe(0);
     expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(snapshot.revision);
+  });
+}, 120_000);
+
+test('GBRA-108: receipt housekeeping keeps an interrupted child output, so a later pass still verifies it after a maintenance drift', async () => {
+  await fixture(async ({ engine, sourceId, opts, calls }) => {
+    await interruptAfterChild(engine, sourceId, opts);
+    const slug = await outputSlug(engine, sourceId);
+    await maintenanceFrontmatterDrift(engine, sourceId, slug);
+    await disposePersistenceConsumer(engine);
+    // Ten days later, with receipt storage above the housekeeping target, housekeeping runs before synthesis does.
+    await engine.transaction(async tx => { await declarePersistenceProtocol(tx);
+      await tx.executeRaw("UPDATE persistence_requests SET created_at=created_at-interval '10 days',completed_at=completed_at-interval '10 days'"); });
+    await engine.setConfig(RECEIPT_TARGET_KEY, '1');
+    await runCompactionPass(engine, { hostId: 'host-a' });
+    const [child] = await engine.executeRaw<{ compacted: boolean }>(
+      "SELECT compacted FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND operation='put_page' AND state='committed' ORDER BY sequence LIMIT 1", [sourceId, slug]);
+    expect(child).toEqual({ compacted: false });
+    const spent = calls();
+    const recovered = await runPhaseSynthesize(engine, opts);
+    expect(recovered.status).toBe('ok');
+    expect(calls()).toBe(spent);
+    expect(recovered.details.pages_written).toBe(1);
+    expect((await engine.readPageSnapshot(slug, { sourceId }))!.page.compiled_truth).not.toContain('"an entirely invented');
   });
 }, 120_000);
 
@@ -528,6 +585,7 @@ test('#5854: a postprocess publish still pending after its wait is deferred, the
     const corpus = join(root, '..', 'corpus');
     mkdirSync(corpus);
     writeFileSync(join(corpus, basename(opts.inputFile)), readFileSync(opts.inputFile));
+    freezeCorpusSessions(corpus, sourceId);
     await engine.setConfig('dream.synthesize.session_corpus_dir', corpus);
     const ordinary = { brainDir: root, sourceId, dryRun: false };
     await interruptAfterChild(engine, sourceId, ordinary);
@@ -539,7 +597,7 @@ test('#5854: a postprocess publish still pending after its wait is deferred, the
     __setMaintenanceWriteWaitForTests(300);
     let deferred: Awaited<ReturnType<typeof runPhaseSynthesize>>;
     try { deferred = await runPhaseSynthesize(engine, ordinary); }
-    finally { __setMaintenanceWriteWaitForTests(null); await lock.release(); }
+    finally { __setMaintenanceWriteWaitForTests(null); await disposePersistenceConsumer(engine); await lock.release(); }
     expect(deferred.status).toBe('warn');
     expect(deferred.details.publish_pending).toBe(1);
     expect(deferred.details.publish_deferred).toBe('publish deferred (writer busy); finishes next cycle, no action needed');
@@ -548,7 +606,6 @@ test('#5854: a postprocess publish still pending after its wait is deferred, the
     const [pending] = await engine.executeRaw<{ request_id: string }>(
       "SELECT request_id::text FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_maintenance_page'", [sourceId, slug]);
     expect(pending).toBeDefined();
-    await disposePersistenceConsumer(engine);
     const next = await runPhaseSynthesize(engine, ordinary);
     expect(next.status).toBe('ok');
     expect(next.details.publish_pending).toBeUndefined();
@@ -787,3 +844,258 @@ test('#6757: three deferred passes in a row put a line on doctor persistence_req
     expect(await requestIndexesCheck(engine)).toMatchObject({ status: 'ok', message: 'Request-table indexes are valid.' });
   });
 }, 180_000);
+
+// A shared wait may leave admitted writes pending while later admissions hit an outstanding cap (#6916).
+for (const scope of ['principal', 'brain'] as const) {
+  test(`synthesis defers ${scope} outstanding admission and replays the same request IDs`, async () => {
+    const { MaintenanceWriteWait } = await import('../src/core/persistence/maintenance-wait.ts');
+    const { isWriteCapacityWait, outstandingCapacityOf } = await import('../src/core/persistence/admission-retry.ts');
+    await fixture(async f => {
+      const { engine, sourceId, root, calls } = f;
+      const { ordinary, jobsBefore, spent } = await childCommittedOrdinaryCycle(f);
+      const ready = await engine.executeRaw<{ slug: string }>(
+        "SELECT slug FROM pages WHERE source_id=$1 AND slug LIKE 'wiki/personal/reflections/session%' ORDER BY slug", [sourceId]);
+      expect(ready).toHaveLength(4);
+      const children = await engine.executeRaw<{ state: string }>(
+        "SELECT state FROM persistence_requests WHERE source_id=$1 AND operation='put_page' AND slug LIKE 'wiki/personal/reflections/session%'", [sourceId]);
+      expect(children).toHaveLength(4);
+      expect(children.every(r => r.state === 'committed')).toBe(true);
+      const baseline = await engine.executeRaw<{ outstanding_count: number | string }>('SELECT outstanding_count FROM persistence_counters');
+      expect(baseline.every(r => Number(r.outstanding_count) === 0)).toBe(true);
+      await disposePersistenceConsumer(engine);
+      const key = `persistence.limits.${scope}_outstanding`;
+      const previous = await engine.getConfig(key);
+      const events: unknown[] = [];
+      let restoreWait: (() => void) | undefined;
+      let msSpy: { mockRestore(): void } | undefined, observeSpy: { mockRestore(): void } | undefined, admitSpy: { mockRestore(): void } | undefined;
+      const binding = await getWorktreeBinding(engine, sourceId);
+      if (!binding) throw new Error('No worktree binding for publication barrier');
+      const lock = await acquireWorktree(binding, 1000);
+      if (!lock) throw new Error('Publication barrier was not acquired');
+      try {
+      restoreWait = __setMaintenanceWriteWaitForTests(300); // existing #5854 seam, same value
+      const originalMs = MaintenanceWriteWait.prototype.ms;
+      const originalObserve = MaintenanceWriteWait.prototype.observe;
+      const originalAdmit = journal.admitWrite;
+      msSpy = spyOn(MaintenanceWriteWait.prototype, 'ms').mockImplementation(function (this: InstanceType<typeof MaintenanceWriteWait>) {
+        const ms = originalMs.call(this); events.push({ kind: 'wait_ms', ms }); return ms;
+      });
+      observeSpy = spyOn(MaintenanceWriteWait.prototype, 'observe').mockImplementation(function (this: InstanceType<typeof MaintenanceWriteWait>, row) {
+        events.push({ kind: 'observe', request_id: row.request_id, state: row.state });
+        return originalObserve.call(this, row);
+      });
+      admitSpy = spyOn(journal, 'admitWrite').mockImplementation(async (...args) => {
+        const [eng, input] = args;
+        try {
+          const row = await originalAdmit(...args);
+          if (eng === engine && input.sourceId === sourceId) events.push({ kind: 'admitted', request_id: row.request_id, slug: row.slug,
+            state: row.state, counters: await engine.executeRaw('SELECT key,outstanding_count FROM persistence_counters ORDER BY key') });
+          return row;
+        } catch (error) {
+          if (eng === engine && input.sourceId === sourceId) events.push({ kind: 'refusal', request_id: input.requestId, slug: input.slug,
+            error: error instanceof Error ? { name: error.name, message: error.message } : String(error),
+            code: error instanceof OperationError ? error.code : null, detail: error instanceof OperationError ? error.detail : null,
+            classified: isWriteCapacityWait(error), capacity: error instanceof OperationError ? outstandingCapacityOf(error) : null,
+            counters: await engine.executeRaw('SELECT key,outstanding_count FROM persistence_counters ORDER BY key') });
+          throw error;
+        }
+      });
+        await engine.setConfig(key, '2'); // this entirely disposable scratch DB only
+        const report = await runPhaseSynthesize(engine, ordinary);
+        // Only this retryable refusal is a hold: nothing is published or stamped early.
+        expect(report.status).toBe('warn');
+        expect(report.error).toBeUndefined();
+        expect(report.details.pages_written).toBe(0);
+        expect(report.details.publish_pending).toBe(4);
+        expect(events.some(e => (e as { kind: string; ms?: number }).kind === 'wait_ms' && (e as { ms?: number }).ms === 0)).toBe(true);
+        const rows = await engine.executeRaw<{ state: PersistenceRequestState }>(
+          "SELECT state FROM persistence_requests WHERE source_id=$1 AND intent->>'kind'='managed_maintenance_page'", [sourceId]);
+        expect(rows).toHaveLength(2);
+        const refused = events.filter(e => (e as { kind: string }).kind === 'refusal') as Array<{ code: string; detail: string; classified: boolean; capacity: { outstanding: number; limit: number; scope: string }; request_id: string }>;
+        expect(refused).toHaveLength(2);
+        expect(new Set(refused.map(row => row.request_id)).size).toBe(2);
+        expect(events.filter(e => (e as { kind: string }).kind === 'admitted')).toHaveLength(2);
+        for (const refusal of refused) {
+          expect(refusal).toMatchObject({ code: 'queue_capacity', detail: 'outstanding=2 limit=2', classified: true, capacity: { outstanding: 2, limit: 2, scope } });
+          expect(await engine.executeRaw('SELECT request_id FROM persistence_requests WHERE request_id=$1::uuid', [refusal.request_id])).toEqual([]);
+        }
+        expect(rows.every(r => !isTerminalRequest(r) && ['queued', 'running', 'recovering'].includes(r.state))).toBe(true);
+        expect(await engine.getConfig('dream.synthesize.last_completion_ts')).toBeNull();
+        for (const { slug } of ready) expect((await engine.readPageSnapshot(slug, { sourceId }))!.page.frontmatter.dream_generated).not.toBe(true);
+        expect(calls()).toBe(spent);
+        expect(await engine.executeRaw('SELECT id FROM minion_jobs ORDER BY id')).toEqual(jobsBefore);
+      } finally {
+        try {
+          try { admitSpy?.mockRestore(); } finally { try { observeSpy?.mockRestore(); } finally { try { msSpy?.mockRestore(); } finally { restoreWait?.(); } } }
+        } finally {
+          try { if (previous === null) await engine.unsetConfig(key); else await engine.setConfig(key, previous); }
+          finally { await lock.release(); }
+        }
+        // fixture-level finally disposes the consumer even if validation throws.
+      }
+      // Ordinary recovery only after actual barrier release; pending is not written.
+      await disposePersistenceConsumer(engine);
+      const retained = await engine.executeRaw<{ request_id: string }>(
+        "SELECT request_id::text FROM persistence_requests WHERE source_id=$1 AND intent->>'kind'='managed_maintenance_page' ORDER BY sequence", [sourceId]);
+      const recovery = await runPhaseSynthesize(engine, ordinary);
+      expect(recovery.status).toBe('ok');
+      expect(calls()).toBe(spent);
+      expect(await engine.executeRaw('SELECT id FROM minion_jobs ORDER BY id')).toEqual(jobsBefore);
+      for (const { slug } of ready) expect((await engine.readPageSnapshot(slug, { sourceId }))!.page.frontmatter.dream_generated).toBe(true);
+      for (const row of retained) expect(await engine.executeRaw('SELECT state FROM persistence_requests WHERE request_id=$1::uuid', [row.request_id])).toEqual([{ state: 'committed' }]);
+      const refusedBeforeRelease = events.filter(e => (e as { kind: string }).kind === 'refusal') as Array<{ request_id: string }>;
+      expect(refusedBeforeRelease).toHaveLength(2);
+      // These IDs had NO row at refusal; ordinary replay must derive the SAME IDs, not allocate replacements.
+      for (const refusal of refusedBeforeRelease) expect(await engine.executeRaw(
+        'SELECT state FROM persistence_requests WHERE request_id=$1::uuid', [refusal.request_id])).toEqual([{ state: 'committed' }]);
+      expect((await engine.executeRaw<{ outstanding_count: number | string }>('SELECT outstanding_count FROM persistence_counters')).every(r => Number(r.outstanding_count) === 0)).toBe(true);
+      expect(await engine.getConfig('dream.synthesize.last_completion_ts')).not.toBeNull();
+      const stable = await engine.executeRaw('SELECT request_id::text,state FROM persistence_requests WHERE source_id=$1 ORDER BY sequence', [sourceId]);
+      expect((await runPhaseSynthesize(engine, ordinary)).status).toBe('ok');
+      expect(calls()).toBe(spent);
+      expect(await engine.executeRaw('SELECT id FROM minion_jobs ORDER BY id')).toEqual(jobsBefore);
+      expect(await engine.executeRaw('SELECT request_id::text,state FROM persistence_requests WHERE source_id=$1 ORDER BY sequence', [sourceId])).toEqual(stable);
+    }, 4);
+  }, 120_000); // original surrounding fixture cap, no enlargement
+}
+
+// Other refusal classes retain their original error and fail the phase.
+test('synthesis preserves non-outstanding publication refusals', async () => {
+  const { isWriteCapacityWait, outstandingCapacityOf } = await import('../src/core/persistence/admission-retry.ts');
+  const { deferPublishOrThrow } = await import('../src/core/cycle/synthesize-postprocess.ts');
+  const cases: Array<{ id: string; kind: string; code: string | null; message: string; detail: string | null; helper_expected: boolean; receipt_state?: string }> = [
+    {"id": "generic-error", "kind": "Error", "code": null, "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": false},
+    {"id": "plain-object", "kind": "plain-object", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": false},
+    {"id": "generic-queue", "kind": "OperationError", "code": "queue_capacity", "message": "Generic capacity failure.", "detail": null, "helper_expected": false},
+    {"id": "zero-principal-cap", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=0 limit=0", "helper_expected": true},
+    {"id": "zero-brain-cap", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: brain outstanding requests.", "detail": "outstanding=0 limit=0", "helper_expected": true},
+    {"id": "unknown-scope-structured", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: unknown resource.", "detail": "outstanding=2 limit=2", "helper_expected": true},
+    {"id": "intent-bytes", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal intent bytes.", "detail": null, "helper_expected": false},
+    {"id": "receipt-bytes", "kind": "OperationError", "code": "write_quota_exhausted", "message": "Reserved receipt bytes exhausted.", "detail": "persistence.limits.principal_terminal_bytes", "helper_expected": false},
+    {"id": "lifetime", "kind": "OperationError", "code": "write_quota_exhausted", "message": "Permanent request IDs exhausted.", "detail": "persistence.limits.principal_lifetime_ids", "helper_expected": false},
+    {"id": "permission", "kind": "OperationError", "code": "permission_denied", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": false},
+    {"id": "storage", "kind": "OperationError", "code": "storage_error", "message": "Storage unavailable.", "detail": "disk_full", "helper_expected": false},
+    {"id": "malformed-9", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=-1 limit=2", "helper_expected": false},
+    {"id": "malformed-10", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2 trailing", "helper_expected": false},
+    {"id": "malformed-11", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": " outstanding=2 limit=2", "helper_expected": false},
+    {"id": "malformed-12", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2", "helper_expected": false},
+    {"id": "malformed-13", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=NaN", "helper_expected": false},
+    {"id": "realcapacity-with-receipt-committed", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": true, "receipt_state": "committed"},
+    {"id": "realcapacity-with-receipt-queued", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": true, "receipt_state": "queued"},
+    {"id": "realcapacity-with-receipt-unknown", "kind": "OperationError", "code": "queue_capacity", "message": "Write capacity exhausted: principal outstanding requests.", "detail": "outstanding=2 limit=2", "helper_expected": true, "receipt_state": "unknown"},
+  ];
+  for (const item of cases) {
+    let error: unknown;
+    if (item.kind === 'plain-object') error = { code: item.code, message: item.message, detail: item.detail };
+    else if (item.kind === 'Error') error = Object.assign(new Error(item.message), { detail: item.detail });
+    else error = Object.assign(new OperationError(item.code as ConstructorParameters<typeof OperationError>[0], item.message, 'Inspect the refused publication.'), { detail: item.detail ?? undefined });
+    if (item.receipt_state) Object.assign(error as object, { writeRequest: { request_id: '00000000-0000-4000-8000-000000000001', state: item.receipt_state } });
+    expect(isWriteCapacityWait(error), item.id).toBe(item.helper_expected);
+    if (item.id === 'unknown-scope-structured') expect(outstandingCapacityOf(error as OperationError).scope).toBeNull();
+    let caught: unknown = Symbol('not-thrown');
+    try { deferPublishOrThrow(error, 'refused-publication'); } catch (failure) { caught = failure; }
+    expect(caught, item.id).toBe(error);
+  }
+});
+
+/**
+ * #8110: a postprocess that committed under an earlier local CLI writer registration settles after
+ * `gbrain auth local-writer register cli --replace` revokes that registration, instead of re-deriving the page and
+ * failing revision_conflict on every pass; another (remote) principal still cannot read that receipt.
+ */
+test('#8110: a committed postprocess settles after the local CLI writer is replaced; a remote principal still cannot read its receipt', async () => {
+  await fixture(async ({ engine, sourceId, opts, calls }) => {
+    await interruptAfterChild(engine, sourceId, opts);
+    const slug = await outputSlug(engine, sourceId);
+    const read = engine.readPageSnapshot;
+    const spy = spyOn(engine, 'readPageSnapshot').mockImplementation(async function (this: BrainEngine, target, options) {
+      if (this === engine && target.includes('dream-cycle-summaries/') && options?.sourceId === sourceId) throw new Error('simulated phase interruption after postprocessing commit');
+      return read.call(this, target, options);
+    });
+    try { expect((await runPhaseSynthesize(engine, opts)).status).toBe('fail'); } finally { spy.mockRestore(); }
+    const [postprocess] = await engine.executeRaw<{ request_id: string; principal_id: string; state: string }>(
+      "SELECT request_id,principal_id,state FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_maintenance_page'", [sourceId, slug]);
+    expect(postprocess.state).toBe('committed');
+    const processed = (await engine.readPageSnapshot(slug, { sourceId }))!;
+    await disposePersistenceConsumer(engine);
+    const replacement = await registerLocalWriter(engine, 'cli', undefined, true);
+    expect(replacement.id).not.toBe(postprocess.principal_id);
+    const spent = calls();
+    const replay = await runPhaseSynthesize(engine, opts);
+    expect({ status: replay.status, error: replay.error }).toEqual({ status: 'ok', error: undefined });
+    expect(replay.details.pages_written).toBe(0);
+    expect(calls()).toBe(spent);
+    expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(processed.revision);
+    expect(await engine.executeRaw("SELECT 1 FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_maintenance_page' AND principal_id<>$3",
+      [sourceId, slug, postprocess.principal_id])).toEqual([]);
+    const clientId = `remote-${randomUUID().slice(0, 8)}`;
+    await engine.executeRaw(`INSERT INTO oauth_clients (client_id, client_name, scope, source_id, federated_read)
+      VALUES ($1, $1, 'read write', $2, ARRAY[$2])`, [clientId, sourceId]);
+    const remote = { engine, sourceId, remote: true as const, config: { engine: engine.kind, embedding_disabled: true }, dryRun: false,
+      logger: { info() {}, warn() {}, error() {} }, auth: { token: 'remote-token', clientId, principal: { kind: 'oauth_client' as const, id: clientId }, scopes: ['read', 'write'], sourceId } };
+    const error = await operationsByName.get_write_request!.handler(remote as never, { request_id: postprocess.request_id }).then(() => null, e => e);
+    expect(error).toBeInstanceOf(OperationError);
+    expect(error.code).toBe('not_found');
+    expect(await journal.getWriteRequest(engine, { kind: 'oauth_client', id: clientId }, postprocess.request_id)).toBeNull();
+  });
+}, 120_000);
+
+
+test('#8110: a child output whose stdio writer was replaced warns once and is left alone, instead of failing every pass', async () => {
+  await fixture(async ({ engine, sourceId, opts, calls }) => {
+    await interruptAfterChild(engine, sourceId, opts);
+    const slug = await outputSlug(engine, sourceId);
+    const [child] = await engine.executeRaw<{ principal_kind: string; principal_id: string }>(
+      "SELECT principal_kind,principal_id FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND operation='put_page' AND state='committed'", [sourceId, slug]);
+    const replacement = await registerLocalWriter(engine, 'stdio', undefined, true);
+    expect({ kind: child.principal_kind, replaced: replacement.id !== child.principal_id }).toEqual({ kind: 'local_stdio', replaced: true });
+    const before = (await engine.readPageSnapshot(slug, { sourceId }))!;
+    const spent = calls();
+    const recovered = await runPhaseSynthesize(engine, opts);
+    expect({ status: recovered.status, error: recovered.error }).toEqual({ status: 'warn', error: undefined });
+    expect(recovered.details.postprocess_conflicts).toEqual([expect.objectContaining({ slug, code: 'permission_denied' })]);
+    expect(calls()).toBe(spent);
+    expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(before.revision);
+    await disposePersistenceConsumer(engine);
+    const again = await runPhaseSynthesize(engine, opts);
+    expect({ status: again.status, conflicts: again.details.postprocess_conflicts }).toEqual({ status: 'ok', conflicts: undefined });
+  });
+}, 120_000);
+
+test('Wave B1: pre-commit validation refuses malformed dream_cycle_date before committing and warns cleanly', async () => {
+  await fixture(async ({ engine, sourceId, opts }) => {
+    await interruptAfterChild(engine, sourceId, opts);
+    const slug = await outputSlug(engine, sourceId);
+    const before = (await engine.readPageSnapshot(slug, { sourceId }))!;
+    const origRead = engine.readPageSnapshot;
+    const spy = spyOn(engine, 'readPageSnapshot').mockImplementation(async function (this: BrainEngine, target, options) {
+      const snap = await origRead.call(this, target, options);
+      if (snap && this === engine && target === slug && options?.sourceId === sourceId) {
+        return {
+          ...snap,
+          page: {
+            ...snap.page,
+            frontmatter: { ...snap.page.frontmatter, dream_cycle_date: 'not-a-date', dream_created_cycle_date: 'not-a-date' },
+          },
+        };
+      }
+      return snap;
+    });
+    let recovered: Awaited<ReturnType<typeof runPhaseSynthesize>>;
+    try {
+      recovered = await runPhaseSynthesize(engine, opts);
+    } finally {
+      spy.mockRestore();
+    }
+    expect({ status: recovered.status, error: recovered.error }).toEqual({ status: 'warn', error: undefined });
+    expect(recovered.details.postprocess_conflicts).toEqual([
+      expect.objectContaining({ slug, code: 'precommit_validation_failed' }),
+    ]);
+    expect(await engine.executeRaw(
+      "SELECT 1 FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_maintenance_page'",
+      [sourceId, slug],
+    )).toEqual([]);
+    expect((await engine.readPageSnapshot(slug, { sourceId }))!.revision).toBe(before.revision);
+  });
+}, 120_000);
+

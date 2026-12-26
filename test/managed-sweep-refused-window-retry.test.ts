@@ -29,6 +29,7 @@ import { claimWorktree } from '../src/core/persistence/ownership.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { submitRememberMutation } from '../src/core/persistence/memory-mutations.ts';
 import { prepareManagedFactsSession } from '../src/core/persistence/facts-maintenance.ts';
+import { recordFactWithdrawal } from '../src/core/facts/withdrawal.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import { installFaultHook } from '../src/core/persistence/fault-points.ts';
 import type { OperationContext } from '../src/core/ops/contract.ts';
@@ -182,6 +183,26 @@ describe('a sweep window refused by the canonical file check (#6048)', () => {
     });
   }, 180_000);
 
+  test('a claim forgotten at world visibility after the refusal stays forgotten when the follow-up narrows to private', async () => {
+    named = [COMPANY, PERSON];
+    await onEachEngine('forgotten', async (engine, dir) => {
+      const w = await refusedWindow(engine, dir, [COMPANY, PERSON], [COMPANY]);
+      expect(await w.sweep()).toBe(0);
+      expect(await w.journal()).toEqual(refusedFirstPass);
+      await disposePersistenceConsumer(engine);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+      const saved = await engine.insertFact({ fact: `${COMPANY.title} ships the example roadmap`, entity_slug: null, visibility: 'world', kind: 'fact', source: 'fixture' }, { source_id: w.sourceId });
+      expect((await recordFactWithdrawal(engine, saved.id, w.sourceId, false, { semanticReview: false })).withdrawn).toBe(true);
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+      await engine.setConfig('facts.default_visibility', 'private');
+      w.repair(COMPANY);
+      expect(await w.sweep()).toBe(1);
+      expect(await w.journal()).toEqual([...refusedFirstPass, `${COMPANY.slug}:committed`, `${COMPLETE}:committed`]);
+      expect(await w.facts()).toEqual([`${PERSON.slug}:world`]);
+      expect(extractions).toBe(1);
+    });
+  }, 180_000);
+
   test('a page whose publication keeps refusing gets three follow-ups, then the refusal stands', async () => {
     named = [COMPANY];
     await onEachEngine('cap', async (engine, dir) => {
@@ -205,18 +226,26 @@ describe('a sweep window refused by the canonical file check (#6048)', () => {
     });
   }, 180_000);
 
-  test('a refusal of another kind beside the file refusal admits no follow-up', async () => {
+  // #13438: each page's facts are tried again on their own, so neither refusal keeps the other's facts, or the window, waiting.
+  test('a refusal of another kind beside the file refusal is followed too, each once its own cause cleared', async () => {
     named = [COMPANY, PERSON];
-    await onEachEngine('mixed', async (engine, dir) => {
+    for (const code of ['revision_conflict', 'invalid_params', 'embedding_configuration']) await onEachEngine('mixed', async (engine, dir) => {
       const w = await refusedWindow(engine, dir, [COMPANY, PERSON], [COMPANY, PERSON]);
       expect(await w.sweep()).toBe(0);
-      await engine.executeRaw(`UPDATE persistence_requests SET error_code='revision_conflict' WHERE source_id=$1 AND slug=$2`, [w.sourceId, PERSON.slug]);
+      await engine.executeRaw(`UPDATE persistence_requests SET error_code=$3 WHERE source_id=$1 AND slug=$2`, [w.sourceId, PERSON.slug, code]);
       const before = await w.journal();
-      expect(before).toEqual([`${COMPANY.slug}:conflict:source_changed`, `${PERSON.slug}:conflict:revision_conflict`, `${COMPLETE}:conflict:revision_conflict`]);
-      w.repair(COMPANY); w.repair(PERSON);
+      expect(before).toEqual([`${COMPANY.slug}:conflict:source_changed`, `${PERSON.slug}:conflict:${code}`, `${COMPLETE}:conflict:revision_conflict`]);
+      await disposePersistenceConsumer(engine); // facts refused under an embedding setting wait for the process that refused them to stop (#8526)
+      w.repair(PERSON);
       expect(await w.sweep()).toBe(0);
-      expect(await w.journal()).toEqual(before);
-      expect(await w.facts()).toEqual([]);
+      expect(await w.facts()).toEqual([`${PERSON.slug}:world`]);
+      w.repair(COMPANY);
+      // The sweep that saves the file's facts doesn't look at the embedding refusal's follow-up; the next one finds it saved.
+      if (code === 'embedding_configuration') expect(await w.sweep()).toBe(0);
+      expect(await w.sweep()).toBe(1);
+      expect(await w.facts()).toEqual([`${COMPANY.slug}:world`, `${PERSON.slug}:world`]);
+      expect(extractions).toBe(1);
+      expect((await w.journal()).slice(0, 3)).toEqual(before);
     });
   }, 180_000);
 

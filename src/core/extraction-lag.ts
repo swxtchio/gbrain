@@ -7,6 +7,9 @@
  * cron default) plus the decision between both routes, with an estimate stated at its basis.
  */
 import type { BrainEngine } from './engine.ts';
+import { rethrowCapabilityRefusal } from './engine-capability-refusal.ts';
+import { StatementDeadlineError, deadlineFailure } from './statement-deadline.ts';
+import { withRequestConfigSnapshot } from './config-snapshot.ts';
 import { AGENT_TOOL_LIMIT_MS, type Action, type Decision } from './agent-output.ts';
 import { cliRouting, pinRouting, type FixRouting } from './fix-routing.ts';
 import { extractionLagStatement, heldLinkExtractionStatement } from './engine-sql/pages.ts';
@@ -15,6 +18,8 @@ import { previewMentionPass } from './mentions/stale.ts';
 import { readMentionPolicy } from './mentions/policy.ts';
 import { resolveEnvNumber, warnOnceForEnv } from './env-number.ts';
 import { isMissingSchemaObject } from './utils.ts';
+import { managedPersistenceEnabled } from './persistence/ownership.ts';
+import { resolveIncludeFrontmatter } from './extract-frontmatter.ts';
 import { LINK_HOLD_THRESHOLD_RUNS, linkExtractionRetryFix } from './persistence/links-extraction-holds.ts';
 
 /** Warn threshold (percent of live pages actionable-stale); `GBRAIN_EXTRACTION_LAG_WARN_PCT` overrides it. */
@@ -42,24 +47,72 @@ export interface ExtractionLag {
   mention_last_pass_at: string | null;
 }
 
-export async function readExtractionLag(engine: BrainEngine, opts: { sourceId?: string; timeoutMs?: number } = {}): Promise<ExtractionLag> {
-  const versionTs = await effectiveLinkExtractorWatermark(engine);
-  const read = async (attendance: boolean, held: boolean) => {
-    const { text, params } = extractionLagStatement({ sourceId: opts.sourceId, versionTs, attendance, held });
-    return (await engine.executeRaw<{ total: number; stale: number; attendance_blocked: number; held: number }>(text, params, { timeoutMs: opts.timeoutMs ?? 10_000 }))[0];
+/**
+ * GBRA-133: one config snapshot answers the watermark, the mention policy and the schema pack (one statement instead
+ * of five), and the lag count and the mention preview are issued together, so the whole read is two round trips.
+ */
+const DEFAULT_LAG_TIMEOUT_MS = 10_000;
+const DEADLINE_REPORT_RESERVE_MS = 250;
+const USER_CANCEL_RE = /due to user request/i;
+
+function resolveLagTimeoutMs(opts: { timeoutMs?: number; deadlineAt?: number }): number {
+  if (opts.timeoutMs !== undefined) return opts.timeoutMs;
+  if (opts.deadlineAt === undefined) return DEFAULT_LAG_TIMEOUT_MS;
+  const remaining = opts.deadlineAt - Date.now();
+  if (remaining <= 0) throw new StatementDeadlineError(0);
+  const reserve = Math.min(DEADLINE_REPORT_RESERVE_MS, Math.floor(remaining / 4));
+  return Math.max(1, remaining - reserve);
+}
+
+export async function readExtractionLag(engine: BrainEngine, opts: { sourceId?: string; timeoutMs?: number; deadlineAt?: number } = {}): Promise<ExtractionLag> {
+  return withRequestConfigSnapshot(engine, async () => {
+    const [row, mention] = await Promise.all([readLagRow(engine, opts),
+      readMentionPolicy(engine).then(policy => policy.enabled ? previewMentionPass(engine, opts.sourceId) : null)]);
+    return { total: Number(row?.total ?? 0), actionable: Number(row?.stale ?? 0), attendance_blocked: Number(row?.attendance_blocked ?? 0), held: Number(row?.held ?? 0),
+      mention_due: mention ? mention.due : null, mention_last_pass_at: mention?.last_pass_at ?? null };
+  });
+}
+
+async function readLagRow(engine: BrainEngine, opts: { sourceId?: string; timeoutMs?: number; deadlineAt?: number }) {
+  // #9295: count the wanted rows the configured sweep re-resolves (a managed or frontmatter sweep: every producer). The
+  // managed-mode read needs no config, so it goes out with the config read rather than one round trip before the count.
+  const startedAt = Date.now();
+  const [versionTs, managed] = await Promise.all([effectiveLinkExtractorWatermark(engine), managedPersistenceEnabled(engine)]);
+  const wantedProducers = managed || await resolveIncludeFrontmatter(engine) ? undefined : ['body'];
+  const read = async (attendance: boolean, held: boolean, guests: boolean) => {
+    const { text, params } = extractionLagStatement({ sourceId: opts.sourceId, versionTs, attendance, held, guests, wantedProducers });
+    const callStartedAt = Date.now();
+    const timeoutMs = resolveLagTimeoutMs(opts);
+    const effectiveDeadlineAt = opts.deadlineAt !== undefined ? Math.min(opts.deadlineAt, callStartedAt + timeoutMs) : undefined;
+    const slackMs = Math.min(100, Math.floor(timeoutMs / 2));
+    try {
+      return (await engine.executeRaw<{ total: number; stale: number; attendance_blocked: number; held: number }>(text, params, { timeoutMs, jitOff: true }))[0];
+    } catch (error) {
+      rethrowCapabilityRefusal(error);
+      if (error instanceof StatementDeadlineError) throw error;
+      const msg = String((error as { message?: unknown } | null)?.message ?? '');
+      if (effectiveDeadlineAt !== undefined && opts.timeoutMs === undefined && deadlineFailure(error)
+        && !USER_CANCEL_RE.test(msg) && Date.now() >= effectiveDeadlineAt - slackMs) {
+        throw new StatementDeadlineError(Math.max(0, Date.now() - startedAt));
+      }
+      throw error;
+    }
   };
-  let row;
-  try { row = await read(true, true); } catch (e) {
-    if (isMissingSchemaObject(e, 'column', 'links_extract_failure')) row = await read(true, false).catch(async inner => {
-      if (!isMissingSchemaObject(inner, 'column', 'links_attendance_blocked_revision')) throw inner;
-      return read(false, false);
-    });
-    else if (isMissingSchemaObject(e, 'column', 'links_attendance_blocked_revision')) row = await read(false, false);
-    else throw e;
+  const readShape = async (guests: boolean) => {
+    try { return await read(true, true, guests); } catch (e) {
+      if (isMissingSchemaObject(e, 'column', 'links_extract_failure')) return read(true, false, guests).catch(async inner => {
+        if (!isMissingSchemaObject(inner, 'column', 'links_attendance_blocked_revision')) throw inner;
+        return read(false, false, guests);
+      });
+      if (isMissingSchemaObject(e, 'column', 'links_attendance_blocked_revision')) return read(false, false, guests);
+      throw e;
+    }
+  };
+  // GBRA-504: guest pages are never extracted, so they are not lag; a brain behind the guest-notes migration has no guest_sources table.
+  try { return await readShape(true); } catch (e) {
+    if (!isMissingSchemaObject(e, 'table', 'guest_sources')) throw e;
+    return readShape(false);
   }
-  const mention = (await readMentionPolicy(engine)).enabled ? await previewMentionPass(engine, opts.sourceId) : null;
-  return { total: Number(row?.total ?? 0), actionable: Number(row?.stale ?? 0), attendance_blocked: Number(row?.attendance_blocked ?? 0), held: Number(row?.held ?? 0),
-    mention_due: mention ? mention.due : null, mention_last_pass_at: mention?.last_pass_at ?? null };
 }
 
 /**
@@ -70,7 +123,7 @@ export async function readExtractionLag(engine: BrainEngine, opts: { sourceId?: 
 export async function heldExtractionReport(engine: BrainEngine, held: number, sourceId?: string): Promise<{ note: string; fix?: Action }> {
   if (!held) return { note: '' };
   const { text, params } = heldLinkExtractionStatement({ sourceId, versionTs: await effectiveLinkExtractorWatermark(engine), limit: 5 });
-  const sample = (await engine.executeRaw<{ slug: string; source_id: string; code: string }>(text, params, { timeoutMs: 10_000 }))
+  const sample = (await engine.executeRaw<{ slug: string; source_id: string; code: string }>(text, params, { timeoutMs: 10_000, jitOff: true }))
     .map(row => `${row.source_id}:${row.slug} (${row.code})`);
   const fix = linkExtractionRetryFix(sourceId, true);
   return { fix, note: `. ${held} page(s) failed link extraction ${LINK_HOLD_THRESHOLD_RUNS} runs in a row and are held (${sample.join(', ')}${held > sample.length ? ', ...' : ''}); `

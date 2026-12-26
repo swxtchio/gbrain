@@ -20,7 +20,8 @@
  * reads serve its chunks.
  * Inline pages keep prepareMarkdownChunks; this is a separate chunker identity.
  */
-import { chunkProjectedText, chunkText, MARKDOWN_CHUNKER_VERSION } from '../chunkers/recursive.ts';
+import { chunkProjectedText, chunkText } from '../chunkers/recursive.ts';
+import { chunkTimelineBullets } from '../chunkers/bullet-chunks.ts';
 import { estimateEmbedTokens } from '../chunkers/token-estimate.ts';
 import { resolveMaxChunkTokens } from '../embedding-input-limit.ts';
 import { fencedCodeChunks, newFenceChunkBudget, type FenceChunkBudget } from '../markdown-chunks.ts';
@@ -31,12 +32,8 @@ import type { SegmentChunkInput, BodyRegion } from './types.ts';
 import type { StoredRegion } from './segmenter.ts';
 import { projectSegment } from './segment-projection.ts';
 
-/**
- * `pages.chunker_version` of a sealed segmented page: segments are chunked by the markdown pipeline
- * (chunkProjectedText, fencedCodeChunks) under the same safe-fence contract, so they share its version, at or above
- * SAFE_FENCE_CHUNKER_VERSION. A change to the cuts or the stored per-segment metadata bumps SEGMENTER_VERSION.
- */
-export const SEGMENTED_CHUNKER_VERSION = MARKDOWN_CHUNKER_VERSION;
+// Defined beside SAFE_FENCE_CHUNKER_VERSION so the engines can read it without loading the chunkers (see that module).
+export { SEGMENTED_CHUNKER_VERSION } from '../search/safe-chunks.ts';
 
 export type SegmentChunk = Omit<SegmentChunkInput, 'occurrence_id'>;
 
@@ -85,7 +82,9 @@ export async function prepareSegmentChunks(segment: ChunkableSegment, opts: Segm
   const wholeSegment = { raw_byte_start: 0, raw_byte_end: segment.bytes.length };
 
   if (projection.trim()) {
-    for (const c of chunkProjectedText(projection, { maxTokens, spans: true, headingsLead: true })) {
+    const prose = (segment.region === 'timeline' ? chunkTimelineBullets(projection, { maxTokens }) : null)
+      ?? chunkProjectedText(projection, { maxTokens, spans: true, headingsLead: true, boundaryCuts: true });
+    for (const c of prose) {
       if (c.byte_start === undefined || c.byte_end === undefined) {
         push({ chunk_text: c.text, chunk_source: source, ...wholeSegment });
         continue;

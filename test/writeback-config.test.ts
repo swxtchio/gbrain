@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  parseFactInstant,
   parseTtlShorthand,
   parseDurationShorthandMs,
   validateTtlConfig,
@@ -64,6 +65,24 @@ describe('parseTtlShorthand (pure leaf)', () => {
     if (!leapDay.ok || !leapDay.validUntil) throw new Error('expected valid leap-day date');
     expect(leapDay.validUntil.toISOString().slice(0, 10)).toBe('2024-02-29');
     expect(parseTtlShorthand('2026-02-28T10:00:00Z').ok).toBe(true);
+  });
+
+  test('#8913: a duration past the Date range is unparseable, never an Invalid Date', () => {
+    for (const raw of ['100000001d', `${'9'.repeat(400)}s`]) {
+      expect(parseTtlShorthand(raw)).toEqual({ ok: false, code: 'unparseable', input: raw });
+      expect(() => parseTtlParam(raw)).toThrow(`Cannot parse ttl "${raw}".`);
+    }
+    expect(parseTtlShorthand('36500d').ok).toBe(true);
+  });
+
+  test('rejects ambiguous yearless strings and low-year space-separated rollover', () => {
+    for (const raw of ['7', 'Dec 31', '12/31', '2026-02-30T12:00:00Z', '0000-01-01 00:00:00Z', '0001-01-01T00:00:00+02:00', '9999-12-31T23:59:59-02:00']) {
+      expect(parseFactInstant(raw)).toBeNull();
+      expect(parseTtlShorthand(raw)).toEqual({ ok: false, code: 'unparseable', input: raw });
+    }
+    expect(parseFactInstant('0001-01-01 00:00:00Z')?.toISOString()).toBe('0001-01-01T00:00:00.000Z');
+    expect(parseFactInstant('0025-06-15 12:00:00Z')?.toISOString()).toBe('0025-06-15T12:00:00.000Z');
+    expect(parseFactInstant('0050-06-15 12:00:00Z')?.toISOString()).toBe('0050-06-15T12:00:00.000Z');
   });
 
   test('typed failures: not_string / iso_duration / unparseable', () => {

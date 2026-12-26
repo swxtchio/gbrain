@@ -13,9 +13,16 @@ import type { BrainEngine } from '../engine.ts';
 import { matchingCloseBracket } from '../llm-json.ts';
 import { maintenancePreflight } from '../persistence/prepared-maintenance.ts';
 import { parseConversation } from '../conversation-parser/parse.ts';
+import { isSegmentedPage } from '../page-body/page-shape.ts';
 import { chroniclePageDate } from './eligibility.ts';
 import { chronicleSettings } from './config.ts';
+import { CHRONICLE_EXTRACTOR_VERSION } from './contract.ts';
+import { stripProtectedFencesForLlmExtraction } from '../facts/durable-coverage.ts';
+import { protectedRegions } from '../fence-scan.ts';
+import { PROTECTED_PAIRS } from '../remote-body.ts';
+import { digest, sha256 } from '../persistence/digest.ts';
 import { buildChronicleEvent, pinDepth, publishChronicleGeneration, type BuiltChronicleEvent } from './publish.ts';
+import { diagnoseMalformedProposals, type MalformedProposalDiagnostics } from './proposal-diagnostics.ts';
 
 export interface ChronicleEventProposal {
   when: string;            // ISO datetime or YYYY-MM-DD
@@ -46,7 +53,7 @@ export interface ChronicleJudgeResult {
    */
   failure?: 'truncated' | 'parse_failed' | 'llm_unavailable' | 'chat_error' | 'refused';
 }
-export type ChronicleJudge = (input: ChronicleJudgeInput) => Promise<ChronicleJudgeResult>;
+export type ChronicleJudge = (input: ChronicleJudgeInput, opts?: { signal?: AbortSignal }) => Promise<ChronicleJudgeResult>;
 
 /**
  * Proposals refused before publication, never written:
@@ -67,6 +74,8 @@ export interface ChronicleExtractResult {
   events_retired?: number;
   /** Proposals refused before publication, by reason. */
   events_dropped?: ChronicleDropCounts;
+  /** #7234: on `malformed_proposal`, which check refused the batch (fixed codes and counts, never values). */
+  malformed?: MalformedProposalDiagnostics;
 }
 
 const KIND_VOCAB = new Set([
@@ -124,6 +133,8 @@ export interface ChronicleJudgeContext {
   attendees: string[];
   /** The instants that date the page itself: its own date (eligibility's), a meeting's end, a conversation's last message. */
   pageDates: Date[];
+  /** The judge doesn't read all of the page's own text: it is longer than JUDGE_BODY_CHARS, or a table marker without its end hides the rest. */
+  bodyTruncated: boolean;
 }
 
 /** A date-only value (YYYY-MM-DD, stored as midnight UTC) is its own day; an instant is its day in `tz`. */
@@ -175,6 +186,33 @@ export function allDroppedReason(dropped: ChronicleDropCounts): ChronicleDropRea
   return (dropped.date_imprecise ?? 0) > (dropped.future_dated ?? 0) ? 'date_imprecise' : 'future_dated';
 }
 
+/**
+ * #7013: a judged generation replaces the previous one (its unreproduced owned events retire) only when it is complete:
+ * at least one event, no proposal dropped (date screen or cap) and the judge read the whole body. An empty or partial
+ * generation publishes what it has and retires nothing.
+ */
+export function replacesPreviousGeneration(built: { events: readonly unknown[]; dropped: ChronicleDropCounts }, bodyTruncated: boolean): boolean {
+  return built.events.length > 0 && Object.keys(built.dropped).length === 0 && !bodyTruncated;
+}
+
+/**
+ * #8972: what the judge reads of one snapshot. `inputHash` covers every field the judge sees (page fields and the body's
+ * first JUDGE_BODY_CHARS), the extractor version, what the events are stamped with (`stamp`: the depth page's
+ * effective visibility and source incarnation) and the settings that screen the judge's proposals (`stamp.tz`,
+ * `stamp.maxEvents`), so an unchanged hash means a re-judge would publish the same events. A generation that dropped
+ * proposals as future-dated also depends on the screen's cutoff day: its row records `cutoffInputHash` instead.
+ * `window` is that body window; `windowHash` its sha256.
+ */
+export function chronicleJudgedInput(input: ChronicleJudgeInput, stamp: { visibility: string; incarnation: string; tz: string; maxEvents: number }): { inputHash: string; window: string; windowHash: string } {
+  const window = input.body.slice(0, JUDGE_BODY_CHARS);
+  return { inputHash: digest(['chronicle-judge-input-v1', CHRONICLE_EXTRACTOR_VERSION, { ...input, body: window }, stamp]), window, windowHash: sha256(window) };
+}
+
+/** #8972: the judged-input hash of a generation whose future-dated proposals were dropped against `cutoff` (an ISO day). */
+export function cutoffInputHash(inputHash: string, cutoff: string): string {
+  return digest(['chronicle-judge-input-cutoff-v1', inputHash, cutoff]);
+}
+
 /** The latest message timestamp of a chat-shaped body (multi-day conversations end on their last message). */
 export function lastMessageAt(body: string, fallbackDate: string | undefined): Date | null {
   const { messages } = parseConversation(body, { fallbackDate, noPolish: true, noFallback: true });
@@ -214,9 +252,12 @@ export function chronicleJudgeContext(page: { slug: string; type: string; title:
     effectiveDateSource: page.effective_date_source ?? null, frontmatter: fm });
   const last = lastMessage !== undefined ? lastMessage : lastMessageAt(body, own?.toISOString().slice(0, 10));
   const pageDates = [own, asDate(fm.end), last].filter((d): d is Date => d !== null);
+  // As fact extraction does: the judge reads the page's own text, not its facts and takes tables.
+  const ownText = stripProtectedFencesForLlmExtraction(body);
   return {
     effectiveDate, attendees, pageDates,
-    input: { slug: page.slug, type: page.type, title: page.title, body, effectiveDate, attendees },
+    bodyTruncated: ownText.length > JUDGE_BODY_CHARS || protectedRegions(body, PROTECTED_PAIRS).truncatedAt !== -1,
+    input: { slug: page.slug, type: page.type, title: page.title, body: ownText, effectiveDate, attendees },
   };
 }
 
@@ -274,13 +315,15 @@ export async function runChronicleExtract(
   const proposals = Array.isArray(result?.events) ? result.events : [];
   // PARSE BARRIER — reject the WHOLE batch on any malformed proposal; no partial writes.
   if (!proposals.every(isValidProposal)) {
-    return { slug: opts.slug, status: 'skipped', events_written: 0, reason: 'malformed_proposal' };
+    return { slug: opts.slug, status: 'skipped', events_written: 0, reason: 'malformed_proposal', malformed: diagnoseMalformedProposals(proposals) };
   }
-  const pin = pinDepth(snapshot);
+  const pin = await pinDepth(engine, snapshot);
   const built = buildChronicleEvents(proposals, ctx, { slug: pin.slug, visibility: pin.visibility, contentHash: pin.contentHash },
     { tz, now: new Date(), maxEvents });
+  const bodyTruncated = isSegmentedPage(snapshot.page) || ctx.bodyTruncated;
   const generation = await publishChronicleGeneration(engine, {
     sourceId, pin, maintenance, decisionRequestId: null, signal: opts.signal, events: built.events,
+    replaces: replacesPreviousGeneration(built, bodyTruncated),
   });
   const dropped = Object.keys(built.dropped).length ? { events_dropped: built.dropped } : {};
   if (generation.superseded) {
@@ -320,7 +363,11 @@ export async function chronicleJudgeMaxTokens(engine: BrainEngine): Promise<numb
 }
 
 export function defaultJudge(engine: BrainEngine): ChronicleJudge {
-  return async (input) => {
+  return async (input, opts) => {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : Object.assign(new Error('chronicle judge aborted'), { name: 'AbortError' });
+    }
     const { isAvailable, chat } = await import('../ai/gateway.ts');
     // #2608: a missing chat provider used to return a bare `{events: []}` —
     // indistinguishable from "the judge read the page and found no events",
@@ -349,14 +396,18 @@ export function defaultJudge(engine: BrainEngine): ChronicleJudge {
             `Known attendees: ${input.attendees.slice(0, 10).join(', ') || '(none)'}.\nExtract the events.`,
         }],
         maxTokens,
+        ...(signal ? { abortSignal: signal } : {}),
       });
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : Object.assign(new Error('chronicle judge aborted'), { name: 'AbortError' });
+      }
       if (res.stopReason === 'refusal' || res.stopReason === 'content_filter') return { events: [], failure: 'refused' };
       // #2606: output hit the token cap — the JSON array is cut mid-stream.
       // Do NOT feed it to the parser as if complete; surface the truncation.
       if (res.stopReason === 'length') return { events: [], failure: 'truncated' };
       text = res.text;
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') throw err;
+      if (signal?.aborted || (err as Error)?.name === 'AbortError') throw err;
       // A budget refusal is the caller's to classify (no_pricing / cap), not a provider failure.
       if ((err as { tag?: string })?.tag === 'BUDGET_EXHAUSTED') throw err;
       return { events: [], failure: 'chat_error' };

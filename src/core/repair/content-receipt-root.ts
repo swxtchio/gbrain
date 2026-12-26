@@ -18,29 +18,35 @@ import { resolve } from 'node:path';
 import type { Action } from '../agent-output.ts';
 import { OperationError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
-import { localHostId } from '../persistence/identity.ts';
+import { hostIdFor } from '../persistence/identity.ts';
+import { inspectPersistenceBrain } from '../persistence/managed-mode.ts';
 import { previewChangedError, previewHash } from '../persistence/preview-approval.ts';
 import { storedManifestScope, worktreeManifest, type StoredWorktreeManifest } from '../persistence/worktree-manifest.ts';
 import { staleOwnedContent } from '../shared-skills/content-freshness.ts';
-import { ownedContentReceipt, rootIdentity } from '../shared-skills/receipt-root.ts';
+import { ownedContentReceipt, rootIdentity, sameRootIdentity, type RootFilesystemIdentity } from '../shared-skills/receipt-root.ts';
 import { afterCursor, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairPlan, type RepairScope } from './core.ts';
 
 type Verdict = { source_id: string; class: 'rebind' | 'not_owner_host' | 'root_missing' | 'source_path_mismatch' | 'tree_mismatch'; detail: string; fix?: Action;
-  key: string; raw: string; next?: { root: string; root_identity: { device: number; inode: number } } };
+  key: string; raw: string; next?: { root: string; root_identity: RootFilesystemIdentity } };
 type ReceiptItem = RepairItem & { key: string; raw: string; next: NonNullable<Verdict['next']> };
 
 const previewCommand = (scope: RepairScope) => `gbrain repair content-receipt-root${scope.source_ids.length === 1 ? ` --source ${scope.source_ids[0]}` : ''}`;
 const statusFix = (sourceId: string) => readFix(`Shows source ${sourceId}'s owner host, binding root and worktree state, read-only.`,
   { argv: ['gbrain', 'sources', 'writer', 'status', '--source', sourceId, '--json'] });
 
-function selfTransferFix(sourceId: string): Action {
+/** #7900: a self-transfer moves the owner epoch, so where shared skills are on, their activation is repeated for the new epoch. */
+function selfTransferFix(sourceId: string, sharedSkills: boolean): Action {
   const intent = (phase: string) => ['--admin-intent', `writer_transfer_${phase}`, '--expected-state', '<admin_state>'];
   const inputs = [{ name: 'admin_state', how: `admin_state from gbrain sources writer status ${sourceId} --json on the owner host (read it again before the accept)` }];
+  const reactivate: Action = { argv: ['gbrain', 'sources', 'writer', 'activate', '--confirm-quiesced', '--shared-skills', '--admin-intent', 'writer_activate', '--expected-state', '<admin_state>'],
+    inputs: [{ name: 'admin_state', how: 'admin_state from gbrain sources writer status --json, read again after the accept' }], consent: [], actor: 'host_admin', requires_exclusive: false,
+    why: 'Registers shared-skill publication for the owner epoch the self-transfer moved to; until then shared skill writes refuse writer_not_quiesced.' };
   return { argv: ['gbrain', 'sources', 'writer', 'transfer', 'prepare', sourceId, '--self-transfer', ...intent('prepare')], inputs, consent: [], actor: 'host_admin', requires_exclusive: false,
     why: `Records the manifest of source ${sourceId}'s current tree on the owner host; the self-transfer accept then re-verifies the tree and rebinds the content receipt in the same transaction.`,
     then: { argv: ['gbrain', 'sources', 'writer', 'transfer', 'accept', sourceId, '--path', '<owner root>', '--expected-epoch', '<owner_epoch>', '--manifest', '<manifest digest printed by prepare>', '--self-transfer', ...intent('accept')],
       inputs: [...inputs, { name: 'owner root', how: 'the binding root writer status prints' }, { name: 'owner_epoch', how: 'the owner_epoch prepare printed' }],
-      consent: [], actor: 'host_admin', requires_exclusive: false, why: 'Accepts the self-transfer: ownership stays on this host and the content receipt follows the verified root.' } };
+      consent: [], actor: 'host_admin', requires_exclusive: false, why: 'Accepts the self-transfer: ownership stays on this host and the content receipt follows the verified root.',
+      ...(sharedSkills ? { then: reactivate } : {}) } };
 }
 
 async function verdicts(engine: Parameters<RepairHandler['plan']>[0], scope: RepairScope): Promise<Verdict[]> {
@@ -57,7 +63,7 @@ async function verdicts(engine: Parameters<RepairHandler['plan']>[0], scope: Rep
     if (!row || !ownedContentReceipt(row.value, row.brain_id, stale.sourceId, row.incarnation)) continue;
     const base = { source_id: stale.sourceId, key: row.key, raw: row.value };
     const was = `the receipt names ${stale.receiptRoot ?? 'no root'}`;
-    if (row.owner_host_id !== localHostId()) { out.push({ ...base, class: 'not_owner_host', detail: `${was}; run this repair on the owner host, which can read its root`, fix: statusFix(stale.sourceId) }); continue; }
+    if (row.owner_host_id !== hostIdFor(engine)) { out.push({ ...base, class: 'not_owner_host', detail: `${was}; run this repair on the owner host, which can read its root`, fix: statusFix(stale.sourceId) }); continue; }
     const next = rootIdentity(resolve(row.worktree_root, row.relative_path));
     if (!next) { out.push({ ...base, class: 'root_missing', detail: `${was}; the owner binding's root ${resolve(row.worktree_root, row.relative_path)} cannot be read`, fix: statusFix(stale.sourceId) }); continue; }
     if (rootIdentity(stale.localPath)?.root !== next.root) {
@@ -69,7 +75,7 @@ async function verdicts(engine: Parameters<RepairHandler['plan']>[0], scope: Rep
     const recorded = row.manifest?.digest ?? null;
     const actual = worktreeManifest(row.worktree_root, { scope: storedManifestScope(row.manifest) }).digest;
     if (recorded !== actual) {
-      out.push({ ...base, class: 'tree_mismatch', fix: selfTransferFix(stale.sourceId),
+      out.push({ ...base, class: 'tree_mismatch', fix: selfTransferFix(stale.sourceId, (await inspectPersistenceBrain(engine)).row?.skill_bundles_enabled === true),
         detail: `${was}; the owner's tree at ${row.worktree_root} hashes to ${actual} but the recorded worktree manifest is ${recorded ?? 'missing'}, so it is not proven to be the transferred content` });
       continue;
     }
@@ -107,7 +113,7 @@ export const contentReceiptRootRepair: RepairHandler = {
       const [row] = await tx.executeRaw<{ value: string }>('SELECT value FROM config WHERE key=$1 FOR UPDATE', [key]);
       if (row?.value !== raw) return { applied: false, outcome: 'kept', reason: 'changed_since_preview' };
       const now = rootIdentity(next.root);
-      if (now?.root_identity.device !== next.root_identity.device || now.root_identity.inode !== next.root_identity.inode) return { applied: false, outcome: 'kept', reason: 'root_changed_since_preview' };
+      if (!now || !sameRootIdentity(now.root_identity, next.root_identity)) return { applied: false, outcome: 'kept', reason: 'root_changed_since_preview' };
       const backup = `${key}.backup`;
       await tx.executeRaw('INSERT INTO config(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',
         [backup, JSON.stringify({ previous: raw, replaced_at: new Date().toISOString(), source_id })]);

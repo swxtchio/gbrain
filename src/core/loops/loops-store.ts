@@ -1,9 +1,12 @@
 /**
  * loops-store — SQL accessors for the open_loops + loop_suppressions tables.
  *
- * One shared module over engine.executeRaw with IDENTICAL SQL text on both
- * engines — parity by construction (the pattern sources-ops.ts uses), no
- * per-engine method twins to keep in lockstep.
+ * Three accessors (`upsertOpenLoop`, `listOpenLoops`, `closeOpenLoop`) call the
+ * engine's typed open-loop members (SQL once in engine-sql/open-loops.ts for
+ * PGLite and Postgres, native in the Rust store; the fourth member,
+ * `readEntityOpenLoops`, serves the entity card). The rest (dedup and thread
+ * lookups, staleness, suppressions) is shared SQL over engine.executeRaw with
+ * IDENTICAL text on both engines (a Rust brain does not serve raw SQL).
  *
  * JSONB discipline: evidence binds through `$N::text::jsonb` (the sanctioned
  * positional pattern) — never a bare `::jsonb` cast over JSON.stringify.
@@ -13,6 +16,7 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import { throwIfRequestAborted } from '../request-signal.ts';
 
 export type LoopType =
   | 'commitment_owed_by_me'
@@ -28,6 +32,32 @@ export interface LoopEvidence {
   message_id?: string;
   page_slug?: string;
   quote?: string;
+  /** Its own last element, set by `setLoopOwnerOnly`: remote readers don't get the loop. A new extraction writes the evidence anew and keeps this element. */
+  owner_only?: true;
+}
+
+const OWNER_ONLY_EVIDENCE = JSON.stringify([{ owner_only: true } satisfies LoopEvidence]);
+
+/** Loop `alias` is shown to the owner only. */
+export const ownerOnlyLoopSql = (alias: string): string => `COALESCE(${alias}.evidence @> '${OWNER_ONLY_EVIDENCE}'::jsonb, false)`;
+
+export const isOwnerOnlyLoop = (loop: Pick<OpenLoopRow, 'evidence'>): boolean => loop.evidence.some(entry => entry.owner_only === true);
+
+/** What loop `alias` says and rests on; another extraction or a hide changes it. */
+export const loopRevisionSql = (alias: string): string => `md5(${alias}.summary||${alias}.evidence::text)`;
+
+/** Hides a loop from remote readers, or shows it to them again; null when there is no such loop (at `revision`, when given), else whether it changed. */
+export async function setLoopOwnerOnly(engine: BrainEngine, id: number, ownerOnly: boolean, revision: string | null = null): Promise<boolean | null> {
+  const [row] = await engine.executeRaw<{ changed: boolean }>(
+    `WITH prior AS (SELECT id, ${ownerOnlyLoopSql('l')} AS hidden FROM open_loops l WHERE id = $1 AND ($4::text IS NULL OR ${loopRevisionSql('l')} = $4) FOR UPDATE)
+     UPDATE open_loops l SET evidence = CASE
+         WHEN prior.hidden = $2 THEN l.evidence
+         WHEN $2 THEN (CASE WHEN jsonb_typeof(l.evidence) = 'array' THEN l.evidence ELSE '[]'::jsonb END) || $3::text::jsonb
+         ELSE (SELECT COALESCE(jsonb_agg(e.entry ORDER BY e.n), '[]'::jsonb) FROM jsonb_array_elements(l.evidence) WITH ORDINALITY AS e(entry, n)
+                WHERE NOT e.entry @> '{"owner_only": true}'::jsonb) END,
+       updated_at = now()
+      FROM prior WHERE l.id = prior.id RETURNING prior.hidden <> $2 AS changed`, [id, ownerOnly, OWNER_ONLY_EVIDENCE, revision]);
+  return row ? row.changed : null;
 }
 
 export interface OpenLoopUpsert {
@@ -122,75 +152,10 @@ export async function upsertOpenLoop(
   engine: BrainEngine,
   loop: OpenLoopUpsert,
 ): Promise<{ id: number; created: boolean; applied: boolean }> {
-  const rows = await engine.executeRaw<{ id: number; created: boolean }>(
-    `INSERT INTO open_loops (
-       source_id, dedup_key, loop_type, counterparty_slug, counterparty_email,
-       summary, evidence, thread_id, page_slug, due_at, detector, confidence,
-       fact_id, last_activity_at, opened_at, counterparty_source_id
-     ) VALUES (
-       $1, $2, $3, $4, $5, $6, $7::text::jsonb, $8, $9, $10::timestamptz, $11, $12,
-       $13, COALESCE($14::timestamptz, now()), COALESCE($15::timestamptz, now()), $16
-     )
-     ON CONFLICT (source_id, dedup_key) DO UPDATE SET
-       opened_at = CASE WHEN open_loops.status = 'open'
-                        THEN LEAST(open_loops.opened_at, EXCLUDED.opened_at)
-                        ELSE EXCLUDED.opened_at END,
-       status = 'open',
-       loop_type = EXCLUDED.loop_type,
-       counterparty_slug = COALESCE(EXCLUDED.counterparty_slug, open_loops.counterparty_slug),
-       counterparty_source_id = CASE WHEN EXCLUDED.counterparty_slug IS NULL
-                                     THEN open_loops.counterparty_source_id
-                                     ELSE EXCLUDED.counterparty_source_id END,
-       counterparty_email = COALESCE(EXCLUDED.counterparty_email, open_loops.counterparty_email),
-       summary = EXCLUDED.summary,
-       evidence = EXCLUDED.evidence,
-       page_slug = COALESCE(EXCLUDED.page_slug, open_loops.page_slug),
-       due_at = COALESCE(EXCLUDED.due_at, open_loops.due_at),
-       confidence = EXCLUDED.confidence,
-       fact_id = COALESCE(EXCLUDED.fact_id, open_loops.fact_id),
-       last_activity_at = GREATEST(open_loops.last_activity_at, EXCLUDED.last_activity_at),
-       closed_at = NULL,
-       closed_by = NULL,
-       updated_at = now()
-     WHERE (open_loops.status = 'open'
-            OR EXCLUDED.last_activity_at > open_loops.last_activity_at
-            OR open_loops.closed_by = '${MUTE_RECHECK}')
-       AND (open_loops.closed_by IS DISTINCT FROM '${MUTED}'
-            OR open_loops.counterparty_email IS DISTINCT FROM EXCLUDED.counterparty_email)
-     RETURNING id, (xmax = 0) AS created`,
-    [
-      loop.sourceId,
-      loop.dedupKey,
-      loop.loopType,
-      loop.counterpartySlug ?? null,
-      loop.counterpartyEmail ?? null,
-      loop.summary,
-      JSON.stringify(loop.evidence),
-      loop.threadId ?? null,
-      loop.pageSlug ?? null,
-      loop.dueAt ?? null,
-      loop.detector,
-      loop.confidence ?? 1.0,
-      loop.factId ?? null,
-      loop.lastActivityAt ?? null,
-      loop.openedAt ?? null,
-      loop.counterpartySlug ? (loop.counterpartySourceId ?? null) : null,
-    ],
-  );
-  // The DO UPDATE's WHERE is the manual-close guard: a closed (done/dropped/
-  // stale) row only reopens on GENUINELY newer activity. Without it, any
-  // re-render of an unchanged thread (label-only history touch, re-extraction
-  // of the same content) would silently revert `gbrain loops done`. #5012: a
-  // loop a mute closed never reopens for the same counterparty while muted,
-  // and one an unmute queued for re-check reopens on the re-check's verdict.
-  if (rows.length > 0) {
-    return { id: Number(rows[0].id), created: Boolean(rows[0].created), applied: true };
-  }
-  const existing = await engine.executeRaw<{ id: number }>(
-    `SELECT id FROM open_loops WHERE source_id = $1 AND dedup_key = $2`,
-    [loop.sourceId, loop.dedupKey],
-  );
-  return { id: Number(existing[0]?.id ?? 0), created: false, applied: false };
+  // The statement and its manual-close guard live in engine-sql/open-loops.ts. Master ran it through executeRaw, which
+  // refuses a request that was already cancelled; the member does not, so the check stays here.
+  throwIfRequestAborted();
+  return engine.upsertOpenLoop(loop);
 }
 
 /** Close one loop by id (scoped to its source). Returns the row, or null. */
@@ -201,14 +166,9 @@ export async function closeOpenLoop(
   status: Exclude<LoopStatus, 'open'>,
   closedBy: string,
 ): Promise<OpenLoopRow | null> {
-  const rows = await engine.executeRaw<Record<string, unknown>>(
-    `UPDATE open_loops
-       SET status = $1, closed_at = now(), closed_by = $2, updated_at = now()
-     WHERE id = $3 AND status = 'open' AND ($4::text IS NULL OR source_id = $4)
-     RETURNING *`,
-    [status, closedBy, id, sourceId],
-  );
-  return rows.length > 0 ? normalizeRow(rows[0]) : null;
+  throwIfRequestAborted();
+  const row = await engine.closeOpenLoop(sourceId, id, status, closedBy);
+  return row ? normalizeRow(row) : null;
 }
 
 /**
@@ -216,23 +176,297 @@ export async function closeOpenLoop(
  * loop an unmute queued for re-check closes the same way: the thread's turn
  * flipped, so the owner answered it.
  */
+async function runThreadLoopSql<T extends Record<string, unknown>>(
+  engine: BrainEngine,
+  sql: string,
+  params: unknown[],
+): Promise<T[]> {
+  return engine.executeRaw<T>(sql, params);
+}
+
+async function runThreadLoopUpdate(
+  engine: BrainEngine,
+  sql: string,
+  params: unknown[],
+): Promise<number> {
+  const rows = await runThreadLoopSql<{ id: number }>(engine, sql, params);
+  return rows.length;
+}
+
 export async function closeThreadLoops(
   engine: BrainEngine,
   sourceId: string,
   threadId: string,
   closedBy: string,
   only?: LoopType[],
+  opts?: {
+    status?: 'done' | 'dropped';
+    includeMuteRecheck?: boolean;
+    rewindActivityForReopen?: boolean;
+    detectors?: Array<'deterministic_thread' | 'llm_extract'>;
+  },
 ): Promise<number> {
-  const rows = await engine.executeRaw<{ id: number }>(
+  const status = opts?.status ?? 'done';
+  const includeMuteRecheck = opts?.includeMuteRecheck ?? true;
+  const rewind = opts?.rewindActivityForReopen ?? false;
+  const detectors = (opts?.detectors && opts.detectors.length > 0 ? opts.detectors : ['deterministic_thread']).join(',');
+  const statusPredicate = includeMuteRecheck
+    ? `(status = 'open' OR closed_by = '${MUTE_RECHECK}')`
+    : `status = 'open'`;
+  return runThreadLoopUpdate(
+    engine,
     `UPDATE open_loops
-       SET status = 'done', closed_at = now(), closed_by = $1, updated_at = now()
-     WHERE source_id = $2 AND thread_id = $3 AND (status = 'open' OR closed_by = '${MUTE_RECHECK}')
-       AND detector = 'deterministic_thread'
+       SET status = $5,
+           closed_at = now(),
+           closed_by = $1,
+           last_activity_at = CASE WHEN $6::boolean THEN last_activity_at - interval '1 millisecond' ELSE last_activity_at END,
+           updated_at = now()
+     WHERE source_id = $2 AND thread_id = $3
+       AND ${statusPredicate}
+       AND detector = ANY(string_to_array($7, ','))
        AND ($4::text IS NULL OR loop_type = ANY(string_to_array($4, ',')))
      RETURNING id`,
-    [closedBy, sourceId, threadId, only && only.length > 0 ? only.join(',') : null],
+    [
+      closedBy,
+      sourceId,
+      threadId,
+      only && only.length > 0 ? only.join(',') : null,
+      status,
+      rewind,
+      detectors,
+    ],
   );
-  return rows.length;
+}
+
+/**
+ * Drop open automatic thread loops (`deterministic_thread` and `llm_extract`,
+ * leaving `manual` rows untouched) and settle any pending mute re-check when a
+ * fetched Gmail thread no longer renders or holds only excluded messages.
+ */
+export async function dropExcludedThreadLoops(
+  engine: BrainEngine,
+  sourceId: string,
+  threadId: string,
+  opts?: { settleMuteRecheck?: boolean },
+): Promise<number> {
+  const dropped = await closeThreadLoops(engine, sourceId, threadId, 'excluded_thread', undefined, {
+    status: 'dropped',
+    includeMuteRecheck: false,
+    rewindActivityForReopen: true,
+    detectors: ['deterministic_thread', 'llm_extract'],
+  });
+  if (opts?.settleMuteRecheck ?? true) {
+    await settleMuteRecheck(engine, sourceId, threadId);
+  }
+  return dropped;
+}
+
+/**
+ * Rewind `last_activity_at` on a `reply_detected` auto-closed deterministic loop
+ * via the unique `(source_id, dedup_key)` index so `upsertOpenLoop` can reopen
+ * an invalidated auto-closure (e.g. a discarded draft or trashed reply) without
+ * touching manual closes or mutes.
+ */
+export async function rewindReplyClosedThreadLoop(
+  engine: BrainEngine,
+  sourceId: string,
+  threadId: string,
+  loopType: LoopType,
+  incomingActivityIso: string,
+): Promise<number> {
+  return runThreadLoopUpdate(
+    engine,
+    `UPDATE open_loops
+       SET last_activity_at = LEAST(last_activity_at, $3::timestamptz) - interval '1 millisecond',
+           updated_at = now()
+     WHERE source_id = $1
+       AND dedup_key = $2
+       AND (
+         (status = 'done' AND closed_by = 'reply_detected')
+         OR (status = 'dropped' AND closed_by = 'excluded_thread')
+         OR (status = 'open' AND last_activity_at > $3::timestamptz)
+       )
+       AND detector = 'deterministic_thread'
+     RETURNING id`,
+    [sourceId, `thread:${threadId}:${loopType}`, incomingActivityIso],
+  );
+}
+
+/**
+ * Drop open deterministic thread loops whose sole evidence message is no longer
+ * among the thread's visible messages (e.g. a pre-fix unsent DRAFT or a trashed/
+ * discarded follow-up on a multi-message thread where remaining messages are
+ * FYI/non-substantive). Preserves loops whose type is still desired/held or
+ * whose evidence message remains visible, and rewinds `last_activity_at` by 1ms
+ * so untrash/restore still reopens cleanly.
+ */
+export async function dropOrphanedEvidenceThreadLoops(
+  engine: BrainEngine,
+  sourceId: string,
+  threadId: string,
+  visibleMessageIds: string[],
+  keepLoopTypes: LoopType[],
+): Promise<number> {
+  return runThreadLoopUpdate(
+    engine,
+    `UPDATE open_loops
+        SET status = 'dropped',
+            closed_at = now(),
+            closed_by = 'excluded_thread',
+            last_activity_at = last_activity_at - interval '1 millisecond',
+            updated_at = now()
+      WHERE source_id = $1
+        AND thread_id = $2
+        AND status = 'open'
+        AND detector = 'deterministic_thread'
+        AND ($3::text IS NULL OR NOT (loop_type = ANY(string_to_array($3, ','))))
+        AND jsonb_typeof(evidence) = 'array'
+        AND evidence->0->>'message_id' IS NOT NULL
+        AND NOT (evidence->0->>'message_id' = ANY($4::text[]))
+      RETURNING id`,
+    [sourceId, threadId, keepLoopTypes.length > 0 ? keepLoopTypes.join(',') : null, visibleMessageIds],
+  );
+}
+
+function normalizeQuoteForMatch(text: string): string {
+  return text.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Reconcile open `llm_extract` loops whose `last_activity_at` exceeds the
+ * thread's newest visible message timestamp (proving a newer message was
+ * excluded or discarded): drops loops whose non-empty quote no longer appears
+ * in the visible bodies (as `excluded_thread`) and clamps surviving loops'
+ * `last_activity_at` to `newestVisibleIso` so future revision commits can
+ * supersede them cleanly. Hits `open_loops_thread_idx` in O(log N).
+ */
+export async function reconcileStaleLlmThreadLoops(
+  engine: BrainEngine,
+  sourceId: string,
+  threadId: string,
+  newestVisibleIso: string,
+  visibleBodies: string[] | (() => string[]),
+): Promise<{ dropped: number; clamped: number }> {
+  const rows = await runThreadLoopSql<{ id: number; quote: string | null; needs_clamp: boolean }>(
+    engine,
+    `SELECT id, evidence->0->>'quote' AS quote, (last_activity_at > $3::timestamptz) AS needs_clamp
+      FROM open_loops
+      WHERE source_id = $1 AND thread_id = $2 AND status = 'open'
+        AND detector = 'llm_extract'`,
+    [sourceId, threadId, newestVisibleIso],
+  );
+  if (rows.length === 0) return { dropped: 0, clamped: 0 };
+  const bodies = typeof visibleBodies === 'function' ? visibleBodies() : visibleBodies;
+  const haystack = normalizeQuoteForMatch(bodies.join('\n'));
+  const toDrop: number[] = [];
+  const toClamp: number[] = [];
+  for (const r of rows) {
+    const q = typeof r.quote === 'string' ? normalizeQuoteForMatch(r.quote) : '';
+    if (q.length > 0 && !haystack.includes(q)) toDrop.push(Number(r.id));
+    else if (r.needs_clamp) toClamp.push(Number(r.id));
+  }
+  let dropped = 0;
+  let clamped = 0;
+  if (toDrop.length > 0) {
+    dropped = await runThreadLoopUpdate(
+      engine,
+      `UPDATE open_loops
+          SET status = 'dropped',
+              closed_at = now(),
+              closed_by = 'excluded_thread',
+              last_activity_at = last_activity_at - interval '1 millisecond',
+              updated_at = now()
+        WHERE source_id = $1 AND id = ANY($2::bigint[]) AND status = 'open'
+        RETURNING id`,
+      [sourceId, toDrop],
+    );
+  }
+  if (toClamp.length > 0) {
+    clamped = await runThreadLoopUpdate(
+      engine,
+      `UPDATE open_loops
+          SET last_activity_at = LEAST(last_activity_at, $3::timestamptz),
+              updated_at = now()
+        WHERE source_id = $1 AND id = ANY($2::bigint[]) AND status = 'open'
+        RETURNING id`,
+      [sourceId, toClamp, newestVisibleIso],
+    );
+  }
+  return { dropped, clamped };
+}
+
+/**
+ * Reopen `excluded_thread`-dropped `llm_extract` loops when a previously
+ * trashed/spammed thread is restored and the loop's verbatim quote reappears
+ * in visible bodies (zero LLM cost, bypassing idempotency-key coalescing).
+ */
+/**
+ * Repoint (or detach with `newSlug = null`) `open_loops.page_slug` before
+ * deleting old/excluded email pages so `scrubPurgedSlugStores` never hard-
+ * deletes manual loops, user-closed audit rows, or `excluded_thread`-dropped
+ * `llm_extract` rows on unmanaged immediate deletes or managed 72h purges.
+ */
+export async function repointThreadLoopPageSlugs(
+  engine: BrainEngine,
+  sourceId: string,
+  oldSlugs: string[],
+  newSlug: string | null,
+): Promise<number> {
+  if (oldSlugs.length === 0) return 0;
+  return runThreadLoopUpdate(
+    engine,
+    `UPDATE open_loops
+        SET page_slug = $2,
+            updated_at = now()
+      WHERE source_id = $1
+        AND page_slug = ANY($3::text[])
+      RETURNING id`,
+    [sourceId, newSlug, oldSlugs],
+  );
+}
+
+export async function reopenExcludedLlmThreadLoops(
+  engine: BrainEngine,
+  sourceId: string,
+  threadId: string,
+  newestVisibleIso: string,
+  visibleBodies: string[] | (() => string[]),
+  suppressedSenders?: Set<string>,
+  pageSlug?: string | null,
+): Promise<{ reopened: number; remaining: number }> {
+  const rows = await runThreadLoopSql<{ id: number; quote: string | null; counterparty_email: string | null }>(
+    engine,
+    `SELECT id, evidence->0->>'quote' AS quote, counterparty_email FROM open_loops
+      WHERE source_id = $1 AND thread_id = $2
+        AND status = 'dropped' AND closed_by = 'excluded_thread'
+        AND detector = 'llm_extract'`,
+    [sourceId, threadId],
+  );
+  if (rows.length === 0) return { reopened: 0, remaining: 0 };
+  const bodies = typeof visibleBodies === 'function' ? visibleBodies() : visibleBodies;
+  const haystack = normalizeQuoteForMatch(bodies.join('\n'));
+  const toReopen: number[] = [];
+  for (const r of rows) {
+    if (r.counterparty_email && suppressedSenders?.has(r.counterparty_email.toLowerCase())) continue;
+    const q = typeof r.quote === 'string' ? normalizeQuoteForMatch(r.quote) : '';
+    if (q.length > 0 && haystack.includes(q)) toReopen.push(Number(r.id));
+  }
+  if (toReopen.length === 0) return { reopened: 0, remaining: rows.length };
+  const reopened = await runThreadLoopUpdate(
+    engine,
+    `UPDATE open_loops
+        SET status = 'open',
+            closed_at = NULL,
+            closed_by = NULL,
+            page_slug = COALESCE($4, page_slug),
+            last_activity_at = $3::timestamptz,
+            updated_at = now()
+      WHERE source_id = $1 AND id = ANY($2::bigint[])
+        AND status = 'dropped' AND closed_by = 'excluded_thread'
+      RETURNING id`,
+    [sourceId, toReopen, newestVisibleIso, pageSlug ?? null],
+  );
+  return { reopened, remaining: Math.max(0, rows.length - reopened) };
 }
 
 export interface ListLoopsOpts {
@@ -258,27 +492,8 @@ export async function listOpenLoops(
   engine: BrainEngine,
   opts: ListLoopsOpts = {},
 ): Promise<OpenLoopRow[]> {
-  const limit = Math.min(Math.max(opts.limit ?? 200, 1), 1000);
-  const rows = await engine.executeRaw<Record<string, unknown>>(
-    `SELECT * FROM open_loops
-     WHERE ($1::text IS NULL OR source_id = ANY(string_to_array($1, ',')))
-       AND ($2::text IS NULL OR status = $2)
-       AND ($3::text IS NULL OR loop_type = $3)
-       AND ($4::text IS NULL
-            OR (counterparty_slug = $4 AND ($6::text IS NULL OR COALESCE(counterparty_source_id, source_id) = $6))
-            OR counterparty_email = $4)
-       AND ($5::bigint IS NULL OR id = $5::bigint)
-     ORDER BY last_activity_at DESC, id DESC
-     LIMIT ${limit}`,
-    [
-      opts.sourceIds && opts.sourceIds.length > 0 ? opts.sourceIds.join(',') : null,
-      opts.status ?? null,
-      opts.loopType ?? null,
-      opts.counterparty ?? null,
-      opts.loopId === undefined ? null : opts.loopId,
-      opts.counterpartySourceId ?? null,
-    ],
-  );
+  throwIfRequestAborted();
+  const rows = await engine.listOpenLoops(opts);
   return rows.map(normalizeRow);
 }
 
@@ -454,6 +669,8 @@ export interface SuppressionSet {
   threads: Set<string>;
   /** #5012: threads with loops an unmute queued for re-check. */
   recheckThreads?: Set<string>;
+  /** Threads carrying `excluded_thread`-dropped `llm_extract` loops eligible for zero-cost restore reopen. */
+  excludedLlmThreads?: Set<string>;
 }
 
 export async function loadSuppressions(
@@ -471,5 +688,13 @@ export async function loadSuppressions(
     else threads.add(r.value);
   }
   const recheckThreads = new Set((await muteRecheckThreads(engine, sourceId)).map((r) => r.thread_id));
-  return { senders, threads, recheckThreads };
+  const excludedLlmRows = await runThreadLoopSql<{ thread_id: string }>(
+    engine,
+    `SELECT DISTINCT thread_id FROM open_loops
+      WHERE source_id = $1 AND status = 'dropped' AND closed_by = 'excluded_thread'
+        AND detector = 'llm_extract' AND thread_id IS NOT NULL`,
+    [sourceId],
+  );
+  const excludedLlmThreads = new Set(excludedLlmRows.map((r) => r.thread_id));
+  return { senders, threads, recheckThreads, excludedLlmThreads };
 }

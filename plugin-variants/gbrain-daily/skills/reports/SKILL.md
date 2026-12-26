@@ -19,9 +19,10 @@ tools:
   - put_page
   - search
 mutating: true
-upstream: report-quality-gate@fc834ee
 when_to_use: "Use when the user asks: \"save report\", \"load latest report\", \"what's the latest briefing\", \"show me the pulse\", \"report quality\"."
 ---
+
+If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).
 
 # Reports Skill
 
@@ -44,12 +45,12 @@ This skill guarantees:
    report_type: {category name}
    category: {category name}
    date: {YYYY-MM-DD}
-   time: {HH:MM PT}
+   time: {HH:MM, the user's time zone}
    ---
    ```
 2. **Load latest.** Given a category, find the most recent report file.
 3. **Keyword routing.** Map common queries to report categories:
-   - "email" / "inbox" → ea-inbox-sweep
+   - "email" / "inbox" → inbox-sweep (reports filed before this name may sit under ea-inbox-sweep; check both and take the newest)
    - "social" / "mentions" → social-mentions
    - "briefing" / "morning" → morning-briefing
    - "meeting" → meeting-sync

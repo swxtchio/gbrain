@@ -157,15 +157,22 @@ const AST_TO_RUNTIME: Array<[RegExp, string]> = [
   [/^watchdog\.requestWatchdog$/, 'requestWatchdog'],
   [/^watchdog\.track(?:Authorization|Transport)\(/, '<anonymous>'],
   [/^cookieParser\(\)$/, 'cookieParser'],
+  [/^adminSessions\.readOwnCookie$/, 'readOwnCookie'],
   [/^express\.json\(\)$/, 'jsonParser'],
   [/^express\.urlencoded\(/, 'urlencodedParser'],
   [/^express\.raw\(/, 'rawParser'],
   [/^express\.static\(/, 'serveStatic'],
   [/^cors\(/, 'corsMiddleware'],
   [/^requireAdmin$/, 'requireAdmin'],
-  [/^(ccRateLimiter|adminLimits\.(total|failures|consent)|ingestRateLimiter|githubWebhookLimiter)$/, 'rateLimit'],
+  [/^requireRelayAdmin$/, 'requireRelayAdmin'],
+  [/^requireLoopback$/, 'requireLoopback'],
+  [/^guardMutation$/, 'guardMutation'],
+  [/^guardContinuityMutation$/, 'guardContinuityMutation'],
+  [/^(ccRateLimiter|adminLimits\.(total|failures|consent|connections|continuity|oauthCallback)|connectionsLimit|continuityLimit|oauthCallbackLimit|ingestRateLimiter|githubWebhookLimiter)$/, 'rateLimit'],
   [/^authRouter$/, 'router'],
-  [/^(<inline>|mountOAuthCorsGate\(.*|metricsTrackingMiddleware\(.*|withBearerScopeHint\(.*|requireBearerAuth\(.*)$/, '<anonymous>'],
+  [/^mcpForegroundMiddleware$/, 'mcpForegroundMiddleware'],
+  [/^bearerOrScoped$/, 'bearerOrScoped'],
+  [/^(<inline>|ipLimit|tokenLimit|scopedPreAuth|answer\(.*|mountOAuthCorsGate\(.*|metricsTrackingMiddleware\(.*|withBearerScopeHint\(.*|requireBearerAuth\(.*)$/, '<anonymous>'],
 ];
 
 function runtimeBase(astIdentity: string): string {
@@ -223,7 +230,7 @@ describe('serve-http route golden (runtime)', () => {
         runtimeToIdentity.set(rt, astId);
       });
     });
-    for (const shared of ['requireAdmin', 'ccRateLimiter', 'adminLimits.total', 'adminLimits.failures', 'adminLimits.consent']) {
+    for (const shared of ['requireAdmin', 'requireRelayAdmin', 'ccRateLimiter', 'adminLimits.total', 'adminLimits.failures', 'adminLimits.consent']) {
       expect(identityToRuntime.has(shared), `${shared} must be one object shared across its routes`).toBe(true);
     }
   });

@@ -8,9 +8,21 @@
  * - Guarded supersession: a row more trusted than the writer is never expired
  *   by it. The row is detached from its fence position and stays active; when
  *   the writer only renumbered it (same claim and visibility elsewhere in the
- *   fence, free slot) it moves there instead. Otherwise the new row at its old
+ *   fence, free slot) it moves there instead, and when the writer only made it
+ *   private (same claim, world to private, GST-2487) it moves there and turns
+ *   private in place, keeping its id and tier. Otherwise the new row at its old
  *   position is inserted contested with a `supersede_fact` proposal, or, when
- *   the writer removed it, a `forget` proposal asks the owner.
+ *   the writer removed it, a `forget` proposal asks the owner. A new world row
+ *   that replaces a guarded non-world row, or restates the claim of a more
+ *   trusted non-world fact of the page at any row number, is inserted at that
+ *   row's visibility and its proposal carries the widening, which only the
+ *   owner's accept applies (GST-2511); until then later writes of the same
+ *   fence keep that contested row narrower.
+ * - Operator open (#8194): only inside `gbrain repair open-facts`
+ *   (persistence/context.ts withOpenFacts), a named private row whose cell is
+ *   now world at the same row number and claim is guarded at any tier and
+ *   moves back in place as world, keeping its id and tier. Every other
+ *   widening keeps the rules above.
  * - Row gate (ENG-1): every new fence row is gated like other fact writers at
  *   the writer's tier; a held row is not inserted (the hold keeps it), a
  *   flagged row records its receipt after insert.
@@ -21,13 +33,18 @@
  *   (trust/held-removals.ts).
  */
 import type { BrainEngine, NewFact } from '../engine.ts';
-import { currentWriteTrust } from '../persistence/context.ts';
+import { currentWriteTrust, openedFactRowSql } from '../persistence/context.ts';
 import type { WriteGateConfig } from '../write-gate.ts';
 import { decideFactWrite, recordFlaggedRow, recordWriteGateHold, type GatedRowDecision } from '../write-gate-store.ts';
 import { gateInput } from './gate-outcomes.ts';
 import { insertTrustProposal } from './proposals.ts';
 import { recordContestedFact } from './supersede-handlers.ts';
-import { compareTrust, storedTrustTier, trustRankSql, type TrustTier, type WriteTrust } from './tier.ts';
+import { compareTrust, guessKeepsFactSql, storedTrustTier, trustRankSql, type TrustTier, type WriteTrust } from './tier.ts';
+import { withEngineScope } from '../engine-scope.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
+import { OWNER_ONLY_READ_MODE_FN, ownerOnlyForm, ownerOnlySourceSql, ownerOnlyTimelineSql } from '../access/owner-only.ts';
+import { recordSchemaVersionIfKnown, schemaVersionSeen } from '../migrate-pending.ts';
+
 
 type FenceFact = NewFact & { row_num: number };
 const WRITER_RANK = trustRankSql(`COALESCE(NULLIF(current_setting('gbrain.write_trust_tier', true), ''), 'unknown')`);
@@ -44,18 +61,31 @@ export interface FenceGuard<T extends FenceFact> {
  * not supersede. `expired()` runs the caller's expiry; then guarded renumbers
  * move and new rows are gated.
  */
-export async function guardFenceRows<T extends FenceFact>(tx: BrainEngine, input: { sourceId: string; slug: string; incoming: string; rows: T[]; cfg: (db: BrainEngine) => Promise<WriteGateConfig> },
+export async function guardFenceRows<T extends FenceFact>(tx: BrainEngine, input: { sourceId: string; slug: string; /** The page's permanent id, when the caller read it (a held row is bound to it). */ pageId?: number; incoming: string; rows: T[]; cfg: (db: BrainEngine) => Promise<WriteGateConfig>;
+  /** #8819: rows the fence never held, which this write keeps as they are. */ kept?: readonly number[] },
   expire: () => Promise<unknown>): Promise<FenceGuard<T>> {
   const { sourceId, slug, incoming } = input;
-  const guarded = await tx.executeRaw<{ id: number; row_num: number; fact: string; visibility: string; trust_tier: string }>(
-    `SELECT f.id, f.row_num, f.fact, f.visibility, f.trust_tier FROM facts f
+  // GST-2511: a contested row a widening proposal stored narrower (pending, rejected or undone) is held at its visibility
+  // while the fence still asks for world at its position. GST-2891: whatever the writer's tier: re-deriving the unchanged
+  // row (a sync after an unrelated edit, a re-put) is not the owner's accept, which alone applies the widening.
+  const held = `f.visibility <> 'world' AND EXISTS (SELECT 1 FROM trust_proposals tp WHERE tp.action IN ('supersede_fact', 'confirm') AND tp.related_table = 'facts'
+      AND tp.related_id = f.id AND tp.status IN ('pending', 'rejected', 'undone') AND tp.before_state->'visibility' IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM jsonb_to_recordset($3::text::jsonb) AS w(row_num integer, fact text, visibility text)
+      WHERE w.row_num = f.row_num AND w.fact = f.fact AND w.visibility = 'world')`;
+  // #8194: a row `gbrain repair open-facts` opens (withOpenFacts: only private to world, same row number and claim) is guarded at
+  // any tier, so it is detached before the expiry and moves back in place as world, keeping its id and tier.
+  const opened = openedFactRowSql('f', '$3');
+  // A more trusted row, or one a guess may not end (guessKeepsFact).
+  const above = `(${trustRankSql('f.trust_tier')} > ${WRITER_RANK} OR ${guessKeepsFactSql('f')})`;
+  const guarded = (await tx.executeRaw<{ id: number; row_num: number; fact: string; visibility: string; trust_tier: string; above: boolean; opened: boolean }>(
+    `SELECT f.id, f.row_num, f.fact, f.visibility, f.trust_tier, ${above} AS above, ${opened} AS opened FROM facts f
       WHERE f.source_id = $1 AND f.source_markdown_slug = $2 AND f.row_num IS NOT NULL AND f.expired_at IS NULL
         AND (COALESCE(f.source, '') NOT LIKE 'cli:extract-conversation-facts%'
           OR EXISTS (SELECT 1 FROM jsonb_to_recordset($3::text::jsonb) AS c(row_num integer) WHERE c.row_num = f.row_num))
         AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($3::text::jsonb) AS n(row_num integer, fact text, visibility text)
           WHERE n.row_num = f.row_num AND n.fact = f.fact AND n.visibility = f.visibility)
-        AND ${trustRankSql('f.trust_tier')} > ${WRITER_RANK}
-      ORDER BY f.row_num FOR UPDATE`, [sourceId, slug, incoming]);
+        AND (${above} OR (${held}) OR ${opened})
+      ORDER BY f.row_num FOR UPDATE`, [sourceId, slug, incoming])).filter(row => !input.kept?.includes(Number(row.id)));
   if (guarded.length) await tx.executeRaw('UPDATE facts SET row_num = NULL WHERE id = ANY($1::bigint[])', [guarded.map(g => Number(g.id))]);
   await expire();
   // A fence with no rows and nothing guarded has nothing to place or gate (#6007: no reads on a fence-free publish).
@@ -65,16 +95,32 @@ export async function guardFenceRows<T extends FenceFact>(tx: BrainEngine, input
     .map(r => Number(r.row_num)));
   let rows = input.rows;
   const contested: typeof guarded = [];
-  const moves: Array<{ id: number; row_num: number }> = [];
+  const moves: Array<{ id: number; row_num: number; visibility: string }> = [];
   for (const g of guarded) {
-    const target = rows.find(r => r.fact === g.fact && r.visibility === g.visibility && !occupied.has(r.row_num));
+    const free = rows.filter(r => r.fact === g.fact && !occupied.has(r.row_num));
+    const reopened = g.opened ? free.find(r => r.row_num === Number(g.row_num) && r.visibility === 'world') : undefined;
+    if (reopened) {
+      moves.push({ id: Number(g.id), row_num: reopened.row_num, visibility: 'world' });
+      occupied.add(reopened.row_num);
+      rows = rows.filter(r => r !== reopened);
+      continue;
+    }
+    if (!g.above) {
+      const target = free.find(r => r.row_num === Number(g.row_num));
+      if (!target) continue;
+      moves.push({ id: Number(g.id), row_num: target.row_num, visibility: g.visibility });
+      occupied.add(target.row_num);
+      rows = rows.filter(r => r !== target);
+      continue;
+    }
+    const target = free.find(r => r.visibility === g.visibility) ?? (g.visibility === 'world' ? free.find(r => r.visibility === 'private') : undefined);
     if (!target) { contested.push(g); continue; }
-    moves.push({ id: Number(g.id), row_num: target.row_num });
+    moves.push({ id: Number(g.id), row_num: target.row_num, visibility: target.visibility ?? g.visibility });
     occupied.add(target.row_num);
     rows = rows.filter(r => r !== target);
   }
   // #6574: every guarded row moves in one statement; each starts detached (row_num NULL), so no move collides with another.
-  if (moves.length) await tx.executeRaw(`UPDATE facts f SET row_num = m.row_num FROM jsonb_to_recordset($1::text::jsonb) AS m(id bigint, row_num integer)
+  if (moves.length) await tx.executeRaw(`UPDATE facts f SET row_num = m.row_num, visibility = m.visibility FROM jsonb_to_recordset($1::text::jsonb) AS m(id bigint, row_num integer, visibility text)
     WHERE f.id = m.id`, [JSON.stringify(moves)]);
   const gated: Array<{ row: T; decision: GatedRowDecision }> = [];
   const inserted: T[] = [];
@@ -84,9 +130,28 @@ export async function guardFenceRows<T extends FenceFact>(tx: BrainEngine, input
   const cfg = rows.some(r => !occupied.has(r.row_num)) && compareTrust((await writerTrust(tx)).tier, 'tool_observed') < 0 ? await input.cfg(tx) : null;
   // Only a row this write inserts at a guarded row's old position replaces it; a moved row never does.
   const fresh = new Set(rows.filter(r => !occupied.has(r.row_num)).map(r => r.row_num));
+  // GST-2511: a new world row that replaces a guarded non-world row, or restates the claim of a non-world fact of this page
+  // more trusted than the writer, is inserted at that row's visibility; its proposal carries the widening, which only the
+  // owner's accept applies. GST-2900: so does a row restating such a fact of its own entity kept on another page (or on
+  // none), while no world fact of that entity states it (restatedPrivateCopy's rule for remember).
+  const widened = new Map<number, { from: string; copy?: { id: number; trust_tier: string } }>();
+  for (const g of contested) {
+    const at = rows.find(r => r.row_num === Number(g.row_num) && fresh.has(r.row_num));
+    if (at && g.visibility !== 'world' && at.visibility === 'world') widened.set(at.row_num, { from: g.visibility });
+  }
+  const restated = rows.filter(r => fresh.has(r.row_num) && r.visibility === 'world' && !widened.has(r.row_num));
+  if (restated.length && schemaVersionSeen(tx) === undefined) await recordSchemaVersionIfKnown(tx);
+  const trustedPrivate = restated.length
+    ? await withEngineScope(tx, () => tx.listTrustedPrivateCopies(sourceId, slug, restated.map(r => ({ row_num: r.row_num, fact: r.fact, entity: r.entity_slug ?? null }))))
+    : [];
+  for (const r of restated) {
+    const copy = trustedPrivate.find(t => Number(t.row_num) === r.row_num);
+    if (copy) widened.set(r.row_num, { from: copy.visibility, copy: { id: Number(copy.id), trust_tier: copy.trust_tier } });
+  }
+  if (widened.size) rows = rows.map(r => fresh.has(r.row_num) && widened.has(r.row_num) ? { ...r, visibility: widened.get(r.row_num)!.from } : r);
   for (const row of rows) {
     if (!cfg || occupied.has(row.row_num)) { inserted.push(row); continue; }
-    const decision = decideFactWrite({ fact: row.fact, context: row.context ?? null, source: row.source ?? null }, { sourceId, slug,
+    const decision = decideFactWrite({ fact: row.fact, context: row.context ?? null, source: row.source ?? null }, { sourceId, slug, pageId: input.pageId,
       payload: { fact: row.fact, kind: row.kind, visibility: row.visibility, entity_slug: row.entity_slug, source: row.source, context: row.context ?? null, row_num: row.row_num },
       input: gateInput(await writerTrust(tx), null), cfg });
     if (decision.action === 'hold') { await recordWriteGateHold(tx, decision.hold!); continue; }
@@ -104,12 +169,19 @@ export async function guardFenceRows<T extends FenceFact>(tx: BrainEngine, input
         const replacement = fresh.has(Number(g.row_num)) ? await at(Number(g.row_num)) : undefined;
         if (replacement) {
           refs.push((await recordContestedFact(db, { sourceId, oldId: Number(g.id), oldTier: storedTrustTier(g.trust_tier), newId: Number(replacement.id),
-            newTier: storedTrustTier(replacement.trust_tier), guard: 'fence_projection' })).proposal_ref);
+            newTier: storedTrustTier(replacement.trust_tier), guard: 'fence_projection',
+            ...(widened.has(Number(g.row_num)) ? { visibility: { from: widened.get(Number(g.row_num))!.from, to: 'world' } } : {}) })).proposal_ref);
         } else {
           const { id } = await insertTrustProposal(db, { action: 'forget', sourceId, target: { table: 'facts', id: Number(g.id) }, proposer: 'fence_projection',
             before: { guard: 'fence_projection', fact: { id: Number(g.id), tier: storedTrustTier(g.trust_tier) }, writer_tier: (await writerTrust(db)).tier, slug } });
           refs.push(`tp${id}`);
         }
+      }
+      for (const [rowNum, { from, copy }] of widened) {
+        const restatement = copy ? await at(rowNum) : undefined;
+        if (!copy || !restatement) continue;
+        refs.push((await recordContestedFact(db, { sourceId, oldId: copy.id, oldTier: storedTrustTier(copy.trust_tier), newId: Number(restatement.id),
+          newTier: storedTrustTier(restatement.trust_tier), guard: 'fence_projection', visibility: { from, to: 'world' } })).proposal_ref);
       }
       for (const { row, decision } of gated) {
         const stored = await at(row.row_num);
@@ -147,6 +219,27 @@ export async function heldRows(tx: BrainEngine, table: HeldTable, ids: readonly 
       AND (${trustRankSql('x.trust_tier')} > ${writer}${opts.pending ? ` OR ${OPEN_CONTEST(table)}` : ''}) ORDER BY x.id FOR UPDATE`,
   opts.writer ? [[...ids], opts.writer] : [[...ids]]);
   return new Map(rows.map(r => [Number(r.id), storedTrustTier(r.trust_tier)]));
+}
+
+/**
+ * Of a page's timeline rows `ids`, those a write leaves out of the page's text: rows `get_timeline` filters for a reader who
+ * reads the page: by their inputs (access/owner-only.ts), a diary page or source label, or a `needs_rederive` mark. A page in
+ * an owner-only source is filtered with its text, so its rows aren't withheld by their inputs. Every row is withheld on a
+ * schema without the read mode (v328) and for a login that can't read every mark. `own`: filtered by more than a diary page or
+ * label, which a person can also write in the page. `lock` holds the rows, so a mark that lands meanwhile is read or waits.
+ */
+export async function withheldTimelineRows(engine: BrainEngine, ids: readonly number[], lock = false): Promise<Array<{ id: number; own: boolean }>> {
+  if (!ids.length) return [];
+  if (lock) await engine.executeRaw('SELECT id FROM timeline_entries WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE', [[...ids]]);
+  if (schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  const form = ownerOnlyForm(schemaVersionSeen(engine));
+  if (form !== 'mode') return ids.map(id => ({ id, own: true }));
+  return engine.executeRaw<{ id: number; own: boolean }>(`SELECT w.id, w.own FROM (SELECT x.id,
+      (${ownerOnlyTimelineSql('x', form)} AND NOT ${ownerOnlySourceSql('p.source_id')}
+        OR NOT ${rederiveHiddenSql('timeline_entries', 'x')}
+        OR NOT (SELECT gbrain_owner_only_reads_complete('public.needs_rederive', 'r')) OR (SELECT ${OWNER_ONLY_READ_MODE_FN}()) = 'source') AS own,
+      (COALESCE(x.source, '') ILIKE '%life/diary/%' OR p.slug ILIKE 'life/diary/%') AS diary
+      FROM timeline_entries x JOIN pages p ON p.id = x.page_id WHERE x.id = ANY($1::bigint[])) w WHERE w.own OR w.diary`, [[...ids]]);
 }
 
 /**

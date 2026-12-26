@@ -74,12 +74,12 @@ test('config set of a retired key warns, names its replacement and writes nothin
 
 test('config get of a retired key prints the value in effect, and a stored value is reported and not applied', async () => withEnv(CLEAR, async () => {
   await engine.setConfig('sync.hold_cap', '200');
-  await engine.setConfig('sync.parser_regression', 'hold');
+  await engine.setConfig('sync.parser_regression', 'stop');
   const got = await config(['get', 'sync.hold_cap']);
   expect(got.out).toBe('500');
   expect(got.err).toContain('built-in default (GBRAIN_SYNC_HOLD_CAP unset)');
   expect(got.err).toContain('The stored sync.hold_cap=200 is not applied.');
-  expect(await readSyncHoldPolicy(engine)).toMatchObject({ cap: 500, parserRegression: 'stop' });
+  expect(await readSyncHoldPolicy(engine)).toMatchObject({ cap: 500, parserRegression: 'hold' });
   await withEnv({ GBRAIN_SYNC_HOLD_CAP: '7' }, async () => {
     const env = await config(['get', 'sync.hold_cap']);
     expect(env.out).toBe('7');
@@ -153,3 +153,42 @@ test('doctor sync_config_keys reports a stored retired key as unapplied, and is 
   expect((await config(['unset', 'sync.hold_escalate_count'])).exit).toBeNull();
   expect(await syncConfigKeysEntry.run(ctx)).toMatchObject([{ name: 'sync_config_keys', status: 'ok' }]);
 }));
+
+test('doctor sync_config_keys warns via checkError with unknown health when configuration reads fail (#11114)', async () => {
+  const failingCtx = {
+    engine: { getConfig: async () => { throw new Error('database connection lost'); } },
+    progress: { heartbeat: () => {} },
+  } as never;
+  const checks = await syncConfigKeysEntry.run(failingCtx);
+  expect(Array.isArray(checks)).toBe(true);
+  const [check] = checks as Array<{ name: string; status: string; message: string; fix_unavailable_reason?: string; details?: Record<string, unknown> }>;
+  expect(check?.name).toBe('sync_config_keys');
+  expect(check?.status).toBe('warn');
+  expect(check?.fix_unavailable_reason).toBe('check_errored');
+  expect(check?.details?.health).toBe('unknown');
+  expect(Array.isArray(check?.details?.failed_keys)).toBe(true);
+  expect((check?.details?.failed_keys as string[]).length).toBeGreaterThan(0);
+  expect(check?.message).toContain('Could not read sync config keys');
+  expect(check?.message).toContain('database connection lost');
+
+  // Readable engine returning no stored keys remains ok.
+  const okCtx = { engine: { getConfig: async () => null }, progress: { heartbeat: () => {} } } as never;
+  const okChecks = await syncConfigKeysEntry.run(okCtx) as Array<{ name: string; status: string; details?: Record<string, unknown> }>;
+  expect(okChecks).toMatchObject([{ name: 'sync_config_keys', status: 'ok' }]);
+  expect(okChecks[0]?.details?.failed_keys).toBeUndefined();
+
+  // Partial read failure: retired key that succeeded is still reported, and failed keys are preserved in details.
+  const partialCtx = {
+    engine: {
+      getConfig: async (key: string) => {
+        if (key === 'sync.hold_cap') return '200';
+        throw new Error('transient read error');
+      },
+    },
+    progress: { heartbeat: () => {} },
+  } as never;
+  const partialChecks = await syncConfigKeysEntry.run(partialCtx) as Array<{ name: string; status: string; message: string; details?: Record<string, unknown> }>;
+  expect(partialChecks).toMatchObject([{ name: 'sync_config_keys', status: 'warn' }]);
+  expect(partialChecks[0]?.message).toContain('sync.hold_cap=200');
+  expect((partialChecks[0]?.details?.failed_keys as string[])?.length).toBeGreaterThan(0);
+});

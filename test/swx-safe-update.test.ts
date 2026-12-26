@@ -269,4 +269,3 @@ describe('gbrain-safe-update', () => {
     expect(readFileSync(dst, 'utf8')).toContain('probe v1');
   });
 });
-

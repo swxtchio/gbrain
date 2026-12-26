@@ -19,7 +19,7 @@ import { operationsByName } from '../src/core/operations.ts';
 import { runPhaseChronicle } from '../src/core/cycle/chronicle.ts';
 import type { ChronicleJudge, ChronicleJudgeResult } from '../src/core/chronicle/extract-events.ts';
 import { runChronicleBackfill } from '../src/core/chronicle/backfill.ts';
-import { configureGateway, resetGateway, __setChatTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
+import { configureGateway, resetGateway, __setChatTransportForTests, __setGenerateTextTransportForTests, type ChatOpts, type ChatResult } from '../src/core/ai/gateway.ts';
 import { _resetBudgetTrackerWarningsForTest } from '../src/core/budget/budget-tracker.ts';
 import { makeChronicleExtractHandler } from '../src/core/minions/handlers/chronicle-extract.ts';
 import { UnrecoverableError } from '../src/core/minions/errors.ts';
@@ -115,6 +115,20 @@ describe('daily reservation (E3)', () => {
     expect(judge.calls).toBe(2);
     expect((await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM chronicle_judge_reservations'))[0].n).toBe(2);
     expect((await rows(engine))[0]).toMatchObject({ state: 'failed', reason: 'judge_chat_error', attempts: 2 });
+  }), 120_000);
+
+  test('a 503 under the page budget sends one request per reservation (#13159)', () => brain(async ({ engine, ctx }) => {
+    await put(ctx, 'meetings/m1', meeting('M1'));
+    await settle(engine);
+    configureGateway({ chat_model: 'anthropic:claude-haiku-5-5', env: { ANTHROPIC_API_KEY: 'example-not-a-key' } });
+    let requests = 0;
+    __setGenerateTextTransportForTests(async () => {
+      requests++;
+      throw Object.assign(new Error('synthetic refusal'), { isRetryable: true, statusCode: 503, responseHeaders: { 'retry-after-ms': '1' } });
+    });
+    await runPhaseChronicle(engine, {}).finally(() => __setGenerateTextTransportForTests(null));
+    expect(requests).toBe(1);
+    expect((await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM chronicle_judge_reservations'))[0].n).toBe(1);
   }), 120_000);
 
   test('opt-out between decision and run → zero calls', () => brain(async ({ engine, ctx }) => {
@@ -260,7 +274,7 @@ describe('snapshot integrity (E5) and reconciliation (E8/C12/E9)', () => {
     ]);
   }), 120_000);
 
-  test('a genuine [] retires the previous generation; a failed run retires nothing', () => brain(async ({ engine, ctx }) => {
+  test('a genuine [] keeps the previous generation live (#7013); a failed run retires nothing', () => brain(async ({ engine, ctx }) => {
     await put(ctx, 'meetings/sync', meeting('Sync'));
     await settle(engine);
     await runPhaseChronicle(engine, { judge: async () => ({ events: [ev('Alice agreed to ship the beta')] }) });
@@ -270,8 +284,10 @@ describe('snapshot integrity (E5) and reconciliation (E8/C12/E9)', () => {
     expect((await events(engine)).map((e) => e.deleted)).toEqual([false]);
     await put(ctx, 'meetings/sync', meeting('Sync', `${BODY} v3.`));
     await settle(engine);
-    await runPhaseChronicle(engine, { judge: async () => ({ events: [] }) });
-    expect((await events(engine)).map((e) => [e.deleted, e.retired_by])).toEqual([[true, 'life-chronicle']]);
+    const r = await runPhaseChronicle(engine, { judge: async () => ({ events: [] }) });
+    expect(r.details).toMatchObject({ judged: 1, no_events: 1, events_retired: 0 });
+    expect((await events(engine)).map((e) => [e.deleted, e.retired_by])).toEqual([[false, null]]);
+    expect((await rows(engine)).at(-1)).toMatchObject({ slug: 'meetings/sync', state: 'extracted', reason: 'no_events' });
   }), 120_000);
 
   test('a depth page that stops being a meeting retires its automatic events without a model call', () => brain(async ({ engine, ctx }) => {

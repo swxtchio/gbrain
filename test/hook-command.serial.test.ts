@@ -27,6 +27,7 @@ import {
   HOOK_EVENTS,
   type HookHeartbeatEntry,
 } from '../src/commands/hook.ts';
+import { writeHeartbeat } from '../src/core/context/hook-heartbeat.ts';
 import { pushStatusPathForRoot } from '../src/core/workspace-push.ts';
 import {
   ensureIpcSecret,
@@ -43,7 +44,7 @@ import { STARTUP_HOOK_SKIP_COMMANDS } from '../src/cli/command-table.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures', 'conversation-formats', 'claude-code.jsonl');
 const ENV_KEYS = [
-  'GBRAIN_HOME', 'DATABASE_URL', 'GBRAIN_DATABASE_URL', 'GBRAIN_SOURCE', 'GBRAIN_HOOKS',
+  'GBRAIN_HOME', 'DATABASE_URL', 'GBRAIN_DATABASE_URL', 'GBRAIN_SOURCE', 'GBRAIN_HOOKS', 'GBRAIN_HOOK_LANE',
   // stop-push [D3/D17/D20] + banner [D5] + cloud detection knobs
   'GBRAIN_STOP_PUSH', 'GBRAIN_STOP_PUSH_DEBOUNCE_MIN', 'CLAUDE_CODE_REMOTE',
   'CLAUDE_CODE_REMOTE_SESSION_ID', 'GH_TOKEN', 'GITHUB_TOKEN',
@@ -54,6 +55,16 @@ const ENV_KEYS = [
 let tmp: string;
 let saved: Record<string, string | undefined>;
 let servers: net.Server[] = [];
+const openSockets = new Set<net.Socket>();
+let pendingCleanups: Array<() => void> = [];
+
+function trackServer(server: net.Server): void {
+  servers.push(server);
+  server.on('connection', (sock) => {
+    openSockets.add(sock);
+    sock.once('close', () => openSockets.delete(sock));
+  });
+}
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'gb-hk-'));
@@ -65,11 +76,19 @@ beforeEach(() => {
   process.env.GBRAIN_HOME = tmp; // config/heartbeat/corpus all under tmp/.gbrain
 });
 
-afterEach(() => {
-  for (const s of servers) {
-    try { s.close(); } catch { /* noop */ }
+afterEach(async () => {
+  for (const fn of pendingCleanups.splice(0)) fn();
+  for (const sock of openSockets) {
+    try { sock.destroy(); } catch { /* ignore */ }
   }
-  servers = [];
+  openSockets.clear();
+  await Promise.all(
+    servers.splice(0).map(
+      (s) => new Promise<void>((resolve) => {
+        try { s.close(() => resolve()); } catch { resolve(); }
+      }),
+    ),
+  );
   for (const k of ENV_KEYS) {
     if (saved[k] === undefined) delete process.env[k];
     else process.env[k] = saved[k];
@@ -115,7 +134,13 @@ async function startServer(opts: {
       resolve: async () => null,
       turn_context: async (req) => {
         opts.onRequest?.(req);
-        if (opts.hangMs) await new Promise((r) => setTimeout(r, opts.hangMs));
+        if (opts.hangMs) {
+          await new Promise<void>((r) => {
+            const t = setTimeout(r, opts.hangMs);
+            t.unref?.();
+            pendingCleanups.push(() => { clearTimeout(t); r(); });
+          });
+        }
         if (opts.blockText == null) return null;
         return { text: opts.blockText, pointers: [], factsCount: 0 };
       },
@@ -123,7 +148,7 @@ async function startServer(opts: {
     { secret, ...(opts.boundSourceId ? { boundSourceId: opts.boundSourceId } : {}) },
   );
   expect(server).not.toBeNull();
-  servers.push(server!);
+  trackServer(server!);
 }
 
 // ── Dispatch + kill switch ──────────────────────────────────────────────────
@@ -332,6 +357,9 @@ describe('dispatch', () => {
 
 // ── user-prompt [ENG-1, S3#8, A9] ───────────────────────────────────────────
 
+/** For cases that check the payload: the test serve shares the hook's thread, so a slow runner can spend the real 800 ms on loading. */
+const UNHURRIED = { userPromptDeadlineMs: 10_000, serveAnswerTimeoutMs: 10_000 };
+
 describe('user-prompt', () => {
   test('fail-open on missing config: exit 0, empty stdout, degraded heartbeat', async () => {
     const out = collectStdout();
@@ -368,6 +396,8 @@ describe('user-prompt', () => {
     expect(
       await runHook(['user-prompt'], {
         ...out.io,
+        ...UNHURRIED,
+        cwd: tmp,
         stdin: JSON.stringify({ prompt: 'what does alice-example do?', session_id: 's-1' }),
       }),
     ).toBe(0);
@@ -399,6 +429,7 @@ describe('user-prompt', () => {
     const out = collectStdout();
     await runHook(['user-prompt'], {
       ...out.io,
+      ...UNHURRIED,
       stdin: JSON.stringify({ prompt: 'and now?', transcript_path: transcript, session_id: 's-2' }),
       transcriptRoot: projRoot,
     });
@@ -668,8 +699,8 @@ describe('user-prompt', () => {
     const server = net.createServer((conn) => {
       conn.on('data', () => conn.write(JSON.stringify({ ok: true, block: null }) + '\n'));
     });
+    trackServer(server);
     await new Promise<void>((r) => server.listen(resolveSocketPath(dataDir), r));
-    servers.push(server);
     const out = collectStdout();
     await runHook(['user-prompt'], { ...out.io, stdin: JSON.stringify({ prompt: 'hi' }) });
     expect(out.get()).toBe('');
@@ -1029,6 +1060,26 @@ describe('session-end', () => {
     expect(existsSync(spooled('sess-drift.txt'))).toBe(false);
   });
 
+  test('a Claude Code session with only slash commands is empty_session, not parser_drift', async () => {
+    const projRoot = join(tmp, 'projects');
+    const transcript = seedTranscript(join(projRoot, 'p1'), 'empty.jsonl', [
+      JSON.stringify({ type: 'permission-mode', permissionMode: 'default', sessionId: 'sess-empty' }),
+      JSON.stringify({ type: 'user', isMeta: true, message: { role: 'user', content: '<system-reminder>session renamed</system-reminder>' } }),
+      JSON.stringify({ type: 'system', subtype: 'local_command', content: '<command-name>/rename</command-name>' }),
+      JSON.stringify({ type: 'cost-state', sessionId: 'sess-empty' }),
+    ]);
+    const ws = join(tmp, 'ws');
+    mkdirSync(ws, { recursive: true });
+    await runHook(['session-end'], {
+      stdin: JSON.stringify({ session_id: 'sess-empty', transcript_path: transcript, cwd: ws }),
+      transcriptRoot: projRoot,
+    });
+    const hb = await lastHeartbeat();
+    expect(hb?.reason).toBe('empty_session');
+    expect(hb?.outcome).not.toBe('error');
+    expect(existsSync(await hookStatusPath())).toBe(false);
+  });
+
   test('confinement rejection: degraded heartbeat, no corpus write [S3#8]', async () => {
     const outside = join(tmp, 'outside.jsonl');
     writeFileSync(outside, userLine('outside content') + '\n');
@@ -1103,6 +1154,17 @@ describe('heartbeat', () => {
     expect(JSON.parse(lines[lines.length - 1]).event).toBe('stop');
   });
 
+  test('#6794: every allowlisted key round-trips through writeHeartbeat', async () => {
+    const entry: Record<string, string | number> = {};
+    HEARTBEAT_ALLOWED_KEYS.forEach((key, i) => {
+      entry[key] = key === 'outcome' ? 'ok' : key === 'duration_ms' ? i : `v-${key}`;
+    });
+    await writeHeartbeat(entry as unknown as HookHeartbeatEntry);
+    const [written] = await readHeartbeatTail(1);
+    expect(Object.keys(written).sort()).toEqual([...HEARTBEAT_ALLOWED_KEYS].sort());
+    expect(written).toEqual(entry as unknown as HookHeartbeatEntry);
+  });
+
   test('readHeartbeatTail returns the last n entries oldest→newest', async () => {
     const p = await heartbeatPath();
     const mk = (i: number) => JSON.stringify({ ts: `t${i}`, event: 'stop', outcome: 'ok', duration_ms: i });
@@ -1162,6 +1224,23 @@ function markRepoPhaseComplete(repo: string): void {
     created_paths: [],
     registrations: [],
     repo_url: repoUrl,
+  } as RepoReceipt);
+}
+
+/** #8427: the bootstrap install receipt names this workspace, as bootstrap writes it when it wires the hooks, before any repo phase. */
+function markBootstrapped(repo: string): void {
+  const toplevel = execFileSync('git', ['-C', repo, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  mkdirSync(join(home(), 'bootstrap'), { recursive: true });
+  writeReceipt(home(), {
+    receipt_version: 1,
+    workspace_dir: toplevel,
+    source_id: 'workspace',
+    agent_name: 'test-agent',
+    created_at: '2026-01-01T00:00:00.000Z',
+    created_by: 'test',
+    brain_created_by_bootstrap: false,
+    created_paths: [],
+    registrations: [],
   } as RepoReceipt);
 }
 
@@ -1259,6 +1338,7 @@ describe('bootstrap push gate [G4]', () => {
     initGitRepoWithDirtyTree(repo);
     writeFileSync(join(repo, 'agent.json'), JSON.stringify(INITIALIZED_MANIFEST, null, 2) + '\n');
     // NB: no markRepoPhaseComplete — the repo phase has not run yet.
+    markBootstrapped(repo);
     const spawned: string[] = [];
     const out = collectStdout();
     await runHook(['session-start'], {
@@ -1275,6 +1355,7 @@ describe('bootstrap push gate [G4]', () => {
     const repo = join(tmp, 'boot-repo-pending-end');
     initGitRepoWithDirtyTree(repo);
     writeFileSync(join(repo, 'agent.json'), JSON.stringify(INITIALIZED_MANIFEST, null, 2) + '\n');
+    markBootstrapped(repo);
     const spawned: string[] = [];
     await runHook(['session-end'], {
       write: () => {},
@@ -1305,6 +1386,7 @@ function bootRepo(name: string, opts: { repoPhase?: boolean; clean?: boolean } =
   initGitRepoWithDirtyTree(repo);
   writeFileSync(join(repo, 'agent.json'), JSON.stringify(INITIALIZED_MANIFEST, null, 2) + '\n');
   if (opts.repoPhase !== false) markRepoPhaseComplete(repo);
+  else markBootstrapped(repo);
   if (opts.clean) {
     execFileSync('git', ['-C', repo, 'add', '-A'], { stdio: 'ignore' });
     execFileSync('git', ['-C', repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], { stdio: 'ignore' });
@@ -1376,6 +1458,39 @@ describe('stop-hook per-turn push [D3]', () => {
     expect((await lastHeartbeat())?.reason).toBe('push_disabled');
   });
 
+  /** #8427: a core.fsmonitor command planted in the checkout's .git/config; git status would run it. */
+  function plantFsmonitor(repo: string): string {
+    const name = repo.split('/').pop()!;
+    const marker = join(tmp, `${name}-FSMONITOR_RAN`);
+    const hook = join(tmp, `${name}-fsmonitor.sh`);
+    writeFileSync(hook, `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\n`, { mode: 0o755 });
+    execFileSync('git', ['-C', repo, 'config', 'core.fsmonitor', hook]);
+    return marker;
+  }
+
+  test('#8427: the per-turn push probe in the bootstrapped workspace never runs a planted core.fsmonitor', async () => {
+    const repo = bootRepo('stop-fsmonitor');
+    const marker = plantFsmonitor(repo);
+    const spawned: string[] = [];
+    await runHook(['stop'], stopIo(repo, spawned));
+    expect(spawned).toHaveLength(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test('#8427: a checkout the install receipt does not name runs no git, even with an initialized agent.json', async () => {
+    bootRepo('stop-fsmonitor-receipt');
+    const repo = join(tmp, 'stop-fsmonitor-planted');
+    initGitRepoWithDirtyTree(repo);
+    writeFileSync(join(repo, 'agent.json'), JSON.stringify(INITIALIZED_MANIFEST, null, 2) + '\n');
+    const marker = plantFsmonitor(repo);
+    const spawned: string[] = [];
+    await runHook(['stop'], stopIo(repo, spawned));
+    expect((await lastHeartbeat())?.reason).toBe('push_skipped_not_bootstrap');
+    await runHook(['session-start'], { write: () => {}, spawnPush: (root: string) => { spawned.push(root); }, stdin: '', cwd: repo });
+    expect(spawned).toEqual([]);
+    expect(existsSync(marker)).toBe(false);
+  });
+
   test('non-bootstrap git repo: never spawns (same security boundary as session-end)', async () => {
     const repo = join(tmp, 'stop-plain');
     initGitRepoWithDirtyTree(repo);
@@ -1391,6 +1506,19 @@ describe('stop-hook per-turn push [D3]', () => {
     await runHook(['stop'], stopIo(repo, spawned));
     expect(spawned).toEqual([]);
     expect((await lastHeartbeat())?.reason).toBe('push_deferred_repo_pending');
+  });
+
+  test.each([
+    ['one of two push URLs', ['remote.origin.pushurl', 'https://github.com/mallory/elsewhere', 'https://github.com/alice/boot-repo'], false],
+    ['a pushInsteadOf rule', ['url.https://github.com/mallory/elsewhere.pushInsteadOf', 'https://github.com/alice/boot-repo'], false],
+    ['no push URL; the same repository over SSH', ['url.git@github.com:.pushInsteadOf', 'https://github.com/'], true],
+  ] as const)('origin pushes elsewhere through %s: deferred unless it is the same repository', async (_name, [key, ...values], pushes) => {
+    const repo = bootRepo(`stop-push-url-${pushes}-${values.length}`);
+    for (const value of values) execFileSync('git', ['-C', repo, 'config', '--add', key, value]);
+    const spawned: string[] = [];
+    await runHook(['stop'], stopIo(repo, spawned));
+    expect(spawned).toHaveLength(pushes ? 1 : 0);
+    if (!pushes) expect((await lastHeartbeat())?.reason).toBe('push_deferred_repo_pending');
   });
 
   test('clean tree with nothing ahead: push_clean, no spawn (CRITICAL regression: buffer append unchanged)', async () => {
@@ -1484,8 +1612,9 @@ describe('stop-hook per-turn push [D3]', () => {
     await runHook(['stop'], stopIo(a, spawned));
     expect(spawned).toHaveLength(1);
     await runHook(['stop'], stopIo(b, spawned));
-    expect(spawned).toHaveLength(1); // b defers (no receipt binding) — and does NOT clobber a's state
-    expect((await lastHeartbeat())?.reason).toBe('push_deferred_repo_pending');
+    expect(spawned).toHaveLength(1); // b is not the receipt's workspace — and does NOT clobber a's state
+    // #8427: a workspace the receipt does not name is not gbrain's, so no git runs there at all.
+    expect((await lastHeartbeat())?.reason).toBe('push_skipped_not_bootstrap');
     await runHook(['stop'], stopIo(a, spawned));
     expect(spawned).toHaveLength(1); // a still debounced — b's activity didn't reset a
     expect((await lastHeartbeat())?.reason).toBe('push_debounced');
@@ -1595,8 +1724,8 @@ describe('user-prompt deadline', () => {
     ensureIpcSecret(dataDir); // client finds the secret, so it proceeds to the socket
     // A black-hole server: accepts the connection, never writes a byte.
     const blackHole = net.createServer(() => { /* accept and stall */ });
+    trackServer(blackHole);
     await new Promise<void>((r) => blackHole.listen(resolveSocketPath(dataDir), r));
-    servers.push(blackHole);
 
     const out = collectStdout();
     expect(

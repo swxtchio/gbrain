@@ -6,7 +6,11 @@
  *    sha256, size and pinned blob; no content in the journal) and its owner
  *    streams it into a segmented page that round-trips byte-identical, with
  *    the canonical file untouched; on a source at a repository subdirectory
- *    (git-root slugs), on an edit, on a full walk and on a rename. A file the
+ *    (git-root slugs), on an edit, on a full walk and on a rename. A new page
+ *    commits with `searchable: 'pending'` on its receipt (#7106: a new page over
+ *    4 MiB is projected after commit) and seals once the build the owner tracks
+ *    ends (the consumer's stop waits for it); an edit or a rename with an edit
+ *    is sealed when it commits. A file the
  *    streamed path refuses (a facts fence) is held `file_too_large` and the
  *    run checkpoints, as before. A dry run lists the file as screened only by
  *    its owner (`page_body_segmented`), not as a hold. With the switch off the
@@ -21,14 +25,18 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { retryHeld } from '../../src/commands/sources-retry-held.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../../src/core/engine.ts';
 import { parseMarkdown } from '../../src/core/markdown.ts';
 import { PAGE_MAX_BYTES } from '../../src/core/page-size-policy.ts';
+import { prepareRemoteJob, withSubmissionAuthority } from '../../src/core/minions/submission-authority.ts';
 import { claimWorktree } from '../../src/core/persistence/ownership.ts';
 import { performManagedSync } from '../../src/core/persistence/sync-run.ts';
 import { disposePersistenceConsumer } from '../../src/core/persistence/service.ts';
 import { readGitSourceHolds } from '../../src/core/persistence/sync-holds.ts';
+import { withCoordinatedWrite } from '../../src/core/persistence/context.ts';
+import { TEST_WRITE_ATTRIBUTION } from '../helpers/write-attribution.ts';
 import { sha256 } from '../../src/core/persistence/digest.ts';
 import { isolatedPersistencePostgres } from '../helpers/persistence-postgres.ts';
 import { withEnv } from '../helpers/with-env.ts';
@@ -58,7 +66,7 @@ afterAll(async () => {
 });
 
 /** A managed source over a Git repository; `scope` puts the source at a subdirectory of it, pinned to git-root slugs (origins include the scope). */
-async function fixture(engine: BrainEngine, files: Record<string, string>, scope = '') {
+async function fixture(engine: BrainEngine, files: Record<string, string>, scope = '', config: Record<string, string> = {}) {
   await disposePersistenceConsumer(engine);
   const sourceId = `streamed-sync-${randomUUID().slice(0, 8)}`;
   const repo = join(home, sourceId), root = join(repo, scope);
@@ -67,14 +75,14 @@ async function fixture(engine: BrainEngine, files: Record<string, string>, scope
   for (const [path, body] of Object.entries(files)) writeFileSync(join(root, path), body);
   commit(repo);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
-  await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [sourceId, root, JSON.stringify(scope ? { slug_root_mode: 'git-root' } : {})]);
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [sourceId, root, JSON.stringify({ ...config, ...(scope ? { slug_root_mode: 'git-root' } : {}) })]);
   await claimWorktree(engine, sourceId, root);
   await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
   return { sourceId, repo, root };
 }
 
 /** One managed sync to a settled result: a streamed page outlasts a pass's bounded wait (`partial` / `writer_pending`), as the drain's next pass picks it up. */
-async function sync(engine: BrainEngine, opts: { sourceId: string; full?: boolean; workingTree?: boolean }) {
+async function sync(engine: BrainEngine, opts: { sourceId: string; full?: boolean; workingTree?: boolean; repoPath?: string; noExtract?: boolean }) {
   for (let pass = 0; ; pass++) {
     const result = await performManagedSync(engine, { ...opts, noPull: true, noEmbed: true });
     if (result.status !== 'partial' || result.reason !== 'writer_pending' || pass === 30) return result;
@@ -82,13 +90,18 @@ async function sync(engine: BrainEngine, opts: { sourceId: string; full?: boolea
 }
 
 async function syncRequest(engine: BrainEngine, sourceId: string, slug: string) {
-  const [row] = await engine.executeRaw<{ intent_bytes: string; intent: Record<string, unknown>; state: string }>(
-    `SELECT intent_bytes::text AS intent_bytes, intent, state FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_sync_import'
+  const [row] = await engine.executeRaw<{ intent_bytes: string; intent: Record<string, unknown>; state: string; outcome: Record<string, unknown> | null }>(
+    `SELECT intent_bytes::text AS intent_bytes, intent, state, outcome FROM persistence_requests WHERE source_id=$1 AND slug=$2 AND intent->>'kind'='managed_sync_import'
       ORDER BY sequence DESC LIMIT 1`, [sourceId, slug]);
   return row;
 }
 
-async function expectStreamed(engine: BrainEngine, sourceId: string, slug: string, content: string, path: string) {
+/** `created`: a new page, whose receipt says its projection is pending at commit; the consumer's stop waits for that build. */
+async function expectStreamed(engine: BrainEngine, sourceId: string, slug: string, content: string, path: string, created = false) {
+  if (created) {
+    expect((await syncRequest(engine, sourceId, slug))!.outcome).toMatchObject({ status: 'created', searchable: 'pending', projection: 'pending' });
+    await disposePersistenceConsumer(engine);
+  }
   const parsed = parseMarkdown(content, path);
   const { page, body, hash } = await reconstructedPage(engine, slug, sourceId);
   expect(page.body_storage).toBe('segmented');
@@ -116,7 +129,7 @@ describe('managed sync over the single-string ceiling', () => {
       expect(preview.would_hold).toBeUndefined();
       expect(preview.screen_skipped).toEqual([{ path: 'notes/huge.md', code: 'page_body_segmented' }]);
       expect(await sync(engine, { sourceId: f.sourceId })).toMatchObject({ status: 'first_sync', filesImported: 2 });
-      await expectStreamed(engine, f.sourceId, 'notes/huge', huge, 'notes/huge.md');
+      await expectStreamed(engine, f.sourceId, 'notes/huge', huge, 'notes/huge.md', true);
       expect(statSync(file).mtimeMs).toBe(before.mtimeMs);
       expect(sha256(readFileSync(file))).toBe(sha256(Buffer.from(huge)));
       expect((await readGitSourceHolds(engine, { sourceIds: [f.sourceId] }))[0]?.holds ?? []).toEqual([]);
@@ -151,12 +164,30 @@ describe('managed sync over the single-string ceiling', () => {
     }
   }), 900_000);
 
+  test('a file over the read bound whose page also moved in the database is held file_drift, never streamed over the database copy', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      await engine.setConfig('pages.segmented_storage', 'on');
+      const f = await fixture(engine, { 'notes/huge.md': huge });
+      expect(await sync(engine, { sourceId: f.sourceId })).toMatchObject({ status: 'first_sync', filesImported: 1 });
+      const page = await expectStreamed(engine, f.sourceId, 'notes/huge', huge, 'notes/huge.md', true);
+      // The database moved since the import, by a write no sync request attests: its revision is not the one the import recorded.
+      await engine.transaction(tx => withCoordinatedWrite(tx, [f.sourceId], () => tx.executeRaw('UPDATE pages SET knowledge_revision=gen_random_uuid(), revision_write_request_id=NULL WHERE id=$1', [page.id]), TEST_WRITE_ATTRIBUTION));
+      // The working-tree edit streams by reference (`input_file`), so no in-memory comparison can prove it holds the page.
+      writeFileSync(join(f.root, 'notes/huge.md'), `${huge.trimEnd()}\n\n**alice-example**: a file edit made while the database moved.\n`);
+      expect((await sync(engine, { sourceId: f.sourceId, workingTree: true })).status).not.toBe('failed');
+      const holds = (await readGitSourceHolds(engine, { sourceIds: [f.sourceId] }))[0]?.holds ?? [];
+      expect(holds.map(hold => [hold.path, hold.code])).toEqual([['notes/huge.md', 'file_drift']]);
+      expect((await reconstructedPage(engine, 'notes/huge', f.sourceId)).page.body_generation).toBe(page.body_generation);
+      await disposePersistenceConsumer(engine);
+    }
+  }), 900_000);
+
   test('a source at a repository subdirectory streams with git-root slugs', async () => withEnv(env, async () => {
     for (const engine of engines) {
       await engine.setConfig('pages.segmented_storage', 'on');
       const f = await fixture(engine, { 'notes/huge.md': huge }, 'brain');
       expect(await sync(engine, { sourceId: f.sourceId })).toMatchObject({ status: 'first_sync', filesImported: 1 });
-      const page = await expectStreamed(engine, f.sourceId, 'brain/notes/huge', huge, 'brain/notes/huge.md');
+      const page = await expectStreamed(engine, f.sourceId, 'brain/notes/huge', huge, 'brain/notes/huge.md', true);
       expect((await engine.executeRaw<{ source_path: string }>('SELECT source_path FROM pages WHERE id=$1', [page.id]))[0]!.source_path).toBe('brain/notes/huge.md');
       await disposePersistenceConsumer(engine);
     }
@@ -168,7 +199,7 @@ describe('managed sync over the single-string ceiling', () => {
       const f = await fixture(engine, { 'notes/small.md': '---\ntitle: Small\n---\nA small note.\n' });
       writeFileSync(join(f.root, 'notes/huge.md'), huge);
       expect((await sync(engine, { sourceId: f.sourceId, workingTree: true })).status).not.toBe('failed');
-      await expectStreamed(engine, f.sourceId, 'notes/huge', huge, 'notes/huge.md');
+      await expectStreamed(engine, f.sourceId, 'notes/huge', huge, 'notes/huge.md', true);
       expect((await syncRequest(engine, f.sourceId, 'notes/huge'))!.intent.body_ref).toMatchObject({ kind: 'input_file' });
       await disposePersistenceConsumer(engine);
     }
@@ -189,6 +220,33 @@ describe('managed sync over the single-string ceiling', () => {
       await disposePersistenceConsumer(engine);
     }
   }), 600_000);
+
+  test('a sync a connected client starts does not replace private or unreadable facts with a file this large; a sync on the brain host does', async () => withEnv(env, async () => {
+    for (const engine of engines) {
+      await engine.setConfig('pages.segmented_storage', 'on');
+      const facts = (confidence: string) => `---\ntitle: Note\ntype: note\n---\nA note.\n\n## Facts\n\n<!--- gbrain:facts:begin -->\n| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |\n|---|---|---|---|---|---|---|---|---|---|\n| 1 | Private example fact | fact | ${confidence} | private | high | | | test | |\n<!--- gbrain:facts:end -->\n`;
+      const f = await fixture(engine, { 'notes/private.md': facts('1.0'), 'notes/plain.md': '---\ntitle: Plain\ntype: note\n---\nA note.\n' }, '', { canonical: 'git' });
+      expect(await sync(engine, { sourceId: f.sourceId })).toMatchObject({ status: 'first_sync', filesImported: 2 });
+      for (const path of ['notes/private.md', 'notes/plain.md']) writeFileSync(join(f.root, path), huge);
+      commit(f.repo);
+      const client = `client-${f.sourceId}`;
+      await engine.executeRaw("INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, scope, source_id) VALUES ($1, 'test-only', 'example-client', 'admin', $2)", [client, f.sourceId]);
+      const { authority } = await prepareRemoteJob({ engine, config: { engine: engine.kind }, remote: true, dryRun: false, sourceId: f.sourceId, logger: { info() {}, warn() {}, error() {} },
+        auth: { token: 't', clientId: client, clientName: 'example-client', scopes: ['admin'], sourceId: f.sourceId, principal: { kind: 'oauth_client', id: client } } } as never, 'sync', { noPull: true });
+      await withSubmissionAuthority(authority, () => sync(engine, { sourceId: f.sourceId, repoPath: authority.grant.canonicalRoot, noExtract: true }));
+      const holds = (await readGitSourceHolds(engine, { sourceIds: [f.sourceId] }))[0]?.holds ?? [];
+      expect(holds.map(hold => [hold.path, hold.code])).toEqual([['notes/private.md', 'file_too_large']]);
+      expect(holds[0]!.message).toContain(`gbrain sources retry-held ${f.sourceId}, then gbrain sync, on the brain host`);
+      expect((await engine.getPage('notes/private', { sourceId: f.sourceId }))!.compiled_truth).toContain('Private example fact');
+      expect((await engine.getPage('notes/plain', { sourceId: f.sourceId }))!.body_storage).toBe('segmented');
+
+      await retryHeld(engine, f.sourceId);
+      await sync(engine, { sourceId: f.sourceId });
+      expect((await readGitSourceHolds(engine, { sourceIds: [f.sourceId] }))[0]?.holds ?? []).toEqual([]);
+      expect((await engine.getPage('notes/private', { sourceId: f.sourceId }))!.body_storage).toBe('segmented');
+      await disposePersistenceConsumer(engine);
+    }
+  }), 900_000);
 
   test('switch off: the file is held by its size, as before', async () => withEnv(env, async () => {
     for (const engine of engines) {

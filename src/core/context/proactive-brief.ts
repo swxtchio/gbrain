@@ -19,11 +19,12 @@ import { isConfigTruthy } from '../config.ts';
 import { HALFLIFE_DAYS } from '../facts/decay.ts';
 import { listOpenLoops, type OpenLoopRow } from '../loops/loops-store.ts';
 import { normalizeAlias } from '../search/alias-normalize.ts';
-import { privatePagesFilterFragment, privateProvenanceFilterFragment, privateTimelineEventFilterFragment } from '../search/private-visibility.ts';
-import { pageEligibleSql, projectionEligibleSql } from '../eligibility/sql.ts';
+import { privateFactFilterForCaller, privatePagesFilterForCaller, privateTimelineEventFilterForCaller, privateTimelineEventFilterFragment, remoteReadFloorSql } from '../search/private-visibility.ts';
+import { pageEligibleSql, projectionEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
 import type { ReadEligibility } from '../eligibility/policy.ts';
 import { renderTrustedInline, trustFields } from '../eligibility/labels.ts';
 import { redactFindings } from '../secret-scan.ts';
+import { neutralizeForPrompt } from '../think/sanitize.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
 import { protectedRegions } from '../fence-scan.ts';
@@ -32,6 +33,7 @@ import { MIN_ALIAS_LENGTH, isCommonAliasWord } from '../mentions/aliases.ts';
 import { extractCandidatesFromWindow, isCommonCapitalizedWord, isStopword } from './entity-salience.ts';
 import { resolveEntitiesToPointers, type ReflexPointer } from './retrieval-reflex.ts';
 import { TURN_CONTEXT_ENVELOPE } from './turn-context.ts';
+import { BRIEF_HEADER, BRIEF_PULL_HEADER } from './pack-headings.ts';
 
 export const PROACTIVE_BRIEF_KEY = 'context.proactive_brief';
 export const BRIEF_MAX_ITEMS = 3;
@@ -45,8 +47,7 @@ export const BRIEF_MAX_COUNTERPARTIES = 2;
 export const BRIEF_SOURCE_STALE_MS = 24 * 60 * 60 * 1000;
 /** A page edit or timeline entry older than this (recorded, or dated) is not a recent change. */
 export const BRIEF_EDIT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-export const BRIEF_HEADER = '## Before you start';
-export const BRIEF_PULL_HEADER = '## Before you start (pulled on request)';
+export { BRIEF_HEADER, BRIEF_PULL_HEADER };
 /** Brief work stops this long into a turn_context request (of its 400ms server budget; the legacy block runs first). */
 export const TURN_BRIEF_CUTOFF_MS = 300;
 /** Brief work stops this long into a SessionStart context_pack request (the pack runs first under its 600ms deadline; the IPC backstop is 800ms). */
@@ -164,7 +165,7 @@ export async function resolveBriefCounterparties(
   engine: BrainEngine,
   sourceId: string,
   text: string,
-  opts: { excludePrivate: boolean; eligibility?: ReadEligibility },
+  opts: { excludePrivate: boolean; forCaller?: boolean; eligibility?: ReadEligibility },
 ): Promise<BriefCounterparty[]> {
   const candidates = extractCandidatesFromWindow([{ role: 'user', text }])
     .filter((c) => !c.weak && !isCommonWordSurface(c.query));
@@ -173,6 +174,7 @@ export async function resolveBriefCounterparties(
     suppression: 'slug-only',
     maxPointers: candidates.length,
     excludePrivate: opts.excludePrivate,
+    forCaller: opts.forCaller,
     eligibility: opts.eligibility,
   });
   const order = new Map(candidates.map((c, i) => [normalizeAlias(c.query), i]));
@@ -195,13 +197,13 @@ async function entityPages(
   engine: BrainEngine,
   sourceId: string,
   slugs: string[],
-  opts: { excludePrivate: boolean; eligibility?: ReadEligibility },
+  opts: { excludePrivate: boolean; forCaller?: boolean; eligibility?: ReadEligibility },
 ): Promise<Map<string, string>> {
   if (!slugs.length) return new Map();
   const rows = await engine.executeRaw<{ slug: string; title: string | null; type: string | null }>(
     `SELECT p.slug, p.title, p.type FROM pages p
-      WHERE p.source_id = $1 AND p.slug = ANY($2::text[]) AND p.deleted_at IS NULL
-        ${opts.excludePrivate ? `AND ${privatePagesFilterFragment('p')}` : ''}
+      WHERE p.source_id = $1 AND p.slug = ANY($2::text[]) AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}
+        ${opts.excludePrivate ? `AND ${opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p')}` : ''}
         AND ${pageEligibleSql('p', opts.eligibility)}`,
     [sourceId, slugs],
   );
@@ -218,7 +220,7 @@ export async function resolvePullCounterparty(
   engine: BrainEngine,
   sourceId: string,
   name: string,
-  opts: { excludePrivate: boolean; eligibility?: ReadEligibility },
+  opts: { excludePrivate: boolean; forCaller?: boolean; eligibility?: ReadEligibility },
 ): Promise<BriefCounterparty | null> {
   const raw = name.trim().replace(/\.md$/i, '');
   if (!raw) return null;
@@ -277,9 +279,9 @@ export async function upcomingMeetings(engine: BrainEngine, clock: BriefClock, e
   const rows = await engine.executeRaw<{ slug: string; source_id: string; start: string | null; attendees: unknown; account: string | null }>(
     `SELECT p.slug, p.source_id, p.frontmatter->>'start' AS start, p.frontmatter->'attendees' AS attendees, p.frontmatter->>'account' AS account
        FROM pages p
-      WHERE p.deleted_at IS NULL AND p.type = 'meeting' AND p.source_id = ANY($1::text[])
+      WHERE p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')} AND p.type = 'meeting' AND p.source_id = ANY($1::text[])
         AND p.frontmatter->>'start' >= $2 AND p.frontmatter->>'start' <= $3
-        AND ${privatePagesFilterFragment('p')} AND ${pageEligibleSql('p', eligibility)}`,
+        AND ${remoteReadFloorSql('p')} AND ${pageEligibleSql('p', eligibility)}`,
     [fresh, lo, `${hi}~`],
   );
   const out: UpcomingMeeting[] = [];
@@ -305,11 +307,12 @@ function safeJson(s: string): unknown {
 async function counterpartyEmails(engine: BrainEngine, cp: BriefCounterparty): Promise<Set<string>> {
   const rows = await engine.executeRaw<{ v: unknown }>(
     `SELECT to_jsonb(a.alias_norm) AS v FROM page_aliases a
+       JOIN pages p ON p.source_id = a.source_id AND p.slug = a.slug AND ${rederiveHiddenSql('pages', 'p')}
       WHERE a.source_id = $1 AND a.slug = $2 AND a.alias_norm LIKE '%@%'
      UNION ALL
-     SELECT p.frontmatter->'email' FROM pages p WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+     SELECT p.frontmatter->'email' FROM pages p WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}
      UNION ALL
-     SELECT p.frontmatter->'emails' FROM pages p WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL`,
+     SELECT p.frontmatter->'emails' FROM pages p WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}`,
     [cp.source_id, cp.slug],
   ).catch(() => []);
   const out = new Set<string>();
@@ -338,9 +341,9 @@ export async function meetingCounterparties(
   if (!emails.length) return [];
   const rows = await engine.executeRaw<{ alias_norm: string; slug: string; title: string | null; type: string | null }>(
     `SELECT a.alias_norm, p.slug, p.title, p.type FROM page_aliases a
-       JOIN pages p ON p.source_id = a.source_id AND p.slug = a.slug AND p.deleted_at IS NULL
+       JOIN pages p ON p.source_id = a.source_id AND p.slug = a.slug AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}
       WHERE a.source_id = $1 AND a.alias_norm = ANY($2::text[])
-        AND ${privatePagesFilterFragment('p')} AND ${pageEligibleSql('p', eligibility)}`,
+        AND ${remoteReadFloorSql('p')} AND ${pageEligibleSql('p', eligibility)}`,
     [sourceId, emails],
   );
   const byEmail = new Map<string, Array<{ slug: string; title: string | null; type: string | null }>>();
@@ -366,7 +369,7 @@ export async function meetingCounterparties(
 
 // ── Item arms ─────────────────────────────────────────────────────────────
 
-interface ArmOpts { includePrivate: boolean; eligibility?: ReadEligibility }
+interface ArmOpts { includePrivate: boolean; forCaller: boolean; eligibility?: ReadEligibility }
 
 const ymd = (v: string | Date | null | undefined): string | null => {
   if (!v) return null;
@@ -422,7 +425,7 @@ async function loopItems(engine: BrainEngine, cp: BriefCounterparty, clock: Brie
     const rows = await e.executeRaw<{ id: number | string; fact: string; trust_tier: unknown; write_origin: unknown }>(
       `SELECT facts.id, facts.fact, facts.trust_tier, facts.write_origin FROM facts
         WHERE facts.id = ANY($1::bigint[]) AND facts.expired_at IS NULL AND facts.visibility = 'world'
-          AND ${privateProvenanceFilterFragment('facts')}
+          AND ${privateFactFilterForCaller('facts')}
           AND ${projectionEligibleSql('facts', 'facts', o.eligibility)}`,
       [factIds],
     );
@@ -433,7 +436,7 @@ async function loopItems(engine: BrainEngine, cp: BriefCounterparty, clock: Brie
   async function evidenceAdmitted(e: BrainEngine, ls: OpenLoopRow[], o: ArmOpts): Promise<Map<number, string>> {
     const rows = await e.executeRaw<{ source_id: string; slug: string }>(
       `SELECT p.source_id, p.slug FROM pages p
-        WHERE p.deleted_at IS NULL AND (p.source_id, p.slug) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+        WHERE p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')} AND (p.source_id, p.slug) IN (SELECT * FROM unnest($1::text[], $2::text[]))
           AND ${pageEligibleSql('p', o.eligibility)}`,
       [ls.map((l) => l.source_id), ls.map((l) => l.page_slug!)],
     );
@@ -448,7 +451,7 @@ async function changeItem(engine: BrainEngine, cp: BriefCounterparty, skipFactId
     activeOnly: true,
     limit: 5,
     ...(opts.includePrivate ? {} : { visibility: ['world'], excludePrivate: true }),
-    ...(opts.eligibility ? { eligibility: opts.eligibility } : {}),
+    eligibility: opts.eligibility ?? {},
   });
   const row = rows.find((r) => !skipFactIds.has(Number(r.id)));
   if (!row) return null;
@@ -481,8 +484,8 @@ async function editItem(engine: BrainEngine, cp: BriefCounterparty, clock: Brief
     `SELECT p.id, CASE WHEN octet_length(p.compiled_truth) + octet_length(COALESCE(p.timeline, '')) <= $3 THEN p.compiled_truth END AS compiled_truth,
             p.timeline, p.trust_tier, p.write_origin
        FROM pages p
-      WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL
-        AND ${opts.includePrivate ? 'TRUE' : privatePagesFilterFragment('p')}
+      WHERE p.source_id = $1 AND p.slug = $2 AND p.deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'p')}
+        AND ${opts.includePrivate ? 'TRUE' : opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p')}
         AND ${pageEligibleSql('p', opts.eligibility)}`,
     [cp.source_id, cp.slug, EDIT_MAX_PAGE_BYTES],
   );
@@ -491,16 +494,17 @@ async function editItem(engine: BrainEngine, cp: BriefCounterparty, clock: Brief
   const [entries, versions] = await Promise.all([
     engine.executeRaw<{ id: number; date: string; summary: string; detail: string; created_at: string | Date }>(
       `SELECT te.id, te.date::text AS date, te.summary, te.detail, te.created_at FROM timeline_entries te
-        WHERE te.page_id = $1 AND te.created_at >= $2::timestamptz AND te.date >= $2::timestamptz::date
-          AND ${opts.includePrivate ? 'TRUE' : privateTimelineEventFilterFragment('te')}
+        WHERE te.page_id = $1 AND te.created_at >= $2::timestamptz AND te.date >= ($2::timestamptz AT TIME ZONE 'UTC')::date
+          AND ${opts.includePrivate ? 'TRUE' : opts.forCaller ? privateTimelineEventFilterForCaller('te') : privateTimelineEventFilterFragment('te')}
           AND ${projectionEligibleSql('timeline_entries', 'te', opts.eligibility)}
         ORDER BY te.created_at DESC, te.date DESC, te.id DESC LIMIT 1`,
-      [pg.id, since],
+      [pg.id, since], opts.includePrivate ? undefined : { jitOff: true },
     ),
     pg.compiled_truth === null ? Promise.resolve([]) : engine.executeRaw<{ id: number; compiled_truth: string | null; timeline: string | null; snapshot_at: string | Date; is_deleted: boolean }>(
       `SELECT v.id, CASE WHEN octet_length(v.compiled_truth) + octet_length(COALESCE(v.timeline, '')) <= $3 THEN v.compiled_truth END AS compiled_truth,
               v.timeline, v.snapshot_at, v.is_deleted
-         FROM page_versions v WHERE v.page_id = $1 AND v.snapshot_at >= $2::timestamptz
+         FROM page_versions v JOIN pages p ON p.id = v.page_id AND ${rederiveHiddenSql('pages', 'p')}
+        WHERE v.page_id = $1 AND v.snapshot_at >= $2::timestamptz
         ORDER BY v.id DESC LIMIT ${EDIT_MAX_VERSIONS}`,
       [pg.id, since, EDIT_MAX_PAGE_BYTES],
     ),
@@ -564,12 +568,13 @@ function sameContent(a: BriefItem, b: BriefItem): boolean {
 
 /**
  * Stored text as data: secret-redacted BEFORE collapsing and clipping (so a
- * cut can't split a credential past the scanner), one line, no comment or
- * code delimiters, quoted, with the existing trust label where the row has a
- * tier (agent-written text keeps its data envelope).
+ * cut can't split a credential past the scanner), injection phrases
+ * neutralized, one line, no comment or code delimiters, quoted, with the
+ * existing trust label where the row has a tier (agent-written text keeps its
+ * data envelope).
  */
 function renderStored(raw: string, tier?: unknown, writeOrigin?: unknown): string {
-  const redacted = redactFindings(raw ?? '', { highEntropy: true }).text;
+  const redacted = neutralizeForPrompt(redactFindings(raw ?? '', { highEntropy: true }).text).text;
   const body = `“${oneLine(redacted).replace(/[“”]/g, '"').slice(0, BRIEF_ITEM_MAX_CHARS)}”`;
   return tier ? renderTrustedInline(body, trustFields(tier, writeOrigin)) : body;
 }
@@ -603,7 +608,7 @@ export interface AssembleBriefOpts {
  * Stops issuing queries once the clock passes. Null when nothing survives.
  */
 export async function assembleBrief(engine: BrainEngine, opts: AssembleBriefOpts): Promise<Brief | null> {
-  const arm: ArmOpts = { includePrivate: opts.local && opts.includePrivate === true, eligibility: opts.eligibility };
+  const arm: ArmOpts = { includePrivate: opts.local && opts.includePrivate === true, forCaller: !opts.local, eligibility: opts.eligibility };
   const seen = (id: string) => opts.suppressIds?.has(id) === true || (opts.priorContextText?.includes(`[${id}]`) ?? false);
   const items: BriefItem[] = [];
   for (const cp of opts.counterparties) {

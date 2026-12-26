@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { expectCleanOrShown } from './helpers/check-shown.ts';
 
 const ROOT = resolve(import.meta.dir, '..');
 const TAG_GUARD = join(ROOT, 'scripts/check-bootstrap-tag.sh');
@@ -98,11 +99,11 @@ describe('check-bootstrap-tag.sh', () => {
       {
         VERSION: '1.2.3.4\n',
         'README.md':
-          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n' +
-          'Install: `bun install -g github:garrytan/gbrain#latest-stable`\n',
+          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/stable/BOOTSTRAP_FOR_AGENTS.md\n' +
+          'Install: `bun install -g github:garrytan/gbrain#stable`\n',
         'BOOTSTRAP_FOR_AGENTS.md':
           '<!-- gbrain-runbook-stamp: 1.2.3.4 -->\n# Runbook\n' +
-          'Fetched from https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n',
+          'Fetched from https://raw.githubusercontent.com/garrytan/gbrain/stable/BOOTSTRAP_FOR_AGENTS.md\n',
       },
       (dir) => {
         const r = runGuard(TAG_GUARD, dir);
@@ -123,6 +124,23 @@ describe('check-bootstrap-tag.sh', () => {
         const r = runGuard(TAG_GUARD, dir);
         expect(r.status).toBe(1);
         expect(r.out).toContain("unsanctioned ref 'v0.42.0.0'");
+      },
+    );
+  });
+
+  test('fails on the alpha install pin (#latest-stable): new users default to the soaked stable ref', () => {
+    withFixture(
+      {
+        VERSION: '1.2.3.4\n',
+        'README.md':
+          'Fetch https://raw.githubusercontent.com/garrytan/gbrain/latest-stable/BOOTSTRAP_FOR_AGENTS.md\n' +
+          'Install: `bun install -g github:garrytan/gbrain#latest-stable`\n',
+      },
+      (dir) => {
+        const r = runGuard(TAG_GUARD, dir);
+        expect(r.status).toBe(1);
+        expect(r.out).toContain("unsanctioned ref 'latest-stable'"); // pregate-literal: SANCTIONED=latest-stable the refused alpha ref is this test's input
+        expect(r.out).toContain("'#latest-stable'");
       },
     );
   });
@@ -184,10 +202,8 @@ describe('check-bootstrap-tag.sh', () => {
 });
 
 describe('check-bootstrap-templates.sh', () => {
-  test('passes on this repo', () => {
-    const r = runGuard(TPL_GUARD, ROOT);
-    expect(r.status).toBe(0);
-    expect(r.out).toContain('check-bootstrap-templates: ok');
+  test('finds nothing that blocks in this repo', () => {
+    expectCleanOrShown(['bash', TPL_GUARD]);
   });
 
   test('skips with exit 0 when templates/bootstrap is absent', () => {
@@ -448,7 +464,8 @@ describe('verify + workflow wiring', () => {
 
   test('release.yml advances latest-stable only as the final release step [C1]', () => {
     const wf = require('node:fs').readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
-    expect(wf).toContain('git push origin "+${RELEASE_SHA}:refs/tags/latest-stable"');
+    expect(wf).toContain('git push --force-with-lease="$lease_arg" origin "${RELEASE_SHA}:refs/tags/latest-stable"');
+    expect(wf).not.toContain('+${RELEASE_SHA}:refs/tags/latest-stable');
     expect(wf).toContain('RELEASE_SHA: ${{ needs.ci-gate.outputs.sha }}');
     // The advance comes AFTER the release publish step in the same job.
     expect(wf.indexOf('refs/tags/latest-stable')).toBeGreaterThan(wf.indexOf('Create release'));
@@ -477,15 +494,15 @@ describe('verify + workflow wiring', () => {
   });
 
   test('the nightly-only Docker e2e expects the surface stdio registrations actually pin (#6049)', async () => {
-    const { REGISTRATION_SURFACE, stdioServeArgv } = await import('../src/core/mcp-registration.ts');
+    const { registrationProfile, stdioServeArgv } = await import('../src/core/mcp-registration.ts');
     const { registerCodexMcp } = await import('../src/core/bootstrap/hooks.ts');
     const inner = require('node:fs').readFileSync(join(ROOT, 'tests/docker/bootstrap-e2e-inner.sh'), 'utf8');
     const expected = /^EXPECTED_SURFACE=(\S+)$/m.exec(inner)?.[1];
-    expect(expected).toBe(REGISTRATION_SURFACE);
+    expect(expected).toBe(registrationProfile('codex').surface);
     expect(inner).toContain('grep -Fq "serve --surface $EXPECTED_SURFACE" "$GB_CODEX_STATE"');
     const [argv] = registerCodexMcp({ gbrainBin: '/opt/gbrain/bin/gbrain', sourceId: 'workspace' });
     expect(argv!.join(' ')).toContain(`serve --surface ${expected}`);
-    expect(argv!.slice(-4)).toEqual(stdioServeArgv('/opt/gbrain/bin/gbrain'));
+    expect(argv!.slice(-4)).toEqual(stdioServeArgv('/opt/gbrain/bin/gbrain', registrationProfile('codex').surface));
   });
 });
 

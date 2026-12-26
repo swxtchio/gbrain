@@ -31,14 +31,15 @@ import { makeLintFixHandler } from '../core/minions/handlers/lint-fix.ts';
 import { makeLintHandler } from '../core/minions/handlers/lint.ts';
 import { makeLoopsExtractHandler } from '../core/minions/handlers/loops-extract.ts';
 import { makeOrphansHandler } from '../core/minions/handlers/orphans.ts';
-import { makePurgeHandler } from '../core/minions/handlers/purge.ts';
+import { APPROVED_PURGE_JOB, makePurgeHandler } from '../core/minions/handlers/purge.ts';
 import { makeReindexHandler } from '../core/minions/handlers/reindex.ts';
 import { repairJsonbHandler } from '../core/minions/handlers/repair-jsonb.ts';
 import { makeSyncRetryFailedHandler } from '../core/minions/handlers/sync-retry-failed.ts';
 import { makeSyncHandler } from '../core/minions/handlers/sync.ts';
-import { makeUnifyTypesHandler } from '../core/minions/handlers/unify-types.ts';
+import { CHECKED_UNIFY_TYPES_JOB, makeUnifyTypesHandler } from '../core/minions/handlers/unify-types.ts';
 import { runJobsAuthorizeLegacy } from './jobs/authorize-legacy.ts';
 import { runJobsSubmit } from './jobs/submit.ts';
+import { runJobsWait } from './jobs/wait.ts';
 import { runJobsList } from './jobs/list.ts';
 import { runJobsGet } from './jobs/get.ts';
 import { runJobsCancel } from './jobs/cancel.ts';
@@ -53,6 +54,7 @@ import { runJobsWork } from './jobs/work.ts';
 import { runJobsSupervisor } from './jobs/supervisor.ts';
 import { runJobsWatch } from './jobs/watch.ts';
 import type { JobsCommandContext } from './jobs/shared.ts';
+import { withLocalScope } from '../core/engine-scope-store.ts';
 
 // Moved to src/core/minions/handlers/ (refactor wave 1); re-exported so importers keep this path.
 export { resolveJobPull } from '../core/minions/handlers/job-pull.ts';
@@ -167,8 +169,10 @@ USAGE
                             [--redact-secrets]   (shell only; scrubs inherit
                                                   values from stdout/stderr)
   gbrain jobs list [--status S] [--queue Q] [--limit N] [--json]
+  gbrain jobs list --finished-since ISO|CURSOR [--queue Q] [--name N] [--json]
   gbrain jobs list --group SPEND_GROUP [--json]
   gbrain jobs get <id> [--json]
+  gbrain jobs wait <id> [--timeout 10m] [--json]  (exit 0 completed, 1 failed/dead/cancelled, 124 still running)
   gbrain jobs cancel <id> | --group SPEND_GROUP
   gbrain jobs cancel --select "status=waiting|paused,name=synthesize" [--expect <hash> --yes] [--json]
   gbrain jobs retry <id>
@@ -374,13 +378,13 @@ OPTIONS
   watch: `gbrain jobs watch — live queue dashboard
 
 USAGE
-  gbrain jobs watch [--json] [--follow] [--refresh-ms=N]
+  gbrain jobs watch [--json] [--follow] [--refresh-ms N]
 
 OPTIONS
   --json           JSON snapshots instead of the human dashboard
   --follow         Keep refreshing (default: on for TTY, off otherwise)
-  --refresh-ms=N   Refresh cadence in ms (default 1000). Equals form only —
-                   'watch' does not accept a space-separated value.
+  --refresh-ms N   Refresh cadence in ms (default 1000, minimum 100).
+                   Accepts --refresh-ms N or --refresh-ms=N.
 `,
   'authorize-legacy': `gbrain jobs authorize-legacy — review old queued work locally
 
@@ -413,15 +417,31 @@ parents that return to waiting, and the preview hash. The apply cancels exactly
 the previewed set; a selection that would cascade to a job outside it refuses.
 Stop producers and workers and cancel active jobs (gbrain jobs cancel <id>) first.
 `,
+  wait: `gbrain jobs wait — block until a job is completed, failed, dead or cancelled
+
+USAGE
+  gbrain jobs wait <id> [--timeout 10m] [--json]
+
+OPTIONS
+  --timeout DUR  Stop waiting after DUR (60, 60s, 10m, 1h; default 24h). The
+                 job is never cancelled; it keeps running.
+  --json         Print the final row like \`jobs get --json\`.
+
+EXIT CODES
+  0    completed
+  1    failed, dead or cancelled (error_text on stderr), or no such job
+  2    usage error
+  124  the timeout elapsed and the job is still running
+`,
   prune: `gbrain jobs prune — delete old terminal jobs
 
 USAGE
-  gbrain jobs prune [--older-than 30d] [--dry-run]
+  gbrain jobs prune [--older-than 30d] [--dry-run] [--allow-bulk-purge]
 
 OPTIONS
-  --older-than AGE  Delete completed/failed/dead/cancelled jobs older than
-                    AGE in days (default 30d; bare N or Nd — hour forms
-                    are not supported)
+  --older-than AGE  Delete completed, dead, and cancelled jobs across every
+                    queue older than AGE in days (default 30d; bare N or Nd;
+                    failed jobs are kept)
   --dry-run         Report what would be deleted without deleting
 `,
 };
@@ -432,6 +452,7 @@ const JOBS_SUBCOMMANDS: Record<string, (ctx: JobsCommandContext) => Promise<void
   submit: runJobsSubmit,
   list: runJobsList,
   get: runJobsGet,
+  wait: runJobsWait,
   cancel: runJobsCancel,
   retry: runJobsRetry,
   delete: runJobsDelete,
@@ -445,7 +466,12 @@ const JOBS_SUBCOMMANDS: Record<string, (ctx: JobsCommandContext) => Promise<void
   watch: runJobsWatch,
 };
 
-export async function runJobs(engineOrNull: BrainEngine | null, args: string[]): Promise<void> {
+/** `gbrain jobs` (the worker included) runs in a local scope, so its own AI calls use the process gateway (engine-scope.ts). */
+export function runJobs(engineOrNull: BrainEngine | null, args: string[]): Promise<void> {
+  return withLocalScope(() => runJobsCommand(engineOrNull, args));
+}
+
+async function runJobsCommand(engineOrNull: BrainEngine | null, args: string[]): Promise<void> {
   const sub = args[0];
 
   // Help guards run BEFORE the thin-client refusal below: cli.ts routes
@@ -477,7 +503,7 @@ export async function runJobs(engineOrNull: BrainEngine | null, args: string[]):
   // routing bug upstream of this function — refuse instead of crashing
   // inside MinionQueue.
   const localSupervisorStatus = sub === 'supervisor' && args[1] === 'status';
-  if (!engineOrNull && sub !== 'list' && sub !== 'get' && !localSupervisorStatus) {
+  if (!engineOrNull && sub !== 'list' && sub !== 'get' && sub !== 'wait' && !localSupervisorStatus) {
     console.error(`\`gbrain jobs ${sub ?? ''}\` needs a local engine and cannot run on a thin client.`);
     process.exit(1);
   }
@@ -585,7 +611,7 @@ export async function registerBuiltinHandlers(
   // IngestionEvent payloads from the daemon's dispatcher (file-watcher,
   // inbox-folder, cron-scheduler sources) and from serve --http's
   // POST /ingest route (webhook source). Routes through importFromContent
-  // to land as a brain page under inbox/YYYY-MM-DD-<hash6> (or the
+  // to land as a brain page under inbox/YYYY-MM-DD-<hash16> (or the
   // caller-provided slug).
   // ============================================================
   const { makeIngestCaptureHandler } = await import('../core/minions/handlers/ingest-capture.ts');
@@ -606,8 +632,10 @@ export async function registerBuiltinHandlers(
   worker.register('reindex', makeReindexHandler(engine));
   worker.register('repair-jsonb', repairJsonbHandler);
   worker.register('orphans', makeOrphansHandler(engine));
+  worker.register('doctor-refresh', async () => (await import('./doctor/last-known.ts')).runDoctorRefresh(engine));
   worker.register('integrity', integrityHandler);
   worker.register('purge', makePurgeHandler(engine));
+  worker.register(APPROVED_PURGE_JOB, makePurgeHandler(engine));
 
   // PROTECTED — internally spawn subagent children
   registerBuiltinJob(worker, engine, 'synthesize', makeCyclePhaseHandler(engine, 'synthesize'));
@@ -641,6 +669,7 @@ export async function registerBuiltinHandlers(
   worker.register('extract-timeline-from-meetings', makeExtractTimelineFromMeetingsHandler(engine));
   registerBuiltinJob(worker, engine, 'embed-catch-up', makeEmbedCatchUpHandler(engine));
   worker.register('unify-types', makeUnifyTypesHandler(engine));
+  worker.register(CHECKED_UNIFY_TYPES_JOB, makeUnifyTypesHandler(engine));
 
   // v0.42.0.0 SkillOpt Minion handler — for --background CLI invocations.
   // PROTECTED by name so MCP submission rejects (only trusted CLI can

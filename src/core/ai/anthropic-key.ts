@@ -16,7 +16,8 @@
  *   3. the gbrain config file (`anthropic_api_key` set via `gbrain config
  *      set`) so stdio MCP launches that don't inherit shell env keep working.
  *      `loadConfig` can throw on first-run installs; that is swallowed and
- *      treated as "no key available."
+ *      treated as "no key available";
+ *   4. the key saved in the credential vault (saved-provider-keys.ts).
  *
  * Lives in `src/core/ai/` (not gateway.ts) to keep the gateway module's surface
  * lean and to avoid any import-cycle risk — the three consumers already import
@@ -24,6 +25,17 @@
  */
 
 import { loadConfig } from '../config.ts';
+import { embeddedSettingsRecord } from '../embedded-engine.ts';
+import { embeddedEngineInScope, unscopedInEmbeddedProcess } from '../engine-scope.ts';
+import { savedProviderKeys, seenSavedKeys } from './saved-provider-keys.ts';
+import { engineScopeMissing, engineScopeRequired } from './engine-gateway.ts';
+
+/** In an embedded engine's scope (engine-scope.ts): its own `settings.ai` Anthropic key, or null. Undefined outside one. */
+function engineAnthropicKey(): string | null | undefined {
+  const engine = embeddedEngineInScope();
+  if (!engine) return undefined;
+  return embeddedSettingsRecord(engine)?.ai?.providers.anthropic?.apiKey || null;
+}
 
 /**
  * The Anthropic key the AI gateway was configured with, when it did NOT come
@@ -46,7 +58,8 @@ export function stashGatewayAnthropicKeyFromEnv(
   env: Record<string, string | undefined> | undefined,
 ): void {
   const key = env?.ANTHROPIC_API_KEY;
-  _gatewayEnvKeySnapshot = key !== process.env.ANTHROPIC_API_KEY ? key : undefined;
+  // A saved key, also one stopped since `env` was built, is read from the vault at each call instead, so removing it takes effect at once.
+  _gatewayEnvKeySnapshot = key !== process.env.ANTHROPIC_API_KEY && !Object.values(seenSavedKeys()).includes(key ?? '') ? key : undefined;
 }
 
 /**
@@ -64,7 +77,23 @@ export function setGatewayAnthropicKeySnapshot(key: string | undefined): void {
  * servable — without exposing a raw engine.getConfig read to the planner.
  */
 export function getGatewayAnthropicKeySnapshot(): string | undefined {
+  const scoped = engineAnthropicKey();
+  if (scoped !== undefined) return scoped ?? undefined;
   return _gatewayEnvKeySnapshot;
+}
+
+/**
+ * The options a directly built Anthropic client takes (the legacy subagent path). In an embedded engine's scope, that
+ * engine's own key and endpoint, because the SDK falls back to process.env for anything it is not given; an engine
+ * without an Anthropic provider refuses `engine_scope_missing`.
+ */
+export function anthropicClientOptions(): { apiKey?: string; baseURL?: string } {
+  const engine = embeddedEngineInScope();
+  if (!engine && unscopedInEmbeddedProcess()) throw engineScopeRequired();
+  if (!engine) return { apiKey: resolveAnthropicKey() };
+  const provider = embeddedSettingsRecord(engine)?.ai?.providers.anthropic;
+  if (!provider?.apiKey) throw engineScopeMissing('anthropic', 'chat');
+  return { apiKey: provider.apiKey, baseURL: (provider.baseUrl ?? 'https://api.anthropic.com').replace(/\/+$/, '').replace(/\/v1$/, '') };
 }
 
 export function hasAnthropicKey(): boolean {
@@ -73,12 +102,16 @@ export function hasAnthropicKey(): boolean {
 
 /**
  * Resolve the actual key value: env first, then the gateway env snapshot,
- * then the gbrain config file. Callers constructing an Anthropic client
+ * then the gbrain config file, then the saved key. In an embedded engine's scope, only that engine's
+ * own `settings.ai.providers.anthropic.apiKey`. Callers constructing an Anthropic client
  * directly (e.g. the legacy subagent path) must pass this as `apiKey` — a
  * bare `new Anthropic()` only sees env, so launchd/MCP workers with
  * config-stored keys fail.
  */
 export function resolveAnthropicKey(): string | undefined {
+  const scoped = engineAnthropicKey();
+  if (scoped !== undefined) return scoped ?? undefined;
+  if (unscopedInEmbeddedProcess()) return undefined;
   if (process.env.ANTHROPIC_API_KEY) return process.env.ANTHROPIC_API_KEY;
   if (_gatewayEnvKeySnapshot) return _gatewayEnvKeySnapshot;
   try {
@@ -87,5 +120,5 @@ export function resolveAnthropicKey(): string | undefined {
   } catch {
     // loadConfig may throw on first-run installs; treat as no key available.
   }
-  return undefined;
+  return savedProviderKeys().ANTHROPIC_API_KEY;
 }

@@ -1,5 +1,5 @@
 /**
- * `gbrain bootstrap repo` — private-repo creation with a hard privacy gate
+ * `gbrain bootstrap repo` — private-repo creation or adoption
  * [G8, CX2-1, plan D6]. Library module: the CLI dispatcher wires it later.
  *
  * Invariants (G8):
@@ -16,10 +16,9 @@
  *  - Repo-local git identity (from the authed gh user) is set in BOTH the
  *    create and adopt paths before any commit; `repo_url` is recorded only
  *    AFTER a successful push (a push failure must never look "done" to status).
- *  - Repo privacy is verified via the GitHub API; the answer
- *    must be the literal `true`. "Couldn't verify" (rate limit / 5xx) is a
- *    typed refuse-and-re-run, NEVER treated as private or public. The first
- *    push happens only AFTER the verify passes (create runs without --push).
+ *  - Repos bootstrap creates are private. Whether an adopted one is private is
+ *    looked up; when it is, or might be, public, `warn` prints one warning and
+ *    the push goes on.
  *  - Idempotent re-runs key off the REMOTE URL, not the name probe — a name
  *    probe can be fooled by an unrelated repo taking the slug. A receipt
  *    missing repo_url (crash window) adopts an origin only when the authed
@@ -36,10 +35,13 @@ import { join, resolve } from 'node:path';
 import { configDir } from '../config.ts';
 import { invalidateBackupStatus } from '../backup/status-file.ts';
 import { realpathOrResolve } from '../path-confine.ts';
-import { defaultRunner, isProxyBlocked403, parseGithubOwnerRepo, type ExecRunner } from '../repo-visibility.ts';
+import { defaultRunner, isProxyBlocked403, noteRemoteVerdict, parseGithubOwnerRepo, remoteIsPublic, type ExecRunner, type RepoVisibilityVerdict } from '../repo-visibility.ts';
 import { detectExecutionEnvironment } from '../execution-env.ts';
+import { scanAllowProblems, stagedScanPublishRefusal } from '../git/range-secret-scan.ts';
+import type { OperationError } from '../ops/contract.ts';
 import { loadWorkspaceAllowlist, scanFiles, SCAN_ALLOW_FILENAME, type SecretFinding } from '../secret-scan.ts';
-import { SECRET_SCAN_REFUSAL_DOCS } from '../workspace-push.ts';
+import { stripUrlSecrets } from '../url-redact.ts';
+import { OWNED_FOLDER_PATHSPEC, PUBLIC_CHATS_REASON, SECRET_SCAN_REFUSAL_DOCS } from '../workspace-push.ts';
 import { shellQuote } from '../mcp-registration.ts';
 import { GITHUB_URL_PLACEHOLDER } from './assets.ts';
 import {
@@ -52,6 +54,7 @@ import {
   type ManifestState,
 } from './format.ts';
 import { BootstrapError } from './lock.ts';
+import { recordCommitAsync, recordIntentAsync } from '../git/commit-ledger.ts';
 
 // ---------------------------------------------------------------------------
 // Exec seam (shared by uninstall.ts; the dispatcher passes the real runner)
@@ -60,7 +63,7 @@ import { BootstrapError } from './lock.ts';
 // Canonical definitions moved to repo-visibility.ts (the visibility ladder
 // needs the same seam and must stay a leaf module); re-exported here so every
 // existing consumer (uninstall.ts, bootstrap.ts, tests) keeps its import path.
-export { defaultRunner, type ExecResult, type ExecRunner } from '../repo-visibility.ts';
+export { defaultRunner, isClaudeBinary, withClaudeHooksDisabled, type ExecResult, type ExecRunner } from '../repo-visibility.ts';
 
 // ---------------------------------------------------------------------------
 // Receipt extension: the created repo URL [CX2-12 idempotency key]
@@ -261,14 +264,11 @@ async function assertAdoptableOrigin(
 }
 
 /**
- * Privacy verify [G8]: `gh api repos/{owner}/{name} --jq .private` must print
- * the literal `true`. Any failure to VERIFY is VERIFY_UNAVAILABLE (refuse +
- * re-run) — never interpreted as an answer. An affirmative non-`true` answer
- * is the hard REPO_NOT_PRIVATE stop. Defense in depth: the repo owner must be
- * the authenticated gh user — a private repo someone ELSE owns is still not
- * ours to bless.
+ * The repo must belong to the authenticated gh user: a repo someone ELSE owns is not ours to push to. Who can read it is
+ * the owner's choice, so a repo that is, or might be, public gets the one warning, printed before anything can fail, instead of stopping the backup. Only
+ * a workspace that holds imported chats (`.gbrain-owned/`) isn't pushed to a public one (assertNoChatsToPublic).
  */
-async function verifyRepoPrivate(runner: ExecRunner, owner: string, name: string): Promise<void> {
+async function verifyRepoOwner(runner: ExecRunner, workspaceDir: string, owner: string, name: string, url: string, warn: (line: string) => void): Promise<void> {
   const login = await fetchAuthedLogin(runner);
   if (login === null) {
     throw new BootstrapError(
@@ -287,32 +287,16 @@ async function verifyRepoPrivate(runner: ExecRunner, owner: string, name: string
     );
   }
   const res = await runner(['gh', 'api', `repos/${owner}/${name}`, '--jq', '.private']);
-  if (res.code !== 0) {
-    // Classify the failure so the operator gets the REAL fix: a sandbox
-    // egress proxy blocking REST for a repo not attached to the session is a
-    // different problem from a token/rate-limit failure [D14 messaging].
-    const proxyBlocked = isProxyBlocked403(res.stderr);
-    const reason = proxyBlocked
-      ? "this sandbox's egress proxy blocks GitHub REST for repos not attached to the session"
-      : isRateLimitOr5xx(res.stderr)
-        ? 'GitHub API rate limit / server error'
-        : `gh api failed: ${res.stderr.trim() || `exit ${res.code}`}`;
-    const nextStep = proxyBlocked ? CLOUD_ATTACH_FLOW_HINT : 'The repo may be fine — re-run `gbrain bootstrap repo` to verify.';
-    throw new BootstrapError(
-      'VERIFY_UNAVAILABLE',
-      `could not verify that ${owner}/${name} is private (${reason}). ` +
-        `${nextStep} Nothing is pushed to a repo whose privacy is unverified.`,
-      { details: { owner, name, stderr: res.stderr } },
-    );
-  }
-  if (res.stdout.trim() !== 'true') {
-    throw new BootstrapError(
-      'REPO_NOT_PRIVATE',
-      `${owner}/${name} is NOT private (API said: ${res.stdout.trim() || 'empty'}). ` +
-        'Make it private in the GitHub settings (or delete it) before re-running `gbrain bootstrap repo`.',
-      { details: { owner, name, answer: res.stdout.trim() } },
-    );
-  }
+  const answer = res.code === 0 ? res.stdout.trim() : '';
+  const note = (verdict: RepoVisibilityVerdict) => {
+    const notice = noteRemoteVerdict(url, verdict, { seen: true });
+    if (notice) warn(`WARN: ${notice}`);
+  };
+  if (answer === 'true') return note({ verdict: 'private', via: 'rest', detail: `${owner}/${name} verified private via REST`, rungs: [] });
+  if (answer === 'false') return note({ verdict: 'public', via: 'rest', detail: `${owner}/${name} is PUBLIC (REST)`, rungs: [] });
+  const why = isProxyBlocked403(res.stderr) ? "this sandbox's egress proxy blocks GitHub REST for repos not attached to the session"
+    : isRateLimitOr5xx(res.stderr) ? 'GitHub API rate limit / server error' : `gh api failed: ${res.stderr.trim() || `exit ${res.code}`}`;
+  note({ verdict: 'unverifiable', detail: why.slice(0, 200), rungs: [] });
 }
 
 /** Replace the GITHUB.md placeholder line with the real URL (simple string
@@ -426,7 +410,8 @@ function secretScanOrThrow(workspaceDir: string, relFiles: string[]): void {
       `secret scan found ${findings.length} finding(s) before the first push: ${sample}` +
         `${findings.length > 5 ? '; …' : ''} — nothing was committed or pushed. ` +
         'Remove a real credential first; allowlist only a reviewed false positive by appending its fingerprint to ' +
-        `${shellQuote(resolve(workspaceDir, SCAN_ALLOW_FILENAME))} (${SECRET_SCAN_REFUSAL_DOCS}), then re-run \`gbrain bootstrap repo\`.`,
+        `${shellQuote(resolve(workspaceDir, SCAN_ALLOW_FILENAME))} (${SECRET_SCAN_REFUSAL_DOCS}), then re-run \`gbrain bootstrap repo\`.` +
+        scanAllowProblems(allowlist).map((p) => ` ${SCAN_ALLOW_FILENAME} line ${p.entry}: ${p.problem}.`).join(''),
       { details: { findings: findings.length } },
     );
   }
@@ -440,7 +425,7 @@ function secretScanOrThrow(workspaceDir: string, relFiles: string[]): void {
  * scan (NEVER bypassed), commits. No-op when a commit already exists and the
  * tree is clean.
  */
-async function ensureWorkspaceCommit(runner: ExecRunner, workspaceDir: string): Promise<void> {
+export async function ensureWorkspaceCommit(runner: ExecRunner, workspaceDir: string): Promise<void> {
   const head = await runner(['git', '-C', workspaceDir, 'rev-parse', '--verify', 'HEAD']);
   const hasCommit = head.code === 0;
   const statusRes = await runner(['git', '-C', workspaceDir, 'status', '--porcelain']);
@@ -478,12 +463,17 @@ async function ensureWorkspaceCommit(runner: ExecRunner, workspaceDir: string): 
     );
   }
 
+  await recordIntentAsync(workspaceDir, { writer: 'bootstrap', head_before: hasCommit ? head.stdout.trim() || null : null, message: 'gbrain: bootstrap workspace' });
   const commit = await runner(['git', '-C', workspaceDir, 'commit', '-m', 'gbrain: bootstrap workspace']);
   if (commit.code !== 0 && !hasCommit) {
     throw new BootstrapError(
       'REPO_CREATE_FAILED',
       `git commit failed before the first push: ${commit.stderr.trim() || `exit ${commit.code}`}`,
     );
+  }
+  if (commit.code === 0) {
+    const sha = await runner(['git', '-C', workspaceDir, 'rev-parse', 'HEAD']);
+    if (sha.code === 0) await recordCommitAsync(workspaceDir, { sha: sha.stdout.trim(), writer: 'bootstrap' });
   }
 }
 
@@ -496,51 +486,50 @@ async function currentBranch(runner: ExecRunner, workspaceDir: string): Promise<
 }
 
 /**
- * [FIX4/G8] Bind the just-verified privacy result to the ACTUAL push target.
+ * [FIX4/G8] Bind the just-verified owner to the ACTUAL push target.
  * A concurrent `git remote set-url origin …` between verify and push could
  * redirect content elsewhere; re-read origin and refuse unless it still parses
- * to the owner/name we verified private. Checks BOTH the fetch URL and the push
+ * to the owner/name we verified. Checks BOTH the fetch URL and the push
  * URL (`remote.origin.pushurl`) — `git push` uses the push URL when set, so a
- * verified-private fetch URL paired with a foreign/public push URL would
- * otherwise leak the workspace.
+ * verified fetch URL paired with a foreign push URL would send the workspace
+ * to someone else's repo. Returns every URL involved.
  */
 async function assertOriginMatches(
   runner: ExecRunner,
   workspaceDir: string,
   owner: string,
   name: string,
-): Promise<void> {
-  // Fetch URL: must resolve to the verified-private owner/name (the primary bind).
+): Promise<string[]> {
+  // Fetch URL: must resolve to the verified owner/name (the primary bind).
   const fetchRes = await runner(['git', '-C', workspaceDir, 'remote', 'get-url', 'origin']);
   const fetchUrl = fetchRes.code === 0 ? fetchRes.stdout.trim() : '';
   const fetchParsed = fetchUrl ? parseGithubRemote(fetchUrl) : null;
   if (!fetchParsed || fetchParsed.owner !== owner || fetchParsed.name !== name) {
     throw new BootstrapError(
       'ORIGIN_EXISTS',
-      `origin now resolves to ${fetchUrl || '(unset)'}, not the verified-private ${owner}/${name} — refusing to push. ` +
-        'The remote changed after the privacy verification; restore it (git remote set-url origin <the created repo>) ' +
+      `origin now resolves to ${stripUrlSecrets(fetchUrl) || '(unset)'}, not ${owner}/${name} — refusing to push. ` +
+        'The remote changed while this command ran; restore it (git remote set-url origin <the created repo>) ' +
         'and re-run `gbrain bootstrap repo`.',
-      { details: { which: 'fetch', expected: `${owner}/${name}`, actual: fetchUrl } },
+      { details: { which: 'fetch', expected: `${owner}/${name}`, actual: stripUrlSecrets(fetchUrl) } },
     );
   }
-  // Push URL: `git push` uses `remote.origin.pushurl` when set, so a verified
-  // fetch URL + a foreign push URL would leak. Read the config key directly (no
-  // dash-flag): unset → exit != 0 → `git push` falls back to the fetch URL
-  // (already validated). Only a DISTINCT, configured push URL is a refusal.
-  const pushRes = await runner(['git', '-C', workspaceDir, 'config', 'remote.origin.pushurl']);
-  const pushUrl = pushRes.code === 0 ? pushRes.stdout.trim() : '';
-  if (pushUrl) {
+  // Push URLs: `git push` sends to every `remote.origin.pushurl`, after `pushInsteadOf`, so a verified fetch URL and
+  // one foreign push URL would leak. Git answers with the fetch URL when none is set.
+  const pushRes = await runner(['git', '-C', workspaceDir, 'remote', 'get-url', '--push', '--all', 'origin']);
+  const pushUrls = pushRes.code === 0 ? pushRes.stdout.split('\n').map(u => u.trim()).filter(Boolean) : [];
+  for (const pushUrl of pushUrls) {
     const pushParsed = parseGithubRemote(pushUrl);
     if (!pushParsed || pushParsed.owner !== owner || pushParsed.name !== name) {
       throw new BootstrapError(
         'ORIGIN_EXISTS',
-        `origin push URL resolves to ${pushUrl}, not the verified-private ${owner}/${name} — refusing to push. ` +
-          'A separate push URL (remote.origin.pushurl) points elsewhere; clear that config key ' +
+        `origin push URL resolves to ${stripUrlSecrets(pushUrl)}, not ${owner}/${name} — refusing to push. ` +
+          'A separate push URL (remote.origin.pushurl, or a url.<base>.pushInsteadOf rule) points elsewhere; clear that config key ' +
           'and re-run `gbrain bootstrap repo`.',
-        { details: { which: 'push', expected: `${owner}/${name}`, actual: pushUrl } },
+        { details: { which: 'push', expected: `${owner}/${name}`, actual: stripUrlSecrets(pushUrl) } },
       );
     }
   }
+  return [fetchUrl, ...pushUrls];
 }
 
 /**
@@ -555,6 +544,7 @@ async function ensureRemoteHasWorkspace(
   workspaceDir: string,
   owner: string,
   name: string,
+  scan: HistoryScan,
 ): Promise<void> {
   const branch = await currentBranch(runner, workspaceDir);
   const ls = await runner(['git', '-C', workspaceDir, 'ls-remote', '--heads', 'origin', branch]);
@@ -563,13 +553,14 @@ async function ensureRemoteHasWorkspace(
 
   await ensureWorkspaceCommit(runner, workspaceDir);
   const pushBranch = await currentBranch(runner, workspaceDir);
-  await assertOriginMatches(runner, workspaceDir, owner, name);
-  const push = await runner(['git', '-C', workspaceDir, 'push', '-u', 'origin', pushBranch]);
+  await assertNoChatsToPublic(runner, workspaceDir, owner, name, await assertOriginMatches(runner, workspaceDir, owner, name));
+  await assertHistoryPublishable(runner, workspaceDir, pushBranch, scan);
+  const push = await runner(['git', '-C', workspaceDir, 'push', '-u', 'origin', pushBranch, '--no-follow-tags', '--recurse-submodules=no']);
   if (push.code !== 0) {
     throw new BootstrapError(
       'REPO_CREATE_FAILED',
       `completing the deferred first push to ${owner}/${name} failed: ${push.stderr.trim() || `exit ${push.code}`} — ` +
-        'the repo exists and is private; commit your work and re-run `gbrain bootstrap repo`',
+        'the repo exists; commit your work and re-run `gbrain bootstrap repo`',
       { details: { branch: pushBranch, stderr: push.stderr } },
     );
   }
@@ -580,9 +571,50 @@ async function ensureRemoteHasWorkspace(
 // ---------------------------------------------------------------------------
 
 export interface CreatePrivateRepoOptions {
+  /** Prints the one warning that the repo is, or might be, public (default: stderr). */
+  warn?: (line: string) => void;
   runner?: ExecRunner;
   /** The gbrain home holding the install receipt (default: configDir()). */
   gbrainHomeDir?: string;
+  /** The refusal for publishing `target` and its whole history (default: the range secret scan; a seam for runner fakes). */
+  scanHistory?: HistoryScan;
+  /** The whole-history scan's time budget (`--scan-timeout`; default 300 s). */
+  scanTimeoutMs?: number;
+}
+
+type HistoryScan = (workspaceDir: string, target: string) => OperationError | null;
+const scanWholeHistory = (timeoutMs?: number): HistoryScan => (workspaceDir, target) => stagedScanPublishRefusal(workspaceDir, '', target,
+  { timeoutMs, progress: line => process.stderr.write(`[gbrain] ${line}\n`), retryArgv: ['gbrain', 'bootstrap', 'repo'] });
+
+/** Imported chats never go to a public repo. Runs after the commit, on exactly what the push would send; what Git cannot tell counts as chats. */
+async function assertNoChatsToPublic(runner: ExecRunner, workspaceDir: string, owner: string, name: string, urls: string[]): Promise<void> {
+  const chats = await runner(['git', '-C', workspaceDir, 'rev-list', '--count', 'HEAD', '--', OWNED_FOLDER_PATHSPEC]);
+  if (chats.code === 0 && chats.stdout.trim() === '0') return;
+  for (const originUrl of urls) {
+    if (!await remoteIsPublic({ originUrl, repoDir: workspaceDir, runner })) continue;
+    throw new BootstrapError('REPO_NOT_PRIVATE', `${owner}/${name}: ${PUBLIC_CHATS_REASON} with \`gbrain bootstrap repo\`.`, { details: { owner, name } });
+  }
+}
+
+/**
+ * #8902: a first push publishes the branch's whole history, including commits a script made with plain `git commit`
+ * that the staged scan never saw, so the commit about to be pushed is scanned with all of its history; a finding or
+ * an unreadable history refuses (publish_secret_found / publish_scan_unreadable) and nothing leaves the machine.
+ */
+async function assertHistoryPublishable(runner: ExecRunner, workspaceDir: string, branch: string, scan: HistoryScan): Promise<void> {
+  const tip = async () => {
+    const ref = await runner(['git', '-C', workspaceDir, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`]);
+    if (ref.code !== 0) {
+      throw new BootstrapError('REPO_CREATE_FAILED', `could not read branch ${branch} before the first push: ${ref.stderr.trim() || `exit ${ref.code}`} — nothing was pushed`);
+    }
+    return ref.stdout.trim();
+  };
+  const scanned = await tip();
+  const refusal = scan(workspaceDir, scanned);
+  if (refusal) throw refusal;
+  if (await tip() !== scanned) {
+    throw new BootstrapError('REPO_CREATE_FAILED', `branch ${branch} moved while its history was scanned — nothing was pushed; re-run \`gbrain bootstrap repo\``);
+  }
 }
 
 export interface CreatePrivateRepoResult {
@@ -595,7 +627,7 @@ export interface CreatePrivateRepoResult {
    *    or one bootstrap created but crashed before recording, was verified and
    *    pushed to for the first time this run.
    *  - `reused`   — a repo a prior run already recorded (`repo_url` match); this
-   *    run only re-verified privacy and completed any deferred push.
+   *    run only completed any deferred push.
    * A single enum instead of overlapping booleans so invalid combinations
    * ('created'+'adopted') are unrepresentable.
    */
@@ -615,6 +647,8 @@ export async function createPrivateRepo(
 ): Promise<CreatePrivateRepoResult> {
   const runner = opts.runner ?? defaultRunner;
   const gbrainHomeDir = opts.gbrainHomeDir ?? configDir();
+  const warn = opts.warn ?? ((line: string) => console.error(line));
+  const scan = opts.scanHistory ?? scanWholeHistory(opts.scanTimeoutMs);
 
   // Gate 1: gh on PATH. Exit-code-2 semantics — the human installs gh.
   const ghVersion = await runner(['gh', '--version']);
@@ -694,7 +728,7 @@ export async function createPrivateRepo(
     if (!parsed) {
       throw new BootstrapError(
         'ORIGIN_EXISTS',
-        `the recorded bootstrap origin (${originUrl}) is not a GitHub remote — cannot verify privacy; fix the remote or remove it and re-run`,
+        `the recorded bootstrap origin (${originUrl}) is not a GitHub remote; fix the remote or remove it and re-run`,
         { details: { origin: originUrl } },
       );
     }
@@ -707,8 +741,7 @@ export async function createPrivateRepo(
       const ours = sameWorkspace && receipt.pending_repo_url === originUrl;
       if (!ours) await assertAdoptableOrigin(runner, workspaceDir, parsed.owner, parsed.name);
     }
-    // PRIVACY VERIFY [G8] — hard gate before any push.
-    await verifyRepoPrivate(runner, parsed.owner, parsed.name);
+    await verifyRepoOwner(runner, workspaceDir, parsed.owner, parsed.name, originUrl, warn);
     // Repo-local git identity so the (possibly first-ever) commit on a fresh
     // machine succeeds — this path used to skip it, breaking clone-then-adopt.
     await setRepoLocalIdentity(runner, workspaceDir, await resolveGhIdentity(runner));
@@ -719,7 +752,7 @@ export async function createPrivateRepo(
     // [FIX3] Don't report success on an empty remote — a prior run may have set
     // origin but failed to push. Verify the remote has our branch; complete the
     // (scan-gated) push if it doesn't.
-    await ensureRemoteHasWorkspace(runner, workspaceDir, parsed.owner, parsed.name);
+    await ensureRemoteHasWorkspace(runner, workspaceDir, parsed.owner, parsed.name, scan);
     // Record repo_url AFTER a successful push (clears pending): recording before
     // push let a push failure look "done" to `bootstrap status` (repo_url
     // present), so a re-run skipped the repo phase and never pushed the workspace.
@@ -779,7 +812,7 @@ export async function createPrivateRepo(
   }
 
   // Create: private, sourced from the workspace. Deliberately WITHOUT --push:
-  // nothing leaves this machine until the privacy bit is verified [G8].
+  // the secret scan runs before anything leaves this machine.
   const create = await runner(['gh', 'repo', 'create', name, '--private', '--source', workspaceDir]);
   if (create.code !== 0) {
     throw new BootstrapError(
@@ -794,9 +827,7 @@ export async function createPrivateRepo(
   const postOrigin = await runner(['git', '-C', workspaceDir, 'remote', 'get-url', 'origin']);
   const url = postOrigin.code === 0 && postOrigin.stdout.trim() ? postOrigin.stdout.trim() : `https://github.com/${login}/${name}`;
 
-  // PRIVACY VERIFY [G8] — the hard gate, BEFORE the first push. Must be the
-  // literal `true`; only then does any workspace content leave this machine.
-  await verifyRepoPrivate(runner, login, name);
+  await verifyRepoOwner(runner, workspaceDir, login, name, url, warn);
 
   // [FIX3] Ensure the first push has content: a freshly-rendered workspace is
   // uncommitted, so stage + secret-scan + commit before pushing (create →
@@ -808,13 +839,14 @@ export async function createPrivateRepo(
   recordPendingRepo(gbrainHomeDir, workspaceDir, manifest, url);
 
   const branch = await currentBranch(runner, workspaceDir);
-  // [FIX4] Bind the verified privacy result to the actual push target.
-  await assertOriginMatches(runner, workspaceDir, login, name);
-  const push = await runner(['git', '-C', workspaceDir, 'push', '-u', 'origin', branch]);
+  // [FIX4] Bind the verified owner to the actual push target.
+  await assertNoChatsToPublic(runner, workspaceDir, login, name, await assertOriginMatches(runner, workspaceDir, login, name));
+  await assertHistoryPublishable(runner, workspaceDir, branch, scan);
+  const push = await runner(['git', '-C', workspaceDir, 'push', '-u', 'origin', branch, '--no-follow-tags', '--recurse-submodules=no']);
   if (push.code !== 0) {
     throw new BootstrapError(
       'REPO_CREATE_FAILED',
-      `git push to the verified-private repo failed: ${push.stderr.trim() || `exit ${push.code}`} — the repo exists and is private; commit your work and re-run \`gbrain bootstrap repo\``,
+      `git push to ${login}/${name} failed: ${push.stderr.trim() || `exit ${push.code}`} — the repo exists; commit your work and re-run \`gbrain bootstrap repo\``,
       { details: { name, branch, stderr: push.stderr } },
     );
   }

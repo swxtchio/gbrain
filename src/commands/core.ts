@@ -14,6 +14,7 @@
  * Marking writes go through put_page as the trusted local owner, so the
  * write-path guard (budget, page cap) applies to them like any other write.
  */
+import { normalizeSlug } from '../core/utils.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { handleToolCall } from '../mcp/server.ts';
 import {
@@ -103,7 +104,7 @@ async function suggestCandidates(engine: BrainEngine, sourceId: string, room: nu
             (SELECT count(*)::int FROM links l WHERE l.to_page_id = p.id) AS inbound
        FROM pages p
       WHERE p.source_id = $1 AND p.deleted_at IS NULL AND length(coalesce(p.compiled_truth, '')) BETWEEN 40 AND 1500
-      ORDER BY inbound DESC, p.updated_at DESC LIMIT 400`, [sourceId]);
+      ORDER BY inbound DESC, p.updated_at DESC, p.slug COLLATE "C" LIMIT 400`, [sourceId]);
   const named = /(about[-_ ]?me|profile|preference|working[-_ ]?style|conventions?|how[-_ ]?i[-_ ]?work|user[-_ ]?context|standing[-_ ]?instructions)/i;
   const out: Array<{ slug: string; title: string; chars: number; why: string }> = [];
   for (const r of rows) {
@@ -139,7 +140,8 @@ export async function runCore(engine: BrainEngine, args: string[]): Promise<void
   const sub = args[0] as (typeof CORE_SUBCOMMANDS)[number] | undefined;
   const json = args.includes('--json');
   const sourceId = flag(args, '--source') ?? 'default';
-  const slug = positional(args);
+  const rawSlug = positional(args);
+  const slug = rawSlug === undefined ? rawSlug : normalizeSlug(rawSlug);
   const print = (value: unknown, text: () => string) => console.log(json ? JSON.stringify(value, null, 2) : text());
 
   switch (sub) {

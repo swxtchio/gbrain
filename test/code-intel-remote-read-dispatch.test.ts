@@ -1,28 +1,19 @@
-/**
- * SWX fork policy (captain's order, 2026-10-14: "ALL agents on this box are
- * allowed to fully read every repo. Limiting gbrain is not useful."): agent
- * callers reach the six code reads through MCP dispatch with the exact trust
- * both transports set (remote: true over stdio and HTTP), and omitted trust
- * (dispatch's remote default) too. Upstream suspends these reads
- * (garrytan/gbrain#5052); this fork intentionally does not, so re-apply on
- * rebase. Each verb must return the seeded, granted-source result as a
- * successful tool result, and a no-grant HTTP token reads every federated
- * source as search does; code-intel-source-scope owns confinement detail.
- */
+/** Scoped structural code reads through both MCP transport dispatch paths. */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName, type OperationContext } from '../src/core/operations.ts';
+import { attestableOp } from '../src/core/access/actor.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import { SAFE_FENCE_CHUNKER_VERSION } from '../src/core/search/safe-chunks.ts';
 
 let engine: PGLiteEngine;
 
-async function seedCode(source: string, slug: string, symbol: string, calls?: string): Promise<void> {
+async function seedCode(source: string, slug: string, symbol: string, calls?: string, privatePage = false): Promise<void> {
   await engine.executeRaw(`INSERT INTO sources (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING`, [source]);
   const [page] = await engine.executeRaw<{ id: number }>(
     `INSERT INTO pages (slug, source_id, title, type, page_kind, compiled_truth, frontmatter, chunker_version)
-     VALUES ($1, $2, $1, 'code', 'code', '', '{}'::jsonb, $3) RETURNING id`,
-    [slug, source, String(SAFE_FENCE_CHUNKER_VERSION)],
+     VALUES ($1, $2, $1, 'code', 'code', '', $4::text::jsonb, $3) RETURNING id`,
+    [slug, source, String(SAFE_FENCE_CHUNKER_VERSION), JSON.stringify(privatePage ? { visibility: 'private' } : {})],
   );
   const [chunk] = await engine.executeRaw<{ id: number }>(
     `INSERT INTO content_chunks (page_id, chunk_index, chunk_text, chunk_source, language, symbol_name, symbol_name_qualified, symbol_type)
@@ -48,6 +39,14 @@ beforeAll(async () => {
   await seedCode('granted', 'src/entry.ts', 'grantedEntry', 'grantedTarget');
   await seedCode('other', 'src/other-target.ts', 'grantedTarget');
   await seedCode('other', 'src/other-entry.ts', 'otherEntry', 'grantedTarget');
+  await seedCode('granted', 'src/private-entry.ts', 'privateEntry', 'grantedTarget', true);
+  await seedCode('granted', 'src/private-target.ts', 'privateTarget', undefined, true);
+  await engine.executeRaw(`
+    INSERT INTO code_edges_symbol
+      (from_chunk_id, from_symbol_qualified, to_symbol_qualified, edge_type, source_id, edge_metadata)
+    SELECT visible.id, 'grantedEntry', 'privateTarget', 'calls', 'granted', jsonb_build_object('resolved_chunk_id', hidden.id)
+    FROM content_chunks visible CROSS JOIN content_chunks hidden
+    WHERE visible.symbol_name = 'grantedEntry' AND hidden.symbol_name = 'privateTarget'`);
 }, 60_000);
 afterAll(async () => { await engine.disconnect(); });
 
@@ -69,6 +68,9 @@ const TRUST: Array<[string, Parameters<typeof dispatchToolCall>[3]]> = [
 
 describe('SWX fork policy: agent callers read code through MCP dispatch', () => {
   for (const [name, params, project, expected] of READS) {
+    test(`${name} is unavailable to attested actors`, () => {
+      expect(attestableOp(name, operationsByName[name])).toBe(false);
+    });
     for (const [label, opts] of TRUST) {
       test(`${name} over ${label} returns the granted-source result`, async () => {
         const result = await dispatchToolCall(engine, name, params, opts);
@@ -88,7 +90,7 @@ describe('SWX fork policy: agent callers read code through MCP dispatch', () => 
     const result = await dispatchToolCall(engine, 'code_callers', { symbol: 'grantedTarget', source_id: 'other' },
       { remote: true, transport: 'http', sourceId: 'granted', auth: { allowedSources: ['granted'] } as never });
     expect(result.isError).toBe(true);
-    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ code: 'permission_denied', message: 'Requested source is outside your granted sources' });
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ code: 'permission_denied', message: expect.stringContaining('outside your granted sources') });
   });
 
   test('a no-grant HTTP token reads code in the other federated source, as search does', async () => {

@@ -38,12 +38,12 @@ const SYNC_PAGE_KINDS = "r.intent->>'kind' IN ('managed_sync_import','managed_sy
  * #6712 retired the knock-on exemption ($6): no page is cancelled for another page's failure any more, and the cursor
  * converts a legacy knock-on it meets in place (sync-run.ts `refreezeInPlace`).
  */
-const incompleteSyncReceiptSql = (limit: number) => `(SELECT r.request_id::text AS request_id FROM persistence_requests r
+const incompleteSyncReceiptSql = (limit: number) => `(SELECT r.id::text AS id, r.request_id::text AS request_id FROM persistence_requests r
     WHERE r.worktree_id=$1::uuid AND r.recovery IS NOT NULL LIMIT ${limit})
-  UNION ALL (SELECT r.request_id::text FROM persistence_requests r
+  UNION ALL (SELECT r.id::text, r.request_id::text FROM persistence_requests r
     WHERE r.worktree_id=$1::uuid AND r.intent->>'runId'=$2 AND r.state<>'committed' AND ${SYNC_PAGE_KINDS}
       AND r.state IN ('queued','running','recovering') LIMIT ${limit})
-  UNION ALL (SELECT r.request_id::text FROM persistence_requests r
+  UNION ALL (SELECT r.id::text, r.request_id::text FROM persistence_requests r
     LEFT JOIN LATERAL (SELECT true AS found FROM persistence_requests committed WHERE committed.source_id=r.source_id
         AND committed.intent->>'runId'=$2 AND committed.intent->>'index'=r.intent->>'index'
         AND committed.state='committed' AND committed.intent ? 'runId' LIMIT 1) sibling ON true
@@ -81,6 +81,37 @@ export async function findIncompleteSyncReceipt(tx: Pick<BrainEngine, 'executeRa
   }
 }
 
+/** The pass stamp's validation statement (`findOpenPassWork`): `$1` the worktree, `$2` the stamp's own request id. */
+export const OPEN_PASS_WORK_SQL = `(SELECT r.request_id::text AS request_id FROM persistence_requests r
+    WHERE r.worktree_id=$1::uuid AND r.recovery IS NOT NULL LIMIT 1)
+  UNION ALL (SELECT r.request_id::text FROM persistence_requests r
+    WHERE r.worktree_id=$1::uuid AND r.state IN ('queued','running','recovering') AND r.request_id<>$2::uuid
+      AND r.intent->>'kind' IN ('managed_sync_import','managed_sync_delete','managed_sync_checkpoint') LIMIT 1)
+  LIMIT 1`;
+
+/**
+ * #6712 PR 4b (design v3.2 §3.3, clause 2): a live pass's stamp commits only with no recovery row on the worktree and no
+ * other open managed-sync request of it (page kinds and the checkpoint, filtered on the row). The open read is served by
+ * `persistence_requests_pending` (`worktree_id, sequence`, partial on `queued|running|recovering`); the recovery read by
+ * `persistence_requests_recovery`. Returns the blocking request id, or null. A statement timeout is the typed
+ * `checkpoint_validation_timeout`, as clause 1 of the cursor validation.
+ */
+export async function findOpenPassWork(tx: Pick<BrainEngine, 'executeRaw'>, worktreeId: string, selfRequestId: string,
+  /** A writeback's folded stamp: its own recovery record is the file publication's journal, which its commit resolves. */
+  ownRecovery = false): Promise<string | null> {
+  try {
+    const [row] = await tx.executeRaw<{ request_id: string }>(ownRecovery ? OPEN_PASS_WORK_SQL.replace('r.recovery IS NOT NULL LIMIT 1', 'r.recovery IS NOT NULL AND r.request_id<>$2::uuid LIMIT 1') : OPEN_PASS_WORK_SQL,
+      [worktreeId, selfRequestId]);
+    return row?.request_id ?? null;
+  } catch (error) {
+    const failure = error as { code?: string; message?: string };
+    if (failure?.code !== '57014' || !/statement timeout/.test(String(failure.message))) throw error;
+    throw opError(CHECKPOINT_VALIDATION_TIMEOUT, CHECKPOINT_VALIDATION_TIMEOUT_MESSAGE,
+      'Page writes this sync pass already committed stay committed; only its stamp did not. This usually means the request table lacks its lookup indexes: preview that repair and apply it after the user approves, then sync again.',
+      { fix: { argv: ['gbrain', 'repair', 'request-indexes', '--json'], consent: [], actor: 'agent', why: 'Previews the missing request-table indexes without changing anything.', requires_exclusive: false } });
+  }
+}
+
 /**
  * #6735: `findIncompleteSyncReceipt` as a resume asks it, outside the coordinator: a timeout reads as no known blocker,
  * so the revived checkpoint is validated again inside its own publication instead of the manifest being rediscovered.
@@ -97,11 +128,13 @@ export async function probeCheckpointBlocker(...args: Parameters<typeof findInco
  * knock-on from a root; read-only. The checkpoint itself names only the first (`findIncompleteSyncReceipt`).
  */
 export async function listIncompleteSyncReceipts(engine: Pick<BrainEngine, 'executeRaw'>, worktreeId: string, runId: string, superseded: string[] = [],
-  settled: SyncSettledIndexes | null = null): Promise<Array<{ request_id: string; slug: string; state: string; code: string | null; index: number | null; recovery: boolean }>> {
+  settled: SyncSettledIndexes | null = null): Promise<Array<{ internal_id: string; request_id: string; slug: string; state: string; code: string | null; index: number | null; recovery: boolean }>> {
   const ranges = settled?.ranges ?? [];
-  return engine.executeRaw(`SELECT r.request_id::text AS request_id, r.slug, r.state, r.error_code AS code, (r.intent->>'index')::int AS index, r.recovery IS NOT NULL AS recovery
-      FROM persistence_requests r WHERE r.request_id::text IN (SELECT request_id FROM (${incompleteSyncReceiptSql(20)}) blockers) ORDER BY r.sequence LIMIT 20`,
+  const rows = await engine.executeRaw<{ internal_id: string; request_id: string; slug: string; state: string; code: string | null; index: number | null; recovery: boolean }>(
+    `SELECT r.id::text AS internal_id, r.request_id::text AS request_id, r.slug, r.state, r.error_code AS code, (r.intent->>'index')::int AS index, r.recovery IS NOT NULL AS recovery
+      FROM persistence_requests r WHERE r.id::text IN (SELECT id FROM (${incompleteSyncReceiptSql(20)}) blockers) ORDER BY r.sequence LIMIT 20`,
     [worktreeId, runId, superseded, ranges.map(range => range[0]), ranges.map(range => range[1])]);
+  return rows;
 }
 
 /** #6643: `settled` with `[from, to]` added, merged into the last range when contiguous. */
@@ -132,10 +165,11 @@ export async function readRequestIndexStates(engine: Pick<BrainEngine, 'executeR
   }
   const rows = await engine.executeRaw<{ name: string; valid: boolean | null; phase: string | null; blocks_done: string | null; blocks_total: string | null }>(
     `SELECT n.name, i.indisvalid AS valid, p.phase, p.blocks_done::text, p.blocks_total::text
-       FROM unnest($1::text[]) AS n(name)
+       FROM unnest($1::text[]) WITH ORDINALITY AS n(name, position)
        LEFT JOIN pg_index i ON i.indexrelid = to_regclass(n.name)
        LEFT JOIN LATERAL (SELECT phase, blocks_done, blocks_total FROM pg_stat_progress_create_index p
-         WHERE p.relid = i.indrelid AND p.index_relid IN (i.indexrelid, 0) LIMIT 1) p ON true`, [names]);
+         WHERE p.relid = i.indrelid AND p.index_relid IN (i.indexrelid, 0) LIMIT 1) p ON true
+      ORDER BY n.position`, [names]);
   return rows.map(row => row.valid === null ? { name: row.name, state: 'missing' }
     : row.valid ? { name: row.name, state: 'valid' }
       : row.phase !== null ? { name: row.name, state: 'building', progress: { phase: row.phase, blocks_done: Number(row.blocks_done ?? 0), blocks_total: Number(row.blocks_total ?? 0) } }

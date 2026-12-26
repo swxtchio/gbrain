@@ -468,7 +468,7 @@ __setEmbedTransportForTests(async ({ model, values }) => {
       });
       expect(refused.error).toBeUndefined();
       expect(refused.status).toBe(1);
-      expect(refused.stderr).toContain('GBRAIN_DATABASE_URL');
+      expect(refused.stderr).toMatch(/GBRAIN_DATABASE_URL|GBRAIN_DB_ACCESS schema_missing/);
       expect(refused.stderr).not.toContain('To pin this identity');
       expect(JSON.parse(readFileSync(configPath!, 'utf8'))).toEqual(fileConfig);
 

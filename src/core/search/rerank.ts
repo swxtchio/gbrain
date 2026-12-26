@@ -6,6 +6,9 @@ import { logRerankFailure, type RerankFailureReason } from '../rerank-audit.ts';
 import { estimateTokens } from '../chunkers/token-estimate.ts';
 import { truncateUtf8 } from '../text-safe.ts';
 import { warnOncePerProcess } from '../utils.ts';
+import { formatChunkHeader } from './chunk-header.ts';
+import { formatSupersessionHeader } from './supersession-chain.ts';
+import { parseQueryCalendarDate } from './temporal-date-boost.ts';
 
 /** #4648: the two audited success-shaped pass-through causes. */
 export type RerankPassThroughReason = 'empty_result_set' | 'malformed_shape';
@@ -68,6 +71,10 @@ function hashQuery(query: string): string {
 
 function classifyRerankFailure(err: unknown): RerankFailureReason {
   if (err instanceof RerankError) return err.reason;
+  // An embedded engine given no provider for this reranker, or a call that entered no scope while one is open
+  // (engine-gateway.ts): nothing was sent, so a skip.
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === 'engine_scope_missing' || code === 'engine_scope_required') return 'no_key';
   if (
     err instanceof BudgetExhausted ||
     (err && typeof err === 'object' && (err as { tag?: unknown }).tag === 'BUDGET_EXHAUSTED')
@@ -140,7 +147,21 @@ export async function applyReranker(
   // small physical batch never 500s on an oversized code/hex-heavy chunk.
   // Token-aware, not just char-capped, because hex-dense pages tokenize at
   // ~1 char/token. See capRerankDoc for what this costs hosted providers.
-  const documents = head.map(r => capRerankDoc(r.chunk_text || r.title || ''));
+  const includeTemporalHeader = parseQueryCalendarDate(query) !== null;
+  const documents = head.map(r => {
+    let body = r.chunk_text || r.title || '';
+    if (includeTemporalHeader) {
+      const header = formatChunkHeader(r);
+      if (header && !body.startsWith(header) && !body.startsWith('[observed ')) {
+        body = `${header}\n${body}`;
+      }
+    }
+    const supHeader = formatSupersessionHeader(r);
+    if (supHeader && !body.startsWith(supHeader)) {
+      body = `${supHeader}\n${body}`;
+    }
+    return capRerankDoc(body);
+  });
 
   let reranked: RerankResult[];
   let rerankMeta: RerankMeta | undefined;

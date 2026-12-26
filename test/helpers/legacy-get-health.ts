@@ -17,6 +17,7 @@ import { MIN_ENTITY_PAGES_FOR_COVERAGE } from '../../src/core/types.ts';
 import { LINK_EXTRACTOR_VERSION_TS } from '../../src/core/link-extraction.ts';
 import { QUARANTINE_FILTER_FRAGMENT, quarantineFilterFragment } from '../../src/core/quarantine.ts';
 import { shouldExcludeFromOrphanReporting, loadOrphanPolicyOverrides, gradeTimelinePages } from '../../src/core/orphan-policy.ts';
+import { loadTimelineGrading } from '../../src/core/timeline-grading.ts';
 import { resolveActiveEmbeddingColumnFromEngine, quoteIdentifier } from '../../src/core/search/embedding-column.ts';
 
 export async function legacyGetHealth(
@@ -46,7 +47,9 @@ export async function legacyGetHealth(
               / count(*) FILTER (WHERE NOT jsonb_exists(COALESCE(p.frontmatter, '{}'::jsonb), 'embed_skip'))::float
          END
          FROM content_chunks cc
-         JOIN scoped_pages p ON p.id = cc.page_id) as embed_coverage,
+         JOIN scoped_pages p ON p.id = cc.page_id
+         -- #7212 (W3): the one intended divergence from v0.60.34.0; coverage counts live pages only, like missing_embeddings.
+        WHERE p.deleted_at IS NULL) as embed_coverage,
         (SELECT count(*) FROM links l
          WHERE NOT EXISTS (SELECT 1 FROM pages p WHERE p.id = l.to_page_id)
            AND ($1::text[] IS NULL
@@ -72,15 +75,19 @@ export async function legacyGetHealth(
           GREATEST((SELECT count(*) FROM entity_pages), 1)::float as timeline_coverage
     `, [scope]);
 
+  // #6940 intentional contract correction: the legacy parity oracle must also
+  // exclude dead far endpoints; every other legacy field stays unchanged.
   const connected = await engine.executeRaw<{ slug: string; link_count: number }>(`
       SELECT p.slug,
              (SELECT count(*) FROM links l
                WHERE (l.from_page_id = p.id
-                      AND ($1::text[] IS NULL
-                           OR EXISTS (SELECT 1 FROM pages fp WHERE fp.id = l.to_page_id AND fp.source_id = ANY($1))))
+                      AND EXISTS (SELECT 1 FROM pages fp WHERE fp.id = l.to_page_id
+                           AND fp.deleted_at IS NULL
+                           AND ($1::text[] IS NULL OR fp.source_id = ANY($1))))
                   OR (l.to_page_id = p.id
-                      AND ($1::text[] IS NULL
-                           OR EXISTS (SELECT 1 FROM pages fp WHERE fp.id = l.from_page_id AND fp.source_id = ANY($1))))
+                      AND EXISTS (SELECT 1 FROM pages fp WHERE fp.id = l.from_page_id
+                           AND fp.deleted_at IS NULL
+                           AND ($1::text[] IS NULL OR fp.source_id = ANY($1))))
              )::int as link_count
       FROM pages p
       WHERE p.type IN ('entity', 'person', 'company') AND p.deleted_at IS NULL
@@ -154,6 +161,8 @@ export async function legacyGetHealth(
     embed_coverage_score: embedCoverageScore,
     link_density_score: linkDensityScore,
     timeline_coverage_score: timelineCoverageScore,
+    // #11660: the field `getHealth` now returns beside the score.
+    timeline_graded_scope: (await loadTimelineGrading(engine)).scope,
     no_orphans_score: noOrphansScore,
     no_dead_links_score: noDeadLinksScore,
   };

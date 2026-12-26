@@ -19,9 +19,9 @@
  * by default so existing single-user setups keep working.
  */
 
-import { realpathSync, existsSync, type Stats } from 'fs';
+import { realpathSync, existsSync, lstatSync, readlinkSync, type Stats } from 'fs';
 import { realpath as realpathAsync } from 'fs/promises';
-import { resolve as resolvePath, relative, isAbsolute, dirname, basename, join, sep } from 'path';
+import { resolve as resolvePath, relative, isAbsolute, dirname, basename, join, sep, posix } from 'path';
 
 /**
  * Symlink-safe path confinement: realpath BOTH sides, then a separator-aware
@@ -63,6 +63,25 @@ export function resolvedPrefixContained(
   // suffix would make the prefix test fail for every real subdirectory.
   const parentWithSep = resolvedParent.endsWith(sepChar) ? resolvedParent : resolvedParent + sepChar;
   return resolvedChild === resolvedParent || resolvedChild.startsWith(parentWithSep);
+}
+
+/**
+ * True when a `path.relative(root, x)` result leaves `root`: it is exactly
+ * `..`, starts with a `..` path component (`../` or `..` + the platform
+ * separator), or is absolute (another drive on Windows). A bare
+ * `startsWith('..')` is wrong: it also matches a legal first folder such as
+ * `..drafts`, `..x` or `...`, which sits inside the root.
+ *
+ * Accepts both native and `/`-joined relative paths, because several callers
+ * normalize to `/` before checking. `pathOps` lets tests pass `path.win32` to
+ * check backslash and drive-letter shapes on POSIX CI. The empty string (the
+ * root itself) is NOT an escape; callers keep their own policy for it.
+ */
+export function relativeEscapesRoot(
+  rel: string,
+  pathOps: { sep: string; isAbsolute(p: string): boolean } = { sep, isAbsolute },
+): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith('..' + pathOps.sep) || pathOps.isAbsolute(rel);
 }
 
 /**
@@ -140,6 +159,27 @@ export function msysToNativePath(
   return `${drive}:${rest || '\\'}`;
 }
 
+/** The platform the loaded `path` module resolves for: the stored-root verdict follows the module that resolves the root. */
+const PATH_PLATFORM: NodeJS.Platform = sep === '\\' ? 'win32' : 'linux';
+
+/**
+ * #7646: is a stored root (`sources.local_path`, `sync.repo_path`) absolute on THIS host? The one predicate sync,
+ * `config set`, write-through, `sources set-path --clear` and doctor share. On win32 only a drive path (`C:\\x`, or a
+ * Git Bash `/c/x`, healed by `msysToNativePath`) or a UNC share counts: `path.win32.isAbsolute` also accepts the
+ * root-relative `\\brain` and `/brain`, which resolve against whatever drive gbrain runs from. On POSIX it is
+ * `path.posix.isAbsolute`, so a Windows drive path another host stored is not absolute here.
+ */
+export function isHostAbsolutePath(p: string, platform: NodeJS.Platform = PATH_PLATFORM): boolean {
+  if (platform !== 'win32') return posix.isAbsolute(p);
+  return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(msysToNativePath(p, platform));
+}
+
+/** #7646: a stored root absolute only on another operating system (a Windows drive or UNC path on POSIX, a POSIX path on win32). */
+export function isForeignAbsolutePath(p: string, platform: NodeJS.Platform = PATH_PLATFORM): boolean {
+  if (isHostAbsolutePath(p, platform)) return false;
+  return platform === 'win32' ? posix.isAbsolute(p) && !/^[\\/]{2}/.test(p) : isHostAbsolutePath(p, 'win32');
+}
+
 /**
  * Async twin of `realpathOrResolve` — same fallback contract, but backed by
  * `fs.promises.realpath` instead of `realpathSync`. Exists so a caller
@@ -180,18 +220,115 @@ export async function realpathOrResolveAsync(p: string): Promise<string> {
  * `validateSlug` already rejects `..`/backslash/control/%2e in the slug, so this
  * guards a pre-existing hostile row or a symlinked source-tree subdirectory.
  */
-export function isWriteTargetContained(target: string, root: string): boolean {
-  const resolvedRoot = realpathOrResolve(root);
-  let existing = resolvePath(target);
+/**
+ * Canonicalize a path even when it does not yet exist on disk by resolving
+ * symlinks on its deepest existing ancestor and re-appending the remaining
+ * tail segments (e.g., `/var -> /private/var` on macOS or symlinked parents
+ * beneath a not-yet-created GBRAIN_HOME).
+ */
+export function canonicalizePathWithAncestors(target: string): string {
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- canonicalizes candidate path before containment comparison; performs no file read or write
+  let current = resolvePath(target);
   const tail: string[] = [];
-  for (let i = 0; i < 4096 && !existsSync(existing); i++) {
-    tail.unshift(basename(existing));
-    const parent = dirname(existing);
-    if (parent === existing) break; // filesystem root
-    existing = parent;
+  let hops = 0;
+  for (let i = 0; i < 4096; i++) {
+    if (existsSync(current)) {
+      const base = realpathOrResolve(current);
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- reattaches uncreated basename tail segments onto realpath'd ancestor for containment comparison
+      return tail.length ? join(base, ...tail) : base;
+    }
+    let linkTarget: string | null = null;
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        linkTarget = readlinkSync(current);
+      }
+    } catch { // silent-read-ok: ENOENT or unreadable path segment falls through to ancestor walk
+      linkTarget = null;
+    }
+    if (linkTarget !== null && hops < 40) {
+      hops++;
+      const linkDir = realpathOrResolve(dirname(current));
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+      const resolvedLink = isAbsolute(linkTarget) ? resolvePath(linkTarget) : resolvePath(linkDir, linkTarget);
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+      current = tail.length ? resolvePath(resolvedLink, ...tail) : resolvedLink;
+      tail.length = 0;
+      continue;
+    }
+    tail.unshift(basename(current));
+    const parent = dirname(current);
+    if (parent === current) break; // filesystem root
+    current = parent;
   }
-  const base = realpathOrResolve(existing);
-  const finalPath = tail.length ? join(base, ...tail) : base;
+  const base = realpathOrResolve(current);
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- reattaches uncreated basename tail segments onto realpath'd ancestor for containment comparison
+  return tail.length ? join(base, ...tail) : base;
+}
+
+export function isWriteTargetContained(target: string, root: string): boolean {
+  const resolvedRoot = canonicalizePathWithAncestors(root);
+  const finalPath = canonicalizePathWithAncestors(target);
   const rel = relative(resolvedRoot, finalPath);
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  return !relativeEscapesRoot(rel);
+}
+
+/** True iff the leaf entry itself (trailing slashes stripped) is a symbolic link. */
+export function isSymlinkLeaf(localPath: string): boolean {
+  if (!localPath || localPath.includes('\0')) return false;
+  try {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- strips trailing slashes before lstatSync so POSIX does not dereference a symlink leaf
+    return lstatSync(resolvePath(localPath)).isSymbolicLink();
+  } catch (err) {
+    // silent-read-ok: ENOENT/ENOTDIR means the path does not exist (not a symlink); ELOOP indicates a symlink loop
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'ELOOP';
+  }
+}
+
+/**
+ * Strict symlink-safe containment inside a managed root directory: confirms
+ * `target` canonicalizes strictly beneath `root` (never equal to `root`,
+ * separator-aware, excluding optional forbidden subdirectories such as `.tmp`)
+ * AND contains no symbolic link at the leaf or any intermediate component at
+ * or beneath `root` (while tolerating OS-level symlinked ancestors above
+ * `root`, such as macOS `/var -> /private/var`, and not-yet-created leaves).
+ */
+export function isStrictlyContainedNoSymlinks(
+  target: string,
+  root: string,
+  opts: { excludeSubdirs?: readonly string[] } = {},
+): boolean {
+  if (!target || target.includes('\0') || !isHostAbsolutePath(target)) return false;
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- normalizes caller-supplied managed clones root for lstat symlink check only
+  const lexicalRoot = resolvePath(root);
+  try {
+    if (lstatSync(lexicalRoot).isSymbolicLink()) return false;
+  } catch (err) {
+    // silent-read-ok: ENOENT/ENOTDIR means managed root does not exist yet; other errors fail closed
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
+  }
+  const resolvedRoot = canonicalizePathWithAncestors(root);
+  const resolvedTarget = canonicalizePathWithAncestors(target);
+  if (resolvedTarget === resolvedRoot) return false;
+  if (!resolvedPrefixContained(resolvedTarget, resolvedRoot, sep)) return false;
+  for (const sub of opts.excludeSubdirs ?? []) {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- fixed subdir name under resolved root for prefix exclusion
+    if (resolvedPrefixContained(resolvedTarget, join(resolvedRoot, sub), sep)) return false;
+  }
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- normalizes candidate path before lstat walk up to managed root
+  let cur = resolvePath(target);
+  for (let i = 0; i < 4096; i++) {
+    if (cur === lexicalRoot || cur === resolvedRoot) return true;
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
 }

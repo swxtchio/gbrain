@@ -9,6 +9,8 @@
 import type { Operation } from './contract.ts';
 import { opError } from './contract.ts';
 import { hostFix, invalidParam } from './op-fix.ts';
+import { localFederatedScope, sourceScopeOpts } from './context.ts';
+import { appliesRemoteReadPolicy } from '../search/private-visibility.ts';
 import {
   LIST_SKILLS_DESCRIPTION,
   GET_SKILL_DESCRIPTION,
@@ -29,13 +31,14 @@ const list_skills: Operation = {
   description: LIST_SKILLS_DESCRIPTION,
   publishGateKey: 'mcp.publish_skills',
   params: {
-    schema_version: { type: 'number', description: '2 for the source-qualified catalog.' },
+    schema_version: { type: 'number', minimum: 1, description: '2 for the source-qualified catalog.', fullSurfaceOnly: true },
     limit: { type: 'number', description: 'Page size or rank cap (1-100).' },
-    cursor: { type: 'string', description: 'Version 2 cursor.' },
-    source_id: { type: 'string', description: 'Version 2: one source.' },
+    cursor: { type: 'string', description: 'Version 2 cursor.', fullSurfaceOnly: true },
+    source_id: { type: 'string', description: 'Version 2: one source.', fullSurfaceOnly: true },
     section: {
       type: 'string',
       description: 'Only this routing section.',
+      fullSurfaceOnly: true,
     },
     query: {
       type: 'string',
@@ -52,9 +55,15 @@ const list_skills: Operation = {
       'Drop query and narrow the shared catalog with section (and source_id for version 2) instead; rank the host catalog by calling list_skills with query on a brain that serves it.');
     if (p.schema_version === 2) {
       if (query) throw refuseQueryOnSharedCatalog('the version 2 catalog');
+      if (typeof p.source_id === 'string' && p.source_id.trim() === '') {
+        throw opError('invalid_params', 'source_id cannot be empty.', 'Pass a registered source id or omit source_id.');
+      }
       return (await import('../shared-skills/catalog.ts')).listSharedSkills(ctx, p);
     }
     if (p.schema_version !== undefined && p.schema_version !== 1) throw invalidParam(ctx, 'list_skills', 'schema_version', 'Supported skill catalog schema versions are 1 and 2.', { choices: ['1', '2'], example: 2 });
+    for (const key of ['cursor', 'source_id']) {
+      if (p[key] !== undefined) throw opError('invalid_params', `${key} requires schema_version 2.`, `Pass schema_version: 2 or omit ${key}.`);
+    }
     const compatibility = await import('../shared-skills/compatibility.ts');
     if (await compatibility.sharedCatalogActive(ctx)) {
       if (query) throw refuseQueryOnSharedCatalog("this brain's shared catalog");
@@ -81,12 +90,12 @@ const get_skill: Operation = {
   description: GET_SKILL_DESCRIPTION,
   publishGateKey: 'mcp.publish_skills',
   params: {
-    schema_version: { type: 'number', description: '2 for an exact canonical revision.' },
-    qualified_id: { type: 'string', description: 'Version 2 skill id.' },
-    expected_brain_id: { type: 'string', description: 'Brain id to assert.' },
-    source_incarnation: { type: 'string', description: 'From discovery.' },
-    pack_id: { type: 'string', description: 'Pack id.' },
-    revision: { type: 'string', description: 'Exact revision (default: head).' },
+    schema_version: { type: 'number', minimum: 1, description: '2 for an exact canonical revision.', fullSurfaceOnly: true },
+    qualified_id: { type: 'string', description: 'Version 2 skill id.', fullSurfaceOnly: true },
+    expected_brain_id: { type: 'string', description: 'Brain id to assert.', fullSurfaceOnly: true },
+    source_incarnation: { type: 'string', description: 'From discovery.', fullSurfaceOnly: true },
+    pack_id: { type: 'string', description: 'Pack id.', fullSurfaceOnly: true },
+    revision: { type: 'string', description: 'Exact revision (default: head).', fullSurfaceOnly: true },
     name: {
       type: 'string',
       description: 'Skill name from list_skills.',
@@ -97,9 +106,15 @@ const get_skill: Operation = {
     },
   },
   handler: async (ctx, p) => {
+    if (typeof p.source_id === 'string' && p.source_id.trim() === '') {
+      throw opError('invalid_params', 'source_id cannot be empty.', 'Pass a registered source id or omit source_id.');
+    }
     if (p.schema_version === 2) return (await import('../shared-skills/catalog.ts')).getSharedSkill(ctx, sharedSkillReadSelector(p));
     if (p.expected_brain_id !== undefined) throw opError('invalid_params', 'expected_brain_id requires schema_version 2; it asserts identity and never selects a brain connection.', 'Pass schema_version: 2 with expected_brain_id, or drop expected_brain_id.');
     if (p.schema_version !== undefined && p.schema_version !== 1) throw invalidParam(ctx, 'get_skill', 'schema_version', 'Supported skill catalog schema versions are 1 and 2.', { choices: ['1', '2'], example: 2 });
+    for (const key of ['revision', 'qualified_id', 'pack_id', 'source_incarnation']) {
+      if (p[key] !== undefined) throw opError('invalid_params', `${key} requires schema_version 2.`, `Pass schema_version: 2 or omit ${key}.`);
+    }
     const compatibility = await import('../shared-skills/compatibility.ts');
     if (await compatibility.sharedCatalogActive(ctx)) return compatibility.getLegacySharedSkill(ctx, p.name, typeof p.source_id === 'string' ? p.source_id : undefined);
     const sc = await import('../skill-catalog.ts');
@@ -109,8 +124,7 @@ const get_skill: Operation = {
     // skill (confined to that source's pack root) rather than the host catalog.
     if (typeof p.source_id === 'string' && p.source_id.length > 0) {
       const brl = await import('../skillpack/brain-resident-locate.ts');
-      const slug = typeof p.name === 'string' ? p.name : '';
-      return brl.getResidentSkillDetail(ctx, p.source_id, slug);
+      return brl.getResidentSkillDetail(ctx, p.source_id, typeof p.name === 'string' ? p.name : '');
     }
     const override = await sc.readMcpSkillsDir(ctx);
     const { dir } = sc.resolveSkillsDir(ctx, override);
@@ -145,11 +159,11 @@ const get_skill_asset: Operation = {
   outputRedaction: { exempt: 'skill catalog files are installed instructions read verbatim; redaction would corrupt approved revisions' },
   scope: 'read', publishGateKey: 'mcp.publish_skills',
   cliHints: { name: 'skill-asset', positional: [] },
-  params: { source_id: sharedSkillKeyParams.source_id, source_incarnation: sharedSkillKeyParams.source_incarnation,
+  params: { source_id: sharedSkillKeyParams.source_id, source_incarnation: { ...sharedSkillKeyParams.source_incarnation, fullSurfaceOnly: true },
     name: { type: 'string', description: 'Skill name.' },
-    pack_id: { type: 'string', description: 'Pack id.' },
-    qualified_id: { type: 'string', description: 'Version 2 skill id.' },
-    expected_brain_id: { type: 'string', description: 'Brain id to assert.' },
+    pack_id: { type: 'string', description: 'Pack id.', fullSurfaceOnly: true },
+    qualified_id: { type: 'string', description: 'Version 2 skill id.', fullSurfaceOnly: true },
+    expected_brain_id: { type: 'string', description: 'Brain id to assert.', fullSurfaceOnly: true },
     revision: { type: 'string', required: true, description: 'Revision from get_skill.' },
     path: { type: 'string', required: true, description: 'Path in that revision manifest.' } },
   handler: async (ctx, p) => (await import('../shared-skills/catalog.ts')).getSharedSkillAsset(ctx, { ...sharedSkillReadSelector(p), path: String(p.path ?? '') }),
@@ -171,7 +185,8 @@ const delete_skill: Operation = {
   name: 'delete_skill', description: 'CAS-delete a canonical shared skill and revoke future managed activation. Previously downloaded bytes are not recalled.',
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  scope: 'write', requiredScopes: ['skill_editor'], mutating: true, params: sharedSkillMutationParams,
+  scope: 'write', requiredScopes: ['skill_editor'], mutating: true,
+  params: { ...sharedSkillMutationParams, source_id: { ...sharedSkillMutationParams.source_id, strictOptional: true }, request_id: { ...sharedSkillMutationParams.request_id, description: 'Idempotency UUID; reuse only to retry.' }, expected_revision: { ...sharedSkillMutationParams.expected_revision, description: 'Current revision UUID.' } },
   cliHints: { name: 'delete-skill', positional: [] },
   handler: async (ctx, p) => (await import('../shared-skills/catalog.ts')).submitSharedSkillMutation(ctx, 'delete_skill', p),
 };
@@ -273,10 +288,11 @@ const advisor: Operation = {
   handler: async (ctx) => {
     // Publish gate: a remote caller needs mcp.publish_advisor=true. Local
     // (ctx.remote === false) callers bypass — the trust boundary is the OS.
-    if (ctx.remote !== false) {
+    const remoteRead = appliesRemoteReadPolicy(ctx.remote);
+    if (remoteRead) {
       // F7: on by default for the owner's stdio pipe; opt-in over HTTP.
       const { readPublishGate } = await import('../../mcp/publish-gates.ts');
-      const enabled = await readPublishGate(ctx.engine, ctx.config, 'mcp.publish_advisor', ctx.transport);
+      const enabled = await readPublishGate(ctx.engine, ctx.config, 'mcp.publish_advisor', ctx.remote === false ? 'http' : ctx.transport);
       if (!enabled) {
         // Same k=v detail grammar as assertPublishEnabled (WP1): honest
         // catalogs hide this op at list time; the throw is the backstop.
@@ -297,6 +313,8 @@ const advisor: Operation = {
     // Over MCP there is no agent workspace on the server side: remote=true makes
     // runAdvisor drop workspace-dependent collectors (A1). The op never writes
     // history or nag state — it is strictly read-only.
+    const scope = remoteRead && ctx.remote === false ? localFederatedScope(ctx) : sourceScopeOpts(ctx);
+    const allowedSources = scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : undefined);
     const report = await runAdvisor({
       engine: ctx.engine,
       config: ctx.config,
@@ -304,7 +322,8 @@ const advisor: Operation = {
       workspace: null,
       skillsDir: null,
       now: new Date(),
-      remote: ctx.remote !== false,
+      remote: remoteRead,
+      ...(allowedSources ? { allowedSources } : {}),
     });
     return report;
   },
@@ -383,6 +402,10 @@ const get_status_snapshot: Operation = {
         config: r.config ?? {},
       }));
     }
+    // Remote callers see only the sources their grant reads (the sources_list / get_health ladder); the trusted local CLI keeps every source.
+    const scope = !appliesRemoteReadPolicy(ctx.remote) ? {} : ctx.remote === false ? localFederatedScope(ctx) : sourceScopeOpts(ctx);
+    const allowed = scope.sourceIds ?? (scope.sourceId !== undefined ? [scope.sourceId] : undefined);
+    if (allowed) sources = sources.filter((s) => allowed.includes(s.id));
     const sync = await buildSyncStatusReport(ctx.engine, sources);
     const cycle = await buildCycleSnapshot(ctx.engine);
     // v2 sections, each fail-soft (amendment 26): a broken/pre-migration

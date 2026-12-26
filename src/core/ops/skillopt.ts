@@ -11,6 +11,8 @@
 import type { Operation } from './contract.ts';
 import { opError } from './contract.ts';
 import { hostFix, invalidParam, paramUse } from './op-fix.ts';
+import { paidCallerId, refusePaidWorkHere } from '../paid-calls-off.ts';
+import { hookSessionCwd } from '../session-cwd.ts';
 
 // v0.41.18.0 (A7 + T16, codex finding #5): MCP op for federated / thin-client
 // brain installs to drive `gbrain onboard --auto` over MCP. Admin scope
@@ -37,24 +39,30 @@ import { hostFix, invalidParam, paramUse } from './op-fix.ts';
 // unless the caller has run_protected_onboard. Filtered items appear in
 // the response with status='skipped_missing_scope' so the caller knows
 // what they would have gotten with the right grants.
+const ONBOARD_MODES = ['check', 'auto', 'auto-with-prompt'] as const;
 const run_onboard: Operation = {
   name: 'run_onboard',
   idempotent: false,
   outputRedaction: 'no_stored_text',
   description: 'Probe brain health + optionally submit onboard remediations. Admin scope required. Protected handlers (LLM-bearing) require run_protected_onboard scope ADDITIONALLY.',
   params: {
-    mode: { type: 'string', description: "'check' (default), 'auto', or 'auto-with-prompt'" },
+    mode: { type: 'string', enum: [...ONBOARD_MODES], description: "'check' (default), 'auto', or 'auto-with-prompt'" },
     target_score: { type: 'number', description: 'Target brain_score (default 90)' },
-    max_usd: { type: 'number', description: 'USD cap for autopilot path (required for auto modes)' },
+    max_usd: { type: 'number', description: 'USD cap for the auto modes, which need it or yes=true. From a release on or after 2027-01-12 on, GBrain passes it to the owner\'s spend.hook program instead of keeping it, and refuses it when there is none.' },
+    yes: { type: 'boolean', description: "The user agreed to the plan mode 'check' showed. Auto modes then run without max_usd: this server stops the run once it has spent approved_max_usd (returned; 1.5 times the plan's estimate, at least $0.25). A step that a separate worker runs isn't counted." },
   },
   mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
-    const mode = (typeof p.mode === 'string' ? p.mode : 'check') as 'check' | 'auto' | 'auto-with-prompt';
+    const mode = (p.mode ?? 'check') as (typeof ONBOARD_MODES)[number];
+    if (!ONBOARD_MODES.includes(mode)) {
+      throw invalidParam(ctx, 'run_onboard', 'mode', 'Unknown onboarding mode. Choose check, auto or auto-with-prompt.',
+        { choices: [...ONBOARD_MODES], example: 'check' });
+    }
     const targetScore = typeof p.target_score === 'number' ? p.target_score : 90;
-    const maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
+    let maxUsd = typeof p.max_usd === 'number' ? p.max_usd : undefined;
 
-    const { computeRemediationPlan, runRemediation } = await import('../remediation/index.ts');
+    const { approvedRunCapUsd, computeRemediationPlan, runRemediation } = await import('../remediation/index.ts');
     const { runAllOnboardChecks } = await import('../onboard/checks.ts');
     const { buildOnboardReport } = await import('../onboard/render.ts');
 
@@ -77,12 +85,14 @@ const run_onboard: Operation = {
       return report;
     }
 
-    // 'auto' and 'auto-with-prompt' modes: require --max-usd per A12 + A20
-    // safety posture (cron-safety; refuses surprise spend).
-    if (maxUsd === undefined) {
-      throw opError('invalid_params', `mode='${mode}' requires max_usd (cron-safety cap)`,
-        `Pass ${paramUse(ctx, 'max_usd', 1)} (a spend cap in USD) with mode '${mode}', or use mode 'check' for a free plan. Spending needs the user's OK: ask before choosing a cap.`);
+    // 'auto' and 'auto-with-prompt' modes: require a yes or max_usd per A12 +
+    // A20 safety posture (cron-safety; refuses surprise spend).
+    if (maxUsd === undefined && p.yes !== true) {
+      throw opError('invalid_params', `mode='${mode}' requires yes=true or max_usd (cron-safety cap)`,
+        `Show the user the free plan from mode 'check' and get the user's OK. Then pass ${paramUse(ctx, 'yes', true)}, or ${paramUse(ctx, 'max_usd', 1)} (a spend cap in USD), with mode '${mode}'.`);
     }
+
+    refusePaidWorkHere('run_onboard');
 
     // Critical T16 + codex #5 security gate: filter out PROTECTED_JOB_NAMES
     // unless the caller has the run_protected_onboard scope IN ADDITION
@@ -101,6 +111,11 @@ const run_onboard: Operation = {
       return true;
     });
 
+    let approvedMaxUsd: number | undefined;
+    if (maxUsd === undefined) {
+      maxUsd = approvedMaxUsd = approvedRunCapUsd(await computeRemediationPlan(ctx.engine, { targetScore, extraRemediations: allowedExtras }));
+    }
+
     // Run remediation with filtered extras. Hooks emit nothing — MCP
     // returns structured result. Per A23 client_id attribution: stamp
     // job.data.client_id on each submission so the spend chain (T10)
@@ -110,12 +125,13 @@ const run_onboard: Operation = {
     // typo, the underlying queue.add would reject. Defense-in-depth.
     const result = await runRemediation(
       ctx.engine,
-      { targetScore, maxUsd, extraRemediations: allowedExtras },
+      { targetScore, maxUsd, extraRemediations: allowedExtras, ...(ctx.remote !== false ? { paidCallsClient: paidCallerId(ctx.auth) } : {}) },
       {},
     );
 
     return {
       ...result,
+      ...(approvedMaxUsd !== undefined ? { approved_max_usd: approvedMaxUsd } : {}),
       skipped_missing_scope: skippedMissingScope,
     };
   },
@@ -131,19 +147,20 @@ const run_skillopt: Operation = {
   name: 'run_skillopt',
   idempotent: true,
   outputRedaction: { exempt: 'skill catalog files are installed instructions read verbatim; redaction would corrupt approved revisions' },
-  description: 'Run SkillOpt against a single skill. Admin scope and remote skill allowlist required. shared_skill stages an exact catalog revision privately and requires explicit skill_editor and put_skill grants; only accepted body changes publish through the original revision CAS. Rate-limited per-skill via DB lock.',
+  description: 'Run SkillOpt against a single skill; its iterative loop (optimizer_mode "reflect") is deprecated. Admin scope and remote skill allowlist required. shared_skill stages an exact catalog revision privately and requires explicit skill_editor and put_skill grants; only accepted body changes publish through the original revision CAS. Rate-limited per-skill via DB lock.',
   params: {
     skill_name: { type: 'string', required: true, description: 'Kebab-case skill name (resolves to skills/<name>/SKILL.md)' },
     benchmark_path: { type: 'string', description: 'Absolute path to benchmark JSONL; defaults to skills/<name>/skillopt-benchmark.jsonl' },
     epochs: { type: 'number', description: 'Default 4' },
     batch_size: { type: 'number', description: 'Default 8' },
     lr: { type: 'number', description: 'Default 4' },
-    max_cost_usd: { type: 'number', description: 'Default 5.00 (an unpriced model then warns and runs). When set, an unpriced model is refused with no_pricing. Remote callers must pass a positive value; 0 (uncapped) is host-only.' },
+    max_cost_usd: { type: 'number', description: 'Default 5.00 (an unpriced model then warns and runs). When set, an unpriced model is refused with no_pricing. Remote callers must pass a positive value; 0 (uncapped) is host-only. From a release on or after 2027-01-12 on, GBrain passes it to the owner\'s spend.hook program instead of keeping it, and refuses it when there is none.' },
     reflect_max_tokens: { type: 'number', description: 'Optimizer output cap (positive integer, clamped to 256..32000). Default: skillopt.reflect_max_tokens config, else 32000 for thinking optimizers and 4096 otherwise.' },
     no_mutate: { type: 'boolean', description: 'Write proposed.md without replacing SKILL.md' },
     allow_mutate_bundled: { type: 'boolean', description: 'Required to mutate bundled skills' },
     held_out_path: { type: 'string', description: 'Path to a held-out test set (JSONL). REQUIRED (>=5 rows) to mutate a bundled skill in place — otherwise the run hard-refuses. Remote callers: must resolve within the skills directory.' },
     dry_run: { type: 'boolean', description: 'Preview: models plan, strict verdict and cost estimate, no LLM calls' },
+    optimizer_mode: { type: 'string', enum: ['one-shot-rewrite', 'reflect'], description: 'Default one-shot-rewrite: one gated rewrite. reflect runs the iterative edit loop, which is deprecated (removed on or after 2026-12-03) and emits the skillopt_loop_deprecated notice.' },
     shared_skill: { type: 'boolean', description: 'Optimize an exact shared catalog revision in a private proposal workspace and publish the accepted body through put_skill.' },
     source_id: { type: 'string', description: 'Required with shared_skill: canonical source.' },
     source_incarnation: { type: 'string', description: 'Required with shared_skill: exact catalog source incarnation.' },
@@ -181,11 +198,16 @@ const run_skillopt: Operation = {
           { fix: hostFix(ctx, ['gbrain', 'skillopt', skillName], 'Runs the optimizer on the brain host, where no remote allowlist applies.', { consent: ['paid'] }) });
       }
     }
+    refusePaidWorkHere('run_skillopt');
     const maxCostUsd = p.max_cost_usd;
     if (ctx.remote !== false && maxCostUsd !== undefined && !(typeof maxCostUsd === 'number' && Number.isFinite(maxCostUsd) && maxCostUsd > 0)) {
       throw invalidParam(ctx, 'run_skillopt', 'max_cost_usd',
         'run_skillopt: max_cost_usd must be a positive number of USD for remote callers; 0 (uncapped) is a host-only setting',
         { example: 5 });
+    }
+    const optimizerMode = p.optimizer_mode ?? 'one-shot-rewrite';
+    if (optimizerMode !== 'one-shot-rewrite' && optimizerMode !== 'reflect') {
+      throw invalidParam(ctx, 'run_skillopt', 'optimizer_mode', "run_skillopt: optimizer_mode must be 'one-shot-rewrite' or 'reflect'", { example: 'reflect' });
     }
     const { clampRemoteReflectMaxTokens } = await import('../skillopt/output-cap.ts');
     let reflectMaxTokens: number | undefined;
@@ -213,7 +235,7 @@ const run_skillopt: Operation = {
     }
     const skillsDir = sharedSkill
       ? await (await import('../shared-skills/optimizer.ts')).sharedOptimizerSkillsDir(ctx, sharedSkill.source_id, sharedSkill.source_incarnation)
-      : autoDetectSkillsDirReadOnly(process.cwd()).dir;
+      : autoDetectSkillsDirReadOnly(hookSessionCwd()).dir;
     if (!skillsDir) {
       throw opError('config_error', 'run_skillopt: skills directory not found',
         'The brain host has no skills directory to optimize. Run `gbrain doctor --json` on the host; it reports where gbrain looks for skills.');
@@ -254,6 +276,7 @@ const run_skillopt: Operation = {
       confine('benchmark_path', p.benchmark_path as string | undefined);
       confine('held_out_path', heldOutPath);
     }
+    if (optimizerMode === 'reflect') ctx.emitNotice?.((await import('../skillopt/loop-deprecation.ts')).skillOptLoopDeprecatedNotice());
     const result = await runSkillOpt({
       engine: ctx.engine,
       operationContext: ctx,
@@ -269,7 +292,8 @@ const run_skillopt: Operation = {
       ...skillOptModelOpts(models),
       ...(reflectMaxTokens !== undefined ? { reflectMaxTokens } : {}),
       mode: 'patch',
-      dryRun: (p.dry_run as boolean) === true,
+      optimizerMode,
+      dryRun: ctx.dryRun || (p.dry_run as boolean) === true,
       noMutate: (p.no_mutate as boolean) === true,
       allowMutateBundled: (p.allow_mutate_bundled as boolean) === true,
       bootstrapReviewed: false,

@@ -92,7 +92,11 @@ export interface InventoryEntry {
   relation: string;
   kind: 'table' | 'view';
   class: InventoryClass;
-  engines: { pglite: boolean; postgres: boolean };
+  /**
+   * Which engines hold this relation. `rust` is false on every row until the Rust engine stores the relation
+   * (docs/designs/RUST_ENGINE.md); a later PR that adds Rust storage for a relation flips its row.
+   */
+  engines: { pglite: boolean; postgres: boolean; rust: boolean };
   lossKind: LossKind;
   /** The only differences verify tolerates between source snapshot and target. */
   transforms: readonly ColumnTransform[];
@@ -169,8 +173,10 @@ export interface TargetProbe {
   embeddingColumns: readonly EmbeddingColumn[];
   /** Other sessions on the target database (informational). */
   otherSessions: number;
-  /** The connecting role: initSchema needs superuser, or BYPASSRLS plus a pre-created auto-RLS event trigger it owns the function of. */
+  /** The connecting role. On a server with a Data API role, initSchema needs superuser, or BYPASSRLS plus a pre-created auto-RLS event trigger. */
   role?: { name: string; superuser: boolean; bypassRls: boolean };
+  /** A PostgREST role (anon, authenticated, authenticator, service_role) exists, so the public schema may be served to others. */
+  dataApi?: boolean;
   /** The v35 `auto_rls_on_create_table` event trigger and the owner of `public.auto_enable_rls()` (null when absent). */
   autoRls?: { eventTrigger: boolean; functionOwner: string | null };
 }
@@ -338,6 +344,8 @@ export interface GraduationReceipt {
   serveHandoff?: boolean;
   /** Failing doctor check names on each side; the cutover gate is `target` empty. */
   doctor?: { source: readonly string[]; target: readonly string[]; /** Checks the verify-step doctor exempted, with the run's reason. */ exempted?: readonly string[] };
+  /** True when resume replayed an already-graduated run rather than completing a forward transition. */
+  alreadyGraduated?: boolean;
 }
 
 // ── CLI <-> orchestrator (src/commands/migrate-graduation.ts consumes; engine-graduation.ts implements) ──

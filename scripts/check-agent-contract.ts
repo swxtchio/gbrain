@@ -39,6 +39,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import ts from 'typescript';
+import { shownLine } from './lib/check-shown.ts';
 
 const FIXTURE_ROOT = process.env.GBRAIN_GUARD_ROOT;
 const ROOT = FIXTURE_ROOT ?? join(import.meta.dir, '..');
@@ -57,6 +58,9 @@ export const BASELINED_RULES: readonly Rule[] = [
   'flag-in-mcp-text', 'in-scope-placeholder', 'retry-on-mutating',
 ];
 
+/** Rules whose advice could repeat a write, skip the user's consent or name a command that spends or deletes. Their findings always stop `bun run verify`. */
+const BLOCKING_RULES: ReadonlySet<Rule> = new Set(['retry-on-mutating', 'verify-not-read-only', 'yes-rerun-string', 'hand-built-command', 'legacy-advice-key']);
+
 export interface Hit { rule: Rule; file: string; line: number; text: string }
 
 /**
@@ -65,8 +69,17 @@ export interface Hit { rule: Rule; file: string; line: number; text: string }
  * belongs here; it goes through interaction.ts (readLine / promptYesNo).
  */
 export const INTERACTIVE_IO_ALLOW: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'src/commands/hook-policy.ts': {
+    'process.stdin.on': 'harness policy hook payload: bounded stream read under the hook deadline (a hook never blocks the agent)',
+  },
   'src/commands/hook.ts': {
     'process.stdin.on': 'harness hook payload: bounded, fail-open stream read with its own hard timeout (a hook never blocks the agent)',
+  },
+  'src/commands/relay-v2-worker.ts': {
+    'process.stdin.on': 'Claude Code PreToolUse/Elicitation hook-bridge payload: bounded, fail-closed stream read under the hook deadline',
+  },
+  'src/shadow/child.ts': {
+    createInterface: 'stdin IS the data: the shadow supervisor pipes mirrored reads to its child line by line until EOF',
   },
   'src/commands/watch.ts': {
     createInterface: 'stdin IS the data: transcript turns streamed line by line until EOF or SIGINT',
@@ -87,7 +100,7 @@ const TRANSPORT_PREFIX = /^(mcp|http|cli|stdio)_/;
 const ERROR_CALLEE = /^(OperationError|verbError|opError|OperationError\.bare|hostOnlyError)$/;
 const FLAG_RE = /(?:^|[\s(`'"])--[a-z][a-z0-9-]*/;
 const PLACEHOLDER_RE = /<(?:source|source[-_]id|slug|id|request[-_]id|client[-_]id|page|uuid|brain|name)>/;
-const RETRY_RE = /\bretry\b/i;
+const RETRY_RE = /\b(?:re-?try|try (?:\w+ ){0,3}again|re-?submit|re-?send|re-?run|repeat (?:it|the|this))\b/i;
 const SAFE_RETRY_RE = /(?:do not|don't|never) retry|same request_id|same request identity/i;
 
 const SUGGESTION_PARAM = /(?:suggestion|hint)$/i;
@@ -259,15 +272,23 @@ function literalProp(obj: ts.ObjectLiteralExpression, name: string): string | un
 /** Read-only invocations a verify step may always name (doctor --only is the canonical one). */
 const STATIC_READ_ONLY = new Set(['doctor', 'errors', 'status', 'get', 'search', 'query', 'list', 'write-request', 'write-requests', 'whoami', 'stats']);
 /** Read-only subcommands of otherwise-mutating commands. */
-const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'engine status',
+const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources status', 'episodes status', 'files list', 'jobs get', 'jobs stats', 'jobs list', 'auth list', 'auth clients', 'backup status', 'backup verify-store', 'engine status',
   // Engine graduation: --status and --plan are zero-mutation (pre-connect; no schema migration, no target DDL).
   'migrate --status', 'migrate --plan',
   // Reads the pack resolution only; never connects without a configured brain (#6090).
   'schema active',
   // #6317: trusted-local writer administration reads (owners, running claims, consumers, movement); `sources writer claim|transfer|deactivate` stay mutating.
   'sources writer status', 'sources writer movement',
+  // #8662: the commit-push dry run resolves the checkout, branch and lock and prints them; it stages and commits nothing.
+  'git commit-push --dry-run',
   // #6650: the terminal-failure drill-down and the sync operator status only read receipts and cursors.
   'sources writer failures', 'sync status',
+  // GBRA-218: the member listing only reads the members table (the verify step of access_member_* refusals).
+  'access member list',
+  // GST-363: the serves view only reads members and config (the verify step of setup_serves_several); `access serves several` stays mutating.
+  'access serves --json',
+  // GBRA-218 A2: folder-rule status and listing only read the policy tables and the committed file.
+  'access rule status', 'access rule list',
   // GBRA-130 A-25: `--failed` lists held propose_takes pages from the failure ledger; it never extracts or writes.
   'takes propose --failed',
   // #6466: `--list` returns before the orchestration lock and never runs an orchestrator or writes the ledger.
@@ -275,7 +296,13 @@ const READ_ONLY_SUBCOMMANDS = new Set(['config get', 'sources list', 'sources st
   // #6661: [X12] --status takes no lock, makes no home dir and writes no receipt; it probes the serve over HTTP.
   'bootstrap harness --status',
   // #6803: the stale-extraction preview returns before any write and reports the terminal counts (actionable, mention_due).
-  'extract --stale --dry-run']);
+  'extract --stale --dry-run',
+  // #7179: per-page search state; reads page, chunk, budget and hold rows plus Git objects, writes nothing.
+  'pages status',
+  // G1/G7a: the git-gap census reads pages and Git objects in read-only transactions and writes nothing.
+  'sources git-gap',
+  // Agent Relay v2 read-only session inspection commands (GST-6032).
+  'relay session status', 'relay session list', 'relay session tail']);
 
 function tsFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -504,6 +531,7 @@ function main(): number {
   const started = performance.now();
   const hits = scan();
   const failures: string[] = [];
+  let blocking = 0;
   for (const h of hits) {
     if (h.rule === 'unregistered-code') failures.push(`${h.file}:${h.line} [unregistered-code] '${h.text}' is thrown but not registered — add a row to src/core/error-registry.ts, then bun run build:error-codes`);
     if (h.rule === 'defaulted-suggestion') failures.push(`${h.file}:${h.line} [defaulted-suggestion] ${h.text}: a default suggestion lets call sites skip their next step — make it required and pass one at every call site`);
@@ -527,17 +555,21 @@ function main(): number {
       if (count > allowed) {
         const where = hits.filter(h => h.rule === rule && h.file === file).map(h => `    ${h.file}:${h.line}  ${h.text}`).join('\n');
         failures.push(`${file} [${rule}] ${count} hit(s), baseline ${allowed}. New violation(s):\n${where}`);
+        if (BLOCKING_RULES.has(rule)) blocking++;
       }
     }
     for (const [file, allowed] of baseline) {
       const count = counts.get(file) ?? 0;
-      if (count < allowed) failures.push(`${file} [${rule}] shrank to ${count} (baseline ${allowed}): lower the baseline with bun scripts/check-agent-contract.ts --update`);
+      if (count >= allowed) continue;
+      if (BLOCKING_RULES.has(rule)) blocking++;
+      failures.push(`${file} [${rule}] shrank to ${count} (baseline ${allowed}): lower the baseline with bun scripts/check-agent-contract.ts --update`);
     }
   }
   const ms = Math.round(performance.now() - started);
   if (failures.length) {
     for (const f of failures) console.error(`FAIL ${f}`);
     console.error(`check-agent-contract: ${failures.length} failure(s) in ${ms}ms. See ${DOCS}.`);
+    if (!update && !blocking) console.error(shownLine('apply the fix named for each finding, then bun run check:agent-contract'));
     return 1;
   }
   console.log(`check-agent-contract: OK (${hits.length} baselined hits, ${ms}ms)`);

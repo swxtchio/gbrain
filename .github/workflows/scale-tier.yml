@@ -48,7 +48,8 @@ concurrency:
 
 jobs:
   plan:
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    # Undo without a commit: gh variable set LINUX_JOBS_ON_GITHUB --body true (docs/TESTING.md#ci-runner-capacity).
+    runs-on: ${{ vars.LINUX_JOBS_ON_GITHUB != 'true' && github.repository == 'garrytan/gbrain' && github.event.pull_request.head.repo.full_name == 'garrytan/gbrain' && 'ubicloud-standard-2-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -58,14 +59,23 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       pages: ${{ steps.plan.outputs.pages }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          sparse-checkout: scripts/scale
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
         with:
           sparse-checkout: scripts/scale
       # Event parity: Bun is needed only by the schedule's trend planner below.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         if: github.event_name == 'schedule'
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -98,7 +108,10 @@ jobs:
               ;;
             schedule)
               run=true
-              plan=$(bun scripts/scale/trend.ts --json) || plan='{}'
+              # No fallback: trend.ts already treats unreadable history as empty, so a
+              # non-zero exit is a crash and must fail this job (a swallowed crash kept
+              # every nightly on the default sizes from 2026-10-13 to 2026-12-06).
+              plan=$(bun scripts/scale/trend.ts --json)
               echo "trend: $plan"
               pages=$(printf '%s' "$plan" | jq -c '.tiers // [10000,20000]')
               ;;
@@ -112,7 +125,7 @@ jobs:
                 # The PR files API returns at most 3000 files; an unknown diff runs the tier.
                 run=true
               elif files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename'); then
-                if printf '%s\n' "$files" | grep -Eq "$paths"; then run=true; fi
+                if grep -Eq "$paths" <<< "$files"; then run=true; fi
               else
                 run=true
               fi
@@ -123,8 +136,8 @@ jobs:
           echo "pages=$pages" >> "$GITHUB_OUTPUT"
 
   scale:
-    needs: plan
-    if: needs.plan.outputs.run == 'true'
+    needs: [plan]
+    if: ${{ needs.plan.outputs.run == 'true' }}
     name: scale ${{ matrix.engine }} ${{ matrix.pages }}
     strategy:
       fail-fast: false
@@ -156,10 +169,17 @@ jobs:
       SCALE_SEED: '1'
       CORPUS_DIR: .context/scale-corpus/${{ matrix.pages }}-seed1
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
+        continue-on-error: true
+      - name: Check out again after a stalled first attempt
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        timeout-minutes: 3
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.4
       - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
         with:
           path: ~/.bun/install/cache

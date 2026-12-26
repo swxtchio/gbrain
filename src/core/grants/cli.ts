@@ -1,6 +1,15 @@
-import { GRANT_PROFILES, GrantError, validatePrincipalGrant, type GrantPatch, type GrantProfileId } from './model.ts';
-import { parseScopeString, assertAllowedScopes } from '../scope.ts';
+import { GRANT_PROFILES, GrantError, validatePrincipalGrant, type GrantPatch, type GrantProfileId, type InactiveGrantSources, type PrivateFactsGrant, type PrivatePagesGrant } from './model.ts';
+import { parseScopeString, assertAllowedScopes, storedScopesForCli } from '../scope.ts';
 import { isValidHolder } from '../takes-fence.ts';
+
+export function formatInactiveGrantSources(sources: InactiveGrantSources): string {
+  const entries = (['write', 'read'] as const).flatMap(axis => sources[axis].map(({ id, status }) => `${axis} ${id} (${status})`));
+  const flags = [
+    sources.write.length > 0 ? '--source <write-id>' : null,
+    sources.read.length > 0 ? '--federated-read <read-id,...>' : null,
+  ].filter(Boolean).join(' and ');
+  return `Inactive sources: ${entries.join(', ')}. Rescope explicitly with ${flags} using active sources.`;
+}
 
 export interface RescopeGrantArgs {
   patch: GrantPatch;
@@ -9,16 +18,22 @@ export interface RescopeGrantArgs {
   repair: boolean;
   dryRun: boolean;
   json: boolean;
+  /** No grant field and no --profile: print the stored grants and write nothing (#6993). */
+  printOnly: boolean;
 }
 
 export function parseRescopeGrantArgs(args: string[]): RescopeGrantArgs {
-  const result = parseRescopeGrantFlags(args);
-  if (!result.profile && Object.keys(result.patch).length === 0) throw new GrantError('invalid_grant', 'Pass a grant field or --profile to rescope');
-  return result;
+  return markPrintOnly(parseRescopeGrantFlags(args));
+}
+
+function markPrintOnly(result: RescopeGrantArgs): RescopeGrantArgs {
+  if (result.profile || Object.keys(result.patch).length > 0) return result;
+  if (result.repair) throw new GrantError('invalid_grant', 'Pass a grant field or --profile with --repair');
+  return { ...result, printOnly: true };
 }
 
 function parseRescopeGrantFlags(args: string[]): RescopeGrantArgs {
-  const result: RescopeGrantArgs = { patch: {}, repair: false, dryRun: false, json: false };
+  const result: RescopeGrantArgs = { patch: {}, repair: false, dryRun: false, json: false, printOnly: false };
   const csv = (value: string): string[] => value.split(',').map(s => s.trim()).filter(Boolean);
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
@@ -30,7 +45,7 @@ function parseRescopeGrantFlags(args: string[]): RescopeGrantArgs {
     switch (flag) {
       case '--source': result.patch.sourceId = value; break;
       case '--federated-read': result.patch.federatedRead = csv(value); break;
-      case '--scopes': result.patch.scopes = parseScopeString(value.replaceAll(',', ' ')); assertAllowedScopes(result.patch.scopes); break;
+      case '--scopes': result.patch.scopes = parseScopeString(value.replaceAll(',', ' ')); assertAllowedScopes(result.patch.scopes); result.patch.scopes = storedScopesForCli(result.patch.scopes); break;
       case '--bound-slug-prefixes': result.patch.boundSlugPrefixes = value === 'none' ? null : csv(value); break;
       case '--allowed-operations':
         if (value === 'all') clearOperationSnapshot(result.patch);
@@ -48,8 +63,8 @@ function parseRescopeGrantFlags(args: string[]): RescopeGrantArgs {
       case '--budget-usd-per-day': result.patch.budgetUsdPerDay = value === 'unlimited' ? null : value; break;
       case '--token-ttl': result.patch.tokenTtlSeconds = Number(value); break;
       case '--surface':
-        if (!['verbs', 'starter', 'full', 'clear'].includes(value)) throw new GrantError('invalid_grant', '--surface must be verbs, starter, full, or clear');
-        result.patch.surface = value === 'clear' ? null : value as 'verbs' | 'starter' | 'full';
+        if (!['verbs', 'core', 'starter', 'full', 'clear'].includes(value)) throw new GrantError('invalid_grant', '--surface must be verbs, core, starter, full, or clear');
+        result.patch.surface = value === 'clear' ? null : value as 'verbs' | 'core' | 'starter' | 'full';
         result.patch.surfaceSetBy = value === 'clear' ? null : 'operator';
         break;
       case '--profile':
@@ -60,11 +75,38 @@ function parseRescopeGrantFlags(args: string[]): RescopeGrantArgs {
         if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new GrantError('invalid_grant', '--if-version must be a non-negative integer');
         result.expectedRevision = Number(value);
         break;
+      case '--private-pages': result.patch.privatePages = parsePrivatePagesFlag(value); break;
+      case '--read-shared': result.patch.readShared = parseReadSharedFlag(value); break;
+      case '--private-facts': result.patch.privateFacts = parsePrivateFactsFlag(value); break;
       default: throw new GrantError('invalid_grant', `Unknown flag: ${flag}`);
     }
   }
   assertProfileKept(result, '--allowed-operations all');
   return result;
+}
+
+/**
+ * GST-2898: `--read-shared on|off`, also read every shared source, now and later. A required value, so the rescope
+ * parser (which takes the next argument for every non-boolean flag) never misreads what follows.
+ */
+export function parseReadSharedFlag(value: string): boolean {
+  if (value === 'on') return true;
+  if (value === 'off') return false;
+  throw new GrantError('invalid_grant', '--read-shared must be on or off');
+}
+
+/** `--private-pages granted-sources|none` (GBRA-156). */
+export function parsePrivatePagesFlag(value: string): PrivatePagesGrant {
+  if (value === 'granted-sources') return 'granted_sources';
+  if (value === 'none') return 'none';
+  throw new GrantError('invalid_grant', '--private-pages must be granted-sources or none', ['private_pages_invalid']);
+}
+
+/** `--private-facts granted-sources|none` (GBRA-575): local CLI only; no MCP operation or admin HTTP edit parses it. */
+export function parsePrivateFactsFlag(value: string): PrivateFactsGrant {
+  if (value === 'granted-sources') return 'granted_sources';
+  if (value === 'none') return 'none';
+  throw new GrantError('invalid_grant', '--private-facts must be granted-sources or none', ['private_facts_invalid']);
 }
 
 /**
@@ -176,7 +218,7 @@ export function parseClientRescopeArgs(clientId: string, args: string[]): Rescop
   const result = parseRescopeGrantFlags(legacy);
   if (sources !== undefined) {
     validatePrincipalGrant({
-      principal: { kind: 'oauth_client', id: clientId }, scopes: [], allowedOperations: null, takesHolders: null, revision: 0,
+      principal: { kind: 'oauth_client', id: clientId }, scopes: [], allowedOperations: null, takesHolders: null, privatePages: 'none', privateFacts: 'none', revision: 0,
       shape: 'unified', drift: [], permissionsMalformed: false,
       sources: sources.length === 0 ? { kind: 'none' } : { kind: 'federated', writeSource: sources[0], readSources: sources },
     }, { operationNames: new Set() });
@@ -195,6 +237,5 @@ export function parseClientRescopeArgs(clientId: string, args: string[]): Rescop
     if (invalid.length) throw new GrantError('invalid_grant', `Invalid takes holder: ${invalid.join(', ')} (use world, brain, people/<slug>, companies/<slug> or a bare slug)`, ['takes_holders_invalid']);
     result.patch.takesHolders = takesHolders;
   }
-  if (!result.profile && Object.keys(result.patch).length === 0) throw new GrantError('invalid_grant', 'Pass a grant field or --profile to rescope');
-  return result;
+  return markPrintOnly(result);
 }

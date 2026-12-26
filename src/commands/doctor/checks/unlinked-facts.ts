@@ -23,10 +23,13 @@
  * unlinked. Every query is bounded by created_at
  * through idx_facts_since (source_id, created_at DESC WHERE expired_at IS
  * NULL) or by primary key; without fact_relink_attempts (a brain before
- * v187) the relink figures are omitted and nothing is excluded.
+ * v187) the relink figures are omitted and nothing is excluded. A fact the
+ * assistant or a third party said is never counted (#7270): relink never
+ * attaches it to an entity page, so it is not a fact waiting for a link.
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import { AUDIT_ROW_SOURCES } from '../../../core/facts/audit-sources.ts';
+import { ENTITY_LINKABLE_SQL } from '../../../core/facts/attribution.ts';
 import type { Check } from '../../doctor.ts';
 import type { Action } from '../../../core/agent-output.ts';
 import { doctorVerify } from '../check-fix.ts';
@@ -61,7 +64,7 @@ export interface UnlinkedFactsStats {
   relinked_7d: Record<string, number> | null;
 }
 
-const ACTIVE = `f.expired_at IS NULL AND (f.valid_until IS NULL OR f.valid_until > now()) AND f.source <> ALL($2::text[])`;
+const ACTIVE = `f.expired_at IS NULL AND (f.valid_until IS NULL OR f.valid_until > now()) AND f.source <> ALL($2::text[]) AND ${ENTITY_LINKABLE_SQL}`;
 const ORIGIN = `CASE WHEN ${DERIVED} THEN 'conversation' WHEN f.source = 'mcp:put_page' THEN 'mcp:put_page'
   WHEN f.source LIKE 'mcp:%' OR f.source LIKE 'sync:%' OR f.source LIKE 'hook:%' OR f.source IN ('file_upload', 'code_import') THEN 'extraction'
   ELSE 'remember' END`;
@@ -192,7 +195,7 @@ export function unlinkedFactsVerdict(stats: UnlinkedFactsStats | null, opts: { t
   const conversationHint = !c ? '' : c.fix === 'manual'
     ? ` ${c.pages} conversation page(s) in source ${c.source_id} (${c.slugs.join(', ')}) were re-extracted on their current content and free relink still could not resolve their facts with no entity; link each by hand (forget it and remember it again with --entity). Re-extraction is offered again when a page's content changes.`
     : c.fix === 'relink'
-      ? ` Conversation facts are derived from their page, so plain relink never examines them; link them for free (preview first): ${fix!.preview_argv!.join(' ')}. Facts it cannot resolve fall back to a paid re-extraction.`
+      ? ` Conversation facts are derived from their page, so plain relink never examines them; link them for free: ${fix!.argv!.join(' ')} (add --dry-run to preview; a dry run records nothing, so only the real run moves this warning). That run covers only the pages it names, so afterwards run gbrain facts relink --conversation --source ${c.source_id} (no --slugs, so each pass takes the next pages it has not tried) and repeat it until a pass reports no pages; a real pass records what it tried even when it links nothing, so this warning can improve while linked stays 0. Facts it cannot resolve are recorded and fall back to a paid re-extraction.`
       : ` Free conversation relink could not resolve these conversation facts; re-extract instead (paid, preview first): ${fix!.preview_argv!.join(' ')}.`;
   return {
     status: warn ? 'warn' : 'ok',
@@ -224,7 +227,7 @@ function relinkFix(c: NonNullable<UnlinkedFactsStats['conversation']>, thinClien
 function reextractFix(c: NonNullable<UnlinkedFactsStats['conversation']>, thinClient: boolean): Action {
   const base = ['gbrain', 'extract-conversation-facts', '--source-id', c.source_id, '--slugs', c.slugs.join(','), '--force'];
   return {
-    argv: [...base, '--max-cost-usd', '<N>'], preview_argv: [...base, '--dry-run'], consent: ['paid', 'egress'],
+    argv: [...base, '--max-cost-usd', '<N>'], preview_argv: [...base, '--dry-run'], consent: ['paid'],
     inputs: [{ name: 'N', how: 'The most the user approves for this re-extraction in USD, after seeing the plan from preview_argv (for example 1).' }],
     actor: thinClient ? 'host_admin' : 'agent', ask_user: true, requires_exclusive: false, verify: doctorVerify('unlinked_facts'),
     why: `${c.pages} conversation page(s) in source ${c.source_id} hold extracted facts with no entity that free relink could not resolve${c.pages > c.slugs.length ? ` (the ${c.slugs.length} with the most are named)` : ''}. `

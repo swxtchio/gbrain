@@ -65,14 +65,14 @@ export interface StaleImageSweepResult extends EmbedCostStopFields {
   failure_samples: string[];
   /** Up to 5 `source:slug: no file at <path tried>` lines for the candidates without a source file. */
   missing_samples: string[];
+  /** #7193: the explicit `--images` sweep rebuilt none of its candidates (exit 1); `reason` says why, by cause. */
+  status?: 'nothing_rebuilt';
+  reason?: string;
 }
 
 const SAMPLE_CAP = 5;
 
-export async function embedStaleImages(
-  engine: BrainEngine,
-  opts: { sourceId?: string; dryRun: boolean; costCap?: EmbedCostCap | null },
-): Promise<StaleImageSweepResult> {
+export async function planStaleImageWork(engine: BrainEngine, opts: { sourceId?: string } = {}) {
   const ocrWanted = process.env.GBRAIN_EMBEDDING_IMAGE_OCR === 'true';
   const params: unknown[] = [ocrWanted];
   if (opts.sourceId) params.push(opts.sourceId);
@@ -94,6 +94,16 @@ export async function embedStaleImages(
         COUNT(*) FILTER (WHERE ${unsealed} AND k.cls = 'sealable')::int AS sealable,
         COUNT(*) FILTER (WHERE ${unsealed} AND k.cls = 'protected')::int AS protected,
         COUNT(*) FILTER (WHERE ${unsealed} AND k.cls = 'archived')::int AS archived ${scope}`, params);
+  const candidates = rows.map(row => ({ ...row, needsVector: true, needsOcr: ocrWanted }));
+  return { rows: candidates, candidates: candidates.length, imageEmbedCount: candidates.length,
+    ocrCount: ocrWanted ? candidates.length : 0, counts };
+}
+
+export type StaleImagePlan = Awaited<ReturnType<typeof planStaleImageWork>>;
+interface SweepOptions { sourceId?: string; dryRun: boolean; costCap?: EmbedCostCap | null; frozenPlan?: StaleImagePlan }
+
+export async function embedStaleImages(engine: BrainEngine, opts: SweepOptions): Promise<StaleImageSweepResult> {
+  const { rows, counts } = opts.frozenPlan ?? await planStaleImageWork(engine, opts);
   const result: StaleImageSweepResult = { candidates: rows.length, rebuilt: 0, skipped: 0, missingFile: 0, missingSourcePath: rows.filter(row => row.source_path === null).length,
     failures: 0, failure_samples: [], missing_samples: [], reimport: Number(counts?.reimport ?? 0), incomplete_sealed: Number(counts?.incomplete_sealed ?? 0),
     ocr_required: Number(counts?.ocr_required ?? 0), sealable: Number(counts?.sealable ?? 0), protected: Number(counts?.protected ?? 0), archived: Number(counts?.archived ?? 0) };
@@ -142,9 +152,20 @@ export async function embedStaleImages(
   return result;
 }
 
-/** Every candidate without a file and nothing rebuilt: the explicit `--images` sweep did no work, so it must not read as success. */
-function sweepFoundNoFiles(result: StaleImageSweepResult): boolean {
-  return result.candidates > 0 && result.rebuilt === 0 && result.missingFile === result.candidates;
+/**
+ * Candidates and nothing rebuilt: the explicit `--images` sweep did no work, so it must not read as success (#7193: not
+ * only when every file is missing; files the importer left unchanged or refused for want of OCR count too). Every
+ * unrebuilt candidate becomes a failure, so the exit is 1 (agent operator protocol: failed), and `reason` names the causes.
+ */
+function markNothingRebuilt(result: StaleImageSweepResult): void {
+  if (result.candidates === 0 || result.rebuilt > 0) return;
+  result.status = 'nothing_rebuilt';
+  result.reason = `rebuilt 0 of ${result.candidates} candidate image page(s): ${result.missingFile} missing source file, ${result.skipped} left unchanged by the importer, `
+    + `${result.ocr_required} need a fresh OCR pass (GBRAIN_EMBEDDING_IMAGE_OCR=true), ${result.failures} failed`;
+  const missingOnly = result.missingFile === result.candidates;
+  result.failures = result.candidates;
+  result.failure_samples.push(...result.missing_samples.slice(0, SAMPLE_CAP - result.failure_samples.length));
+  if (!missingOnly) result.failure_samples.push(result.reason);
 }
 
 /**
@@ -153,7 +174,7 @@ function sweepFoundNoFiles(result: StaleImageSweepResult): boolean {
  * their image vector, OCR text and sealed projection in the same run instead of
  * a printed `--images` command; a text-only install gets null (and keeps the hint).
  */
-export async function runStaleImageSweepFirst(engine: BrainEngine, opts: { sourceId?: string; dryRun: boolean; costCap?: EmbedCostCap | null }): Promise<StaleImageSweepResult | null> {
+export async function runStaleImageSweepFirst(engine: BrainEngine, opts: SweepOptions): Promise<StaleImageSweepResult | null> {
   if (!isMultimodalEnabled()) return null;
   return embedStaleImages(engine, opts);
 }
@@ -176,19 +197,16 @@ export function foldImageSweep<T extends { failures: number; failure_samples: st
 }
 
 /** The `gbrain embed --stale --images` CLI surface (dispatched from commands/embed.ts). */
-export async function runEmbedStaleImagesCli(engine: BrainEngine, args: string[], costCap: EmbedCostCap | null = null): Promise<StaleImageSweepResult> {
+export async function runEmbedStaleImagesCli(engine: BrainEngine, args: string[], costCap: EmbedCostCap | null = null, frozenPlan?: StaleImagePlan): Promise<StaleImageSweepResult> {
   if (!args.includes('--stale') || !isMultimodalEnabled()) {
     serr('Usage: gbrain embed --stale --images [--source <id>] [--dry-run] [--json] (requires GBRAIN_EMBEDDING_MULTIMODAL=true)');
     process.exit(1);
   }
   const srcI = args.indexOf('--source');
   const dryRun = args.includes('--dry-run');
-  const result = await embedStaleImages(engine, { sourceId: srcI >= 0 ? args[srcI + 1] : undefined, dryRun, costCap });
-  if (sweepFoundNoFiles(result)) {
-    result.failures += result.missingFile;
-    result.failure_samples.push(...result.missing_samples.slice(0, SAMPLE_CAP - result.failure_samples.length));
-  }
+  const result = await embedStaleImages(engine, { sourceId: srcI >= 0 ? args[srcI + 1] : undefined, dryRun, costCap, frozenPlan });
   const capped = costCap?.hit();
+  if (!dryRun && !capped) markNothingRebuilt(result);
   if (capped) noteEmbedCostStop(result, capped, args);
   if (args.includes('--json')) console.log(JSON.stringify(result));
   else {
@@ -199,6 +217,7 @@ export async function runEmbedStaleImagesCli(engine: BrainEngine, args: string[]
   }
   if (result.missing_samples.length) serr(`[embed] first missing image file: ${result.missing_samples[0]}`);
   if (result.failures > 0) serr(`[embed] first image failure: ${result.failure_samples[0]}`);
+  if (result.reason) serr(`[embed] images: nothing rebuilt; ${result.reason}.`);
   if (capped) (args.includes('--json') ? serr : console.log)(embedCostStopVerdict(result, capped));
   return result;
 }

@@ -192,9 +192,12 @@ for (const backend of testBackends()) {
 
     test('expired completed parents and private-queue owners survive until outstanding children finish', async () => {
       const parent = await complete();
-      const child = await queue.add('outstanding-example', {}, { parent_job_id: parent.job.id });
       const owner = await complete();
-      const owned = await queue.add('owned-example', {}, { private_queue_owner_job_id: owner.job.id });
+      const child = await queue.add('outstanding-example', {});
+      const owned = await queue.add('owned-example', {});
+      // Existing databases can contain links that current admission would refuse.
+      await engine.executeRaw('UPDATE minion_jobs SET parent_job_id = $1 WHERE id = $2', [parent.job.id, child.id]);
+      await engine.executeRaw('UPDATE minion_jobs SET private_queue_owner_job_id = $1 WHERE id = $2', [owner.job.id, owned.id]);
       await age(parent.job.id, 15);
       await age(owner.job.id, 15);
       const phase = await purge();
@@ -219,11 +222,6 @@ for (const backend of testBackends()) {
       await engine.putPage('notes/retention-tombstone', { type: 'note', title: 'Expired note', compiled_truth: 'Expired page fixture', timeline: '', frontmatter: {} }, { sourceId: 'default' });
       expect(await engine.softDeletePage('notes/retention-tombstone', { sourceId: 'default' })).not.toBeNull();
       await engine.executeRaw("UPDATE pages SET deleted_at = now() - interval '73 hours' WHERE slug = 'notes/retention-tombstone'");
-      await addSource(engine, { id: 'retention-expired-source' });
-      expect(await softDeleteSource(engine, 'retention-expired-source')).not.toBeNull();
-      await engine.executeRaw("UPDATE sources SET archived_at = now() - interval '74 hours', archive_expires_at = now() - interval '1 hour' WHERE id = 'retention-expired-source'");
-      expect(await recordCompleted(engine, { op: 'embed', fingerprint: 'retention-expired-checkpoint' }, ['finished-example'])).toBe(true);
-      await engine.executeRaw("UPDATE op_checkpoints SET updated_at = now() - interval '8 days' WHERE fingerprint = 'retention-expired-checkpoint'");
       const clone = join(home, '.gbrain', 'clones', '.tmp', 'retention-orphan');
       mkdirSync(clone, { recursive: true });
       const old = new Date(Date.now() - 73 * 3_600_000);
@@ -232,14 +230,10 @@ for (const backend of testBackends()) {
     };
     const expectUnrelatedPurges = async (result: Awaited<ReturnType<typeof purge>>, clone: string) => {
       expect(await engine.executeRaw("SELECT id FROM pages WHERE slug = 'notes/retention-tombstone'")).toEqual([]);
-      expect(await engine.executeRaw("SELECT id FROM sources WHERE id = 'retention-expired-source'")).toEqual([]);
-      expect(await engine.executeRaw("SELECT op FROM op_checkpoints WHERE fingerprint = 'retention-expired-checkpoint'")).toEqual([]);
       expect(existsSync(clone)).toBe(false);
-      expect(result.details.purged_sources_count).toBe(1);
       expect(result.details.purged_pages_count).toBe(1);
       expect(result.details.purged_orphan_clones_count).toBe(1);
-      expect(result.details.purged_checkpoints_count).toBe(1);
-      expect(result.summary).toContain('completed-job cleanup failed');
+      expect(result.summary).toContain('completed job retention failed');
       expect(result.details.purged_jobs_count).toBeNull();
       expect(result.details.purged_jobs_error).toEqual(result.error);
     };

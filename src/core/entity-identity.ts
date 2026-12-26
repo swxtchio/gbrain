@@ -11,9 +11,13 @@
  * group.
  *
  * v1 posture (deliberate):
- *   - MANUAL-ONLY. Rows come exclusively from the entity_identity_link op.
+ *   - A HUMAN DECIDES. Rows come from the entity_identity_link op ('manual')
+ *     and from the owner's gbrain dedupe confirm ('dedupe:confirm', the
+ *     projection of a recorded decision: entities/identity-decisions.ts).
  *     No auto-matching, no name-similarity heuristics — a wrong identity
- *     merge silently corrupts retrieval, so v1 keeps a human in the loop.
+ *     merge silently corrupts retrieval, so a human stays in the loop.
+ *     Near names are only flagged for review (entities/near-name.ts,
+ *     extraction_pending possible_duplicates); nothing here is written from them.
  *   - A page belongs to at most one identity (UNIQUE (source_id, page_id));
  *     re-linking MOVES it.
  *   - Retrieval union is OFF by default, gated by the
@@ -29,7 +33,7 @@
 import type { BrainEngine } from './engine.ts';
 import type { Link } from './types.ts';
 import { isMissingSchemaObject } from './utils.ts';
-import { privatePagesFilterFragment } from './search/private-visibility.ts';
+import { privatePagesFilterForCaller } from './search/private-visibility.ts';
 
 /** Config key for the flag-gated retrieval union. Default OFF. */
 export const ENTITY_IDENTITY_UNION_CONFIG_KEY = 'entity_identity.union';
@@ -39,6 +43,8 @@ export const ENTITY_IDENTITY_UNION_CONFIG_KEY = 'entity_identity.union';
  * output and can't smuggle whitespace/quotes into messages.
  */
 const ENTITY_ID_RE = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
+
+export const isEntityId = (value: string): boolean => ENTITY_ID_RE.test(value.trim());
 
 export function validateEntityId(entityId: string): string {
   const trimmed = entityId.trim();
@@ -172,11 +178,12 @@ export async function listEntityIdentities(
   engine: BrainEngine,
   opts: { entityId?: string; slug?: string; slugSourceId?: string; sourceId?: string; allowedSources?: string[]; excludePrivate?: boolean } = {},
 ): Promise<EntityIdentityMember[]> {
+  if (opts.allowedSources !== undefined && opts.allowedSources.length === 0 && !opts.sourceId) return [];
   const where: string[] = [];
   const params: unknown[] = [];
   const allowedSources = opts.allowedSources?.length ? opts.allowedSources
     : opts.sourceId ? [opts.sourceId] : undefined;
-  if (opts.excludePrivate) where.push(privatePagesFilterFragment('p'));
+  if (opts.excludePrivate) where.push(privatePagesFilterForCaller('p'));
   if (opts.entityId) {
     params.push(validateEntityId(opts.entityId));
     where.push(`ei.entity_id = $${params.length}`);
@@ -200,7 +207,7 @@ export async function listEntityIdentities(
       });
       seedScope += ` AND ei2.source_id IN (${ph.join(', ')})`;
     }
-    if (opts.excludePrivate) seedScope += ` AND ${privatePagesFilterFragment('p2')}`;
+    if (opts.excludePrivate) seedScope += ` AND ${privatePagesFilterForCaller('p2')}`;
     where.push(`ei.entity_id IN (
       SELECT ei2.entity_id FROM entity_identities ei2
       JOIN pages p2 ON p2.id = ei2.page_id AND p2.source_id = ei2.source_id
@@ -257,22 +264,39 @@ export async function listEntityIdentities(
 export async function identityIdsForPages(
   engine: BrainEngine,
   pages: Array<{ sourceId: string; slug: string }>,
+  opts?: { excludeEstablishedBy?: readonly string[] },
 ): Promise<Map<string, string>> {
   if (pages.length === 0) return new Map();
   const wanted = new Set(pages.map(p => `${p.sourceId}:${p.slug}`));
+  const excluded = opts?.excludeEstablishedBy?.length ? new Set(opts.excludeEstablishedBy) : null;
   try {
-    const rows = await engine.executeRaw<{ entity_id: string; source_id: string; slug: string }>(
-      `SELECT ei.entity_id, ei.source_id, p.slug
+    const rows = await engine.executeRaw<{ entity_id: string; source_id: string; slug: string; established_by: string }>(
+      `SELECT ei.entity_id, ei.source_id, p.slug, ei.established_by
          FROM entity_identities ei
          JOIN pages p ON p.id = ei.page_id AND p.source_id = ei.source_id AND p.deleted_at IS NULL
         WHERE ei.source_id = ANY($1::text[]) AND p.slug = ANY($2::text[])`,
       [[...new Set(pages.map(p => p.sourceId))], [...new Set(pages.map(p => p.slug))]],
     );
-    return new Map(rows.map((r): [string, string] => [`${r.source_id}:${r.slug}`, r.entity_id]).filter(([k]) => wanted.has(k)));
+    return new Map(
+      rows
+        .filter(r => !excluded?.has(r.established_by))
+        .map((r): [string, string] => [`${r.source_id}:${r.slug}`, r.entity_id])
+        .filter(([k]) => wanted.has(k)),
+    );
   } catch (e) {
     if (isMissingSchemaObject(e, 'table', 'entity_identities')) return new Map();
     throw e;
   }
+}
+
+/**
+ * Count once (duplicate people PR 2): the other members of the identity group a page belongs to, when that group holds a
+ * member gbrain dedupe confirm or the company sweep linked; empty for a page in no group or only in a hand-made one. Trusted local callers only.
+ */
+export async function confirmedCoMembers(engine: BrainEngine, sourceId: string, slug: string): Promise<EntityIdentityMember[]> {
+  const members = await listEntityIdentities(engine, { slug, slugSourceId: sourceId });
+  if (!members.some(m => m.slug === slug && m.source_id === sourceId) || !members.some(m => m.established_by === 'dedupe:confirm' || m.established_by === 'dedupe:auto')) return [];
+  return members.filter(m => !(m.slug === slug && m.source_id === sourceId));
 }
 
 /** Is the flag-gated retrieval union on? Fail-closed on any read error. */
@@ -307,8 +331,13 @@ export async function unionLinksAcrossIdentity(
   slug: string,
   links: Link[],
   direction: 'out' | 'in',
-  opts: { sourceId?: string; allowedSources?: string[]; excludePrivate?: boolean; temporal?: import('./link-validity.ts').EdgeTemporalOpts } = {},
+  opts: {
+    sourceId?: string; allowedSources?: string[]; excludePrivate?: boolean; temporal?: import('./link-validity.ts').EdgeTemporalOpts;
+    /** #6876: the caller's keyset page, applied to each member read; `onMemberRead` sees each member's rows before the merge. */
+    page?: import('./link-validity.ts').LinkReadPage; onMemberRead?: (rows: Link[]) => void;
+  } = {},
 ): Promise<Link[]> {
+  if (opts.allowedSources !== undefined && opts.allowedSources.length === 0 && !opts.sourceId) return links;
   if (!(await isIdentityUnionEnabled(engine))) return links;
   let members: EntityIdentityMember[];
   try {
@@ -337,7 +366,7 @@ export async function unionLinksAcrossIdentity(
 
   const merged: Link[] = [...links];
   const keyOf = (l: Link) =>
-    `${l.from_source_id}:${l.from_slug}|${l.to_source_id}:${l.to_slug}|${l.link_type}|${l.link_source ?? ''}`;
+    `${l.from_source_id}:${l.from_slug}|${l.to_source_id}:${l.to_slug}|${l.link_type}|${l.link_source ?? ''}|${l.origin_source_id ?? ''}|${l.origin_slug ?? ''}|${l.origin_field ?? ''}`;
   const seen = new Set(merged.map(keyOf));
   for (const m of coMembers) {
     try {
@@ -346,10 +375,12 @@ export async function unionLinksAcrossIdentity(
         ...(opts.allowedSources?.length ? { sourceIds: opts.allowedSources } : {}),
         excludePrivate: opts.excludePrivate,
         ...(opts.temporal ? { temporal: opts.temporal } : {}),
+        ...(opts.page ? { page: opts.page } : {}),
       };
       const memberLinks = direction === 'out'
         ? await engine.getLinks(m.slug, memberScope)
         : await engine.getBacklinks(m.slug, memberScope);
+      opts.onMemberRead?.(memberLinks);
       for (const l of memberLinks) {
         // Federated engine reads span same-slug pages across the grant. Keep
         // this identity member's concrete pair, not a same-slug non-member.

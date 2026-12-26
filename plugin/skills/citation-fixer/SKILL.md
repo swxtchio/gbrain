@@ -21,6 +21,8 @@ mutating: true
 when_to_use: "Use when the user asks: \"fix citations\", \"fix broken citations\", \"citation audit\", \"check citations\", \"citation fixer\"."
 ---
 
+If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).
+
 # Citation Fixer Skill
 
 > **Convention:** see [conventions/quality.md](../conventions/quality.md) for
@@ -214,4 +216,4 @@ If running as a recurring batch, track state in a small JSON file under
 
 ## Output Format
 
-The skill's output shape is documented inline in the body sections above (see "Output", "Brain page format", or equivalent). The literal section header here exists for the conformance test (`test/skills-conformance.test.ts`).
+The skill's output shape is documented inline in the body sections above (see "Output", "Brain page format", or equivalent).

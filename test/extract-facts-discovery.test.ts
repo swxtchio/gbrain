@@ -18,7 +18,6 @@ import type { BrainEngine } from '../src/core/engine.ts';
 import { importFromContent } from '../src/core/import-file.ts';
 import { parseFactsFence } from '../src/core/facts-fence.ts';
 import { readFactsReconcileBacklog } from '../src/core/facts/reconcile-watermark.ts';
-import { readFactsReconcilePage } from '../src/core/facts/reconcile-pages.ts';
 import { recordFactWithdrawal } from '../src/core/facts/withdrawal.ts';
 import { submitPurgeFactMutation } from '../src/core/facts/purge.ts';
 import { registerLocalWriter } from '../src/core/persistence/identity.ts';
@@ -51,7 +50,6 @@ async function state(engine: BrainEngine) {
 }
 
 function observe(engine: BrainEngine) {
-  const bodies: Array<[string, string]> = [];
   const lookups: Array<[string | undefined, string]> = [];
   const discoveries: Array<unknown[]> = [];
   const statements: string[] = [];
@@ -61,9 +59,6 @@ function observe(engine: BrainEngine) {
       if (key === 'executeRaw') return async (sql: string, params?: unknown[]) => {
         statements.push(sql);
         const rows = await target.executeRaw(sql, params);
-        if (rows.some(row => row !== null && typeof row === 'object' && 'compiled_truth' in row)) {
-          bodies.push([String(params?.[0]), String(params?.[1])]);
-        }
         if (/SELECT p\.slug FROM pages p/.test(sql)) discoveries.push(rows);
         return rows;
       };
@@ -79,7 +74,7 @@ function observe(engine: BrainEngine) {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
-  return { engine: observed, bodies, lookups, discoveries, statements, configReads };
+  return { engine: observed, lookups, discoveries, statements, configReads };
 }
 
 async function mirror(engine: BrainEngine, root: string, slug: string) {
@@ -105,9 +100,8 @@ for (const backend of testBackends()) {
     const r = await runExtractFacts(seen.engine);
     expect(r.pagesScanned).toBe(1);
     expect(r.factsInserted).toBe(1);
-    expect(seen.bodies).toEqual([['default', 'people/shared']]);
+    expect(seen.lookups).toEqual([['default', 'people/shared']]);
     expect(seen.discoveries).toEqual([[{ slug: 'people/shared' }]]);
-    expect(seen.lookups.filter(([, slug]) => !slug.startsWith('extractions/'))).toEqual([]);
     expect((await state(engine)).filter(f => !f.expired).map(f => [f.source_id, f.slug, f.fact]))
       .toEqual([['default', 'people/shared', 'Local claim']]);
   }), 60_000);
@@ -122,13 +116,12 @@ for (const backend of testBackends()) {
     expect(phase.status).toBe('skipped');
     expect(phase.details).toMatchObject({ reason: 'no_facts_work', pagesScanned: 0 });
     expect(phase.summary).toContain('source "default"');
-    expect(seen.bodies).toEqual([]);
     expect(seen.lookups).toEqual([]);
     expect(seen.discoveries).toEqual([[]]);
     expect(await state(engine)).toEqual([]);
   }), 60_000);
 
-  test(`${backend}: removed last fence expires and detaches prior identities without touching conversation rows`, () => fixture(databaseUrl, async engine => {
+  test(`${backend}: removed last fence holds prior identities until an empty fence confirms retirement`, () => fixture(databaseUrl, async engine => {
     await put(engine, 'people/removed', fence(row(1, 'Old fence claim')));
     await runExtractFacts(engine);
     const [prior] = await state(engine);
@@ -136,15 +129,22 @@ for (const backend of testBackends()) {
     await put(engine, 'people/removed', 'The whole fence is gone');
     const seen = observe(engine);
     const r = await runExtractFacts(seen.engine);
-    expect(seen.bodies).toEqual([['default', 'people/removed']]);
-    expect(r.factsDeleted).toBe(1);
+    expect(seen.lookups).toEqual([['default', 'people/removed']]);
+    expect(r.factsDeleted).toBe(0);
+    expect(r.warnings).toContainEqual(expect.stringContaining('FACTS_FENCE_HELD: fence_absent'));
+    expect(await state(engine)).toEqual([
+      prior!,
+      expect.objectContaining({ fact: 'Conversation claim', row_num: 9, expired: false }),
+    ]);
+    await put(engine, 'people/removed', fence(''));
+    expect((await runExtractFacts(engine)).factsDeleted).toBe(1);
     expect(await state(engine)).toEqual([
       { ...prior!, expired: true, row_num: null },
       expect.objectContaining({ fact: 'Conversation claim', row_num: 9, expired: false }),
     ]);
     const again = observe(engine);
     await runExtractFacts(again.engine);
-    expect(again.bodies).toEqual([]);
+    expect(again.lookups).toEqual([['default', 'people/removed']]);
   }), 60_000);
 
   test(`${backend}: marker-only, malformed, end-only and lone timeline fences stay visible to reconciliation`, () => fixture(databaseUrl, async engine => {
@@ -157,7 +157,7 @@ for (const backend of testBackends()) {
     await put(engine, 'people/misplaced', 'Prose', 'default', fence(row(1, 'Misplaced claim')));
     const seen = observe(engine);
     const r = await runExtractFacts(seen.engine);
-    expect(seen.bodies.map(([, slug]) => slug).sort()).toEqual(['people/broken', 'people/end-only', 'people/markers', 'people/misplaced']);
+    expect(seen.lookups.map(([, slug]) => slug).sort()).toEqual(['people/broken', 'people/end-only', 'people/markers', 'people/misplaced']);
     expect(r.warnings).toContainEqual(expect.stringContaining('people/broken: FACTS_TABLE_MALFORMED'));
     expect(r.warnings).toContainEqual(expect.stringContaining('people/end-only: FACTS_FENCE_UNBALANCED'));
     // #6686: a lone, valid timeline fence is the page's authoritative fence and reconciles in place.
@@ -177,7 +177,7 @@ for (const backend of testBackends()) {
     await put(engine, 'people/rewritten', fence(`${row(1, 'Kept claim')}\n${row(2, 'New claim')}`));
     const seen = observe(engine);
     const r = await runExtractFacts(seen.engine);
-    expect(seen.bodies).toEqual([['default', 'people/rewritten']]);
+    expect(seen.lookups).toEqual([['default', 'people/rewritten']]);
     expect(r.factsInserted).toBe(1);
     expect(await state(engine)).toEqual([kept!, expect.objectContaining({ fact: 'New claim', row_num: 2, expired: false })]);
     expect(await readFactsReconcileBacklog(engine)).toEqual({ pending: 0, invalid: [] });
@@ -213,11 +213,9 @@ for (const backend of testBackends()) {
     expect(settled.filter(f => f.source_id === 'other')).toEqual(prior.filter(f => f.source_id === 'other'));
     expect(await readFactsReconcileBacklog(engine)).toEqual({ pending: 0, invalid: [] });
     const canonical = (await engine.getPage(slug, { sourceId: 'default' }))!;
-    const planning = (await readFactsReconcilePage(engine, 'default', slug))!;
-    const transactional = (await engine.transaction(tx => readFactsReconcilePage(tx, 'default', slug)))!;
-    expect(planning.compiled_truth).toBe(canonical.compiled_truth);
+    const transactional = (await engine.transaction(tx => tx.getPage(slug, { sourceId: 'default' })))!;
     expect(transactional.compiled_truth).toBe(canonical.compiled_truth);
-    expect(parseFactsFence(planning.compiled_truth ?? '').facts.find(f => f.claim === 'Withdrawn claim')?.active).toBe(false);
+    expect(parseFactsFence(canonical.compiled_truth ?? '').facts.find(f => f.claim === 'Withdrawn claim')?.active).toBe(false);
   }), 60_000);
 
   for (const allSubjects of [false, true]) {
@@ -243,11 +241,9 @@ for (const backend of testBackends()) {
       expect(r).toMatchObject({ factsInserted: 0, factsUpdated: 0, factsDeleted: 0, pagesFailed: 0 });
       expect((await state(engine)).map(f => f.fact)).toEqual(['Kept claim']);
       const canonical = (await engine.getPage(slug, { sourceId: 'default' }))!;
-      const planning = (await readFactsReconcilePage(engine, 'default', slug))!;
-      const transactional = (await engine.transaction(tx => readFactsReconcilePage(tx, 'default', slug)))!;
-      expect(planning.compiled_truth).toBe(canonical.compiled_truth);
+        const transactional = (await engine.transaction(tx => tx.getPage(slug, { sourceId: 'default' })))!;
       expect(transactional.compiled_truth).toBe(canonical.compiled_truth);
-      expect(parseFactsFence(planning.compiled_truth ?? '').facts.map(f => f.claim)).toEqual(['Kept claim']);
+      expect(parseFactsFence(canonical.compiled_truth ?? '').facts.map(f => f.claim)).toEqual(['Kept claim']);
     }), 60_000);
   }
 
@@ -274,7 +270,7 @@ for (const backend of testBackends()) {
     const r = await runExtractFacts(seen.engine, { slugs: [] });
     expect(r.unfencedRowsFenced).toBe(1);
     expect(r.guardTriggered).toBe(false);
-    expect(seen.bodies).toEqual([['default', 'people/adopted']]);
+    expect(seen.lookups).toEqual([['default', 'people/adopted'], ['default', 'people/adopted']]);
     expect(parseFactsFence(readFileSync(path, 'utf8')).facts.map(f => f.claim)).toEqual(['Adopted claim']);
     expect(await state(engine)).toEqual([{ id: legacy!.id, source_id: 'default', slug: 'people/adopted', fact: 'Adopted claim', row_num: 1, expired: false }]);
   }), 60_000);
@@ -290,7 +286,9 @@ for (const backend of testBackends()) {
     const seen = observe(engine);
     const r = await runExtractFacts(seen.engine, { slugs: [], brainDir: root });
     expect(r.phantomsRedirected).toBe(1);
-    expect(seen.bodies).toEqual([['default', 'people/alice-example']]);
+    expect(seen.lookups).toEqual([
+      ['default', 'alice'], ['default', 'people/alice-example'], ['default', 'people/alice-example'],
+    ]);
     expect((await state(engine)).filter(f => !f.expired).map(f => [f.slug, f.fact])).toEqual([['people/alice-example', 'Redirected claim']]);
   }), 60_000);
 
@@ -329,7 +327,6 @@ for (const backend of testBackends()) {
       expect(phase.details).toMatchObject({ reason: 'disabled', enable_hint: 'gbrain config set cycle.extract_facts.enabled true' });
       expect(phase.summary).toContain('cycle.extract_facts.enabled=false');
     }
-    expect(seen.bodies).toEqual([]);
     expect(seen.lookups).toEqual([]);
     expect(seen.discoveries).toEqual([]);
     expect(seen.statements.some(sql => /\b(facts|page_facts_reconcile|extract_run_rollups)\b/.test(sql))).toBe(false);
@@ -362,7 +359,6 @@ for (const backend of testBackends()) {
     expect(phase.status).not.toBe('skipped');
     expect(phase.details).toMatchObject({ phantoms_scanned: 1, pagesScanned: 0 });
     expect(phase.summary).toContain('phantom(s) scanned');
-    expect(seen.bodies).toEqual([]);
     expect(seen.lookups).toContainEqual(['default', 'ordinary']);
   }), 60_000);
 

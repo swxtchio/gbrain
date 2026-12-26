@@ -54,7 +54,7 @@ export const SHARED_SKILLS_SCHEMA_STATEMENTS: readonly string[] = [
 ];
 
 export const SHARED_SKILLS_DELIVERY_LEASE_SCHEMA_STATEMENTS: readonly string[] = [
-  `CREATE OR REPLACE FUNCTION gbrain_lease_shared_skill_delivery() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+  `CREATE OR REPLACE FUNCTION gbrain_lease_shared_skill_delivery() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
   DECLARE item text; found_revision shared_skill_revisions%ROWTYPE; brain text;
   BEGIN
     SELECT brain_id::text INTO brain FROM persistence_brain WHERE singleton=1;
@@ -72,7 +72,6 @@ export const SHARED_SKILLS_DELIVERY_LEASE_SCHEMA_STATEMENTS: readonly string[] =
     END LOOP;
     RETURN NEW;
   END $$`,
-  `DROP TRIGGER IF EXISTS shared_skill_delivery_lease ON shared_skill_delivery_batches`,
-  `CREATE TRIGGER shared_skill_delivery_lease AFTER INSERT OR UPDATE OF revisions ON shared_skill_delivery_batches
+  `CREATE OR REPLACE TRIGGER shared_skill_delivery_lease AFTER INSERT OR UPDATE OF revisions ON shared_skill_delivery_batches
     FOR EACH ROW EXECUTE FUNCTION gbrain_lease_shared_skill_delivery()`,
 ];

@@ -8,7 +8,9 @@
  * `WATCHDOG_SUSPECT_MARK` appended to its history (`stacktrace`, append-only,
  * so the mark outlives the worker and survives handler progress writes). A
  * marked job is claimed only by a worker with nothing in flight, and that
- * worker claims nothing else beside it (worker.ts), so the next trip is
+ * worker claims nothing else beside it (worker.ts); GST-2529: once it has waited
+ * the worker's `watchdogSuspectWaitMs`, a busy worker stops claiming until it
+ * drains, so a steady stream of other jobs cannot hold it back. The next trip is
  * attributable: a job that trips the watchdog while it ran alone is charged
  * (an attempt, dead at max attempts) and stays marked.
  *
@@ -21,6 +23,7 @@
 import type { BrainEngine } from '../engine.ts';
 import type { MinionQueue } from './queue.ts';
 import type { MinionJob } from './types.ts';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 
 /** The history entry that marks a job a watchdog drain or a dead worker could not clear: it runs alone from then on. */
 export const WATCHDOG_SUSPECT_MARK = 'rss_watchdog_suspect: an RSS watchdog drain or a worker kill could not be attributed to this job alone; it runs alone from now on';
@@ -32,7 +35,7 @@ export function appendSuspectMarkSql(param: string): string {
 }
 
 /** SQL true for a job carrying the mark ($n). */
-function markedJobSql(param: string): string {
+export function markedJobSql(param: string): string {
   return `(COALESCE(stacktrace, '[]'::jsonb) @> jsonb_build_array(${param}::text))`;
 }
 
@@ -43,6 +46,7 @@ export function unmarkedJobSql(param: string): string {
 
 /** A co-runner of a watchdog drain back to `waiting`, token-fenced, marked, no attempt burned. False when the claim moved on. */
 export async function releaseWatchdogClaim(engine: BrainEngine, id: number, lockToken: string, errorText: string): Promise<boolean> {
+  requireLegacyPart5Sql(engine, 'releaseWatchdogClaim');
   const rows = await engine.executeRaw<{ id: number }>(
     `UPDATE minion_jobs SET status = 'waiting', error_text = $3, stacktrace = ${appendSuspectMarkSql('$4')},
        started_at = NULL, timeout_at = NULL, lock_token = NULL, lock_until = NULL, updated_at = now()

@@ -5,10 +5,12 @@
  */
 import { readFileSync, statSync } from 'fs';
 import { join } from 'path';
-import { promptYesNo } from './confirm-prompt.ts';
+import { ASK_ABOVE_KEY, askAboveFor, askAboveUsd, askToSpend, type AskToSpendOpts } from './ask-above.ts';
 import type { BrainEngine } from './engine.ts';
+import { isInteractive } from './interaction.ts';
 import { collectSyncableFiles } from '../commands/import.ts';
-import { isSyncable } from './sync.ts';
+import { DEFAULT_METAFILE_PAGES_MODE, isSyncable, readMetafilePagesMode, type MetafilePagesMode } from './sync.ts';
+import { diskMetafileHeads, metafilePagePredicate } from './sync-metafile-pages.ts';
 // v0.42.42.0 (#2139): `buildDetachedWorkingTreeManifest` relocated to
 // `src/core/sync-delta.ts` (re-imported below) so the inline cost estimator
 // prices detached sources through the same code the executor imports them with.
@@ -148,7 +150,7 @@ function estimateDeltaTokens(localPath: string, relPaths: string[]): number {
  * cost paid a few seconds early — a tighter cap would frequently fall back to
  * local HEAD and underestimate the remote delta).
  */
-function resolveEstimateTarget(localPath: string): { target: string; detached: boolean } | null {
+function resolveEstimateTarget(localPath: string, noPull = false): { target: string; detached: boolean } | null {
   let head: string;
   try {
     head = git(localPath, ['rev-parse', 'HEAD']);
@@ -164,7 +166,9 @@ function resolveEstimateTarget(localPath: string): { target: string; detached: b
   } catch {
     branch = null;
   }
-  if (branch && branch !== 'HEAD' && hasOriginRemote(localPath)) {
+  // GBRA-133 2b.3: a --no-pull run syncs local HEAD and never fetches, so its estimate prices local HEAD and the gate
+  // spends no network round trip (a fetch can take the shared 30 s git budget on a slow or unreachable remote).
+  if (!noPull && branch && branch !== 'HEAD' && hasOriginRemote(localPath)) {
     try {
       // v0.42.42.0 (#2139): route through the SSRF-hardened fetch (same flags +
       // no-prompt env as pullRepo) — a cost preview / dry-run must NOT hit a
@@ -232,7 +236,7 @@ export function estimateInlineNewTokens(
     chunker_version: string | null;
   }>,
   currentChunkerVersion: string,
-  opts: { forceFullTree?: boolean; chunkerDriftWalks?: boolean } = {},
+  opts: { forceFullTree?: boolean; chunkerDriftWalks?: boolean; noPull?: boolean; metafilePages?: MetafilePagesMode } = {},
 ): InlineEstimate {
   let tokens = 0;
   let changedSources = 0;
@@ -285,7 +289,7 @@ export function estimateInlineNewTokens(
       continue;
     }
 
-    const resolved = resolveEstimateTarget(localPath);
+    const resolved = resolveEstimateTarget(localPath, opts.noPull === true);
     if (!resolved) {
       // HEAD unresolvable (not a git repo / gone) — can't compute a delta. CEILING.
       ceiling(localPath, strategy, 'git_unavailable');
@@ -316,7 +320,7 @@ export function estimateInlineNewTokens(
       ceiling(localPath, strategy, 'git_unavailable');
       continue;
     }
-    const syncOpts = { strategy };
+    const syncOpts = { strategy, metafilePage: metafilePagePredicate(opts.metafilePages ?? DEFAULT_METAFILE_PAGES_MODE, diskMetafileHeads(localPath)) };
     const changedPaths = unique([
       ...delta.manifest.added.filter(p => isSyncable(p, syncOpts)),
       ...delta.manifest.modified.filter(p => isSyncable(p, syncOpts)),
@@ -330,26 +334,6 @@ export function estimateInlineNewTokens(
   const estimateKind: EstimateKind =
     hadCeiling && hadDelta ? 'mixed' : hadCeiling ? 'ceiling' : hadDelta ? 'delta' : 'unchanged';
   return { tokens, changedSources, unchangedSources, estimateKind, ceilingReasons };
-}
-
-/**
- * Resolve the inline-path cost-gate floor in USD. Config key
- * `sync.cost_gate_min_usd` (DB plane), default $0.50. Below this estimate
- * the inline gate proceeds without blocking. Fail-open to the default on a
- * missing/invalid value or a config-read error (the gate must never crash
- * the sync). Accepts 0 (an operator can set the floor to $0 to make the
- * gate block on any nonzero inline cost).
- */
-async function resolveCostGateFloorUsd(engine: BrainEngine): Promise<number> {
-  try {
-    const raw = await engine.getConfig('sync.cost_gate_min_usd');
-    // v0.42.42.0 (#2139): `0` keeps meaning "block on any nonzero spend"
-    // (allowZero); `off`/`unlimited`/`none` → Infinity so the gate never
-    // blocks (`costUsd > Infinity` is always false).
-    return parseUsdLimit(raw, 0.5, { allowZero: true });
-  } catch {
-    return 0.5;
-  }
 }
 
 /**
@@ -407,12 +391,16 @@ interface CostGateContext {
   yesFlag: boolean;
   full: boolean;
   includeGitignored?: boolean;
+  /** The run will not pull: estimate against local HEAD without fetching. */
+  noPull?: boolean;
   /** Message prefix ('sync --all' | 'sync'). */
   label: string;
   /** Public queue capability resolved at the command boundary. */
   workerSurface: EmbedBackfillWorkerSurface;
   /** Submission policy; distinct from whether the runtime has a worker. */
   autoSubmitEnabled: boolean;
+  /** Default: the terminal. */
+  readLine?: AskToSpendOpts['readLine'];
 }
 
 /**
@@ -442,7 +430,7 @@ function manualDrainCommands(sources: CostGateSource[]): string[] {
  *   - deferred mode → FYI only, never blocks (backfill cap is the money gate).
  *   - inline + below floor → proceed quietly.
  *   - inline + spend.posture=tokenmax → informational, proceed inline.
- *   - inline + above floor + TTY → [y/N] prompt.
+ *   - inline + above floor + TTY → a question ([y/N], or yes and don't ask again).
  *   - inline + above floor + non-TTY/--json → AUTO-DEFER embeds to capped
  *     backfill jobs, exit 0 (NEVER exit 2 — the wedged-cron fix). Caller sets
  *     effectiveNoEmbed and enqueues the backfill.
@@ -467,13 +455,15 @@ export async function runInlineCostGate(
     // D9: signature is null when the gateway is unconfigured — fall back to
     // NULL-embedding-only staleness rather than filtering on a bogus stamp.
     const staleSig = currentEmbeddingSignature();
-    staleChars = await engine.sumStaleChunkChars(staleSig ? { signature: staleSig } : {});
+    // A sync of one source embeds that source's backlog at most; for several this is the whole brain's, an upper bound.
+    const only = sources.length === 1 ? sources[0]!.sourceId : undefined;
+    staleChars = await engine.sumStaleChunkChars({ ...(staleSig ? { signature: staleSig } : {}), ...(only ? { sourceId: only } : {}) });
   } catch {
     staleChars = 0;
   }
   const staleCostUsd = estimateCostFromChars(staleChars, currentEmbeddingPricePerMTok());
   const embeddingModelName = getEmbeddingModelName();
-  const floorUsd = await resolveCostGateFloorUsd(engine);
+  const floorUsd = await askAboveUsd(engine);
   const posture = await resolveSpendPosture(engine);
 
   if (mode === 'deferred') {
@@ -550,7 +540,9 @@ export async function runInlineCostGate(
   // ── Inline path ───────────────────────────────────────────────
   const inline = estimateInlineNewTokens(sources, chunkerStamp(), {
     forceFullTree: ctx.includeGitignored === true,
+    noPull: ctx.noPull === true,
     chunkerDriftWalks: full === true || !(await readManagedMode(engine).catch(() => false)),
+    metafilePages: await readMetafilePagesMode(engine),
   });
   // D7A: `--full` runs `performFullSync` → `runEmbedCore({stale:true})`, which
   // sweeps the pre-existing stale backlog INLINE on top of the delta. Price it.
@@ -603,13 +595,14 @@ export async function runInlineCostGate(
   }
 
   if (shouldBlockSync(costUsd, floorUsd, mode, posture)) {
-    const isTTY = Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
-    if (isTTY && !jsonOut) {
+    if (isInteractive() && !jsonOut) {
       // Interactive TTY: prompt [y/N].
       console.log(previewMsg + searchModeHint);
-      const answer = await promptYesNo('Proceed? [y/N] ');
-      if (!answer) {
-        console.log('Cancelled.');
+      const { stopAsking } = await askAboveFor(engine);
+      const answer = await askToSpend('Proceed?', { stopAsking, readLine: ctx.readLine });
+      if (answer !== 'yes') {
+        console.log(answer === 'no' ? 'Cancelled.'
+          : `Nobody answered, so nothing was synced. Pass --yes, or stop these questions with: gbrain config set ${ASK_ABOVE_KEY} off`);
         return { action: 'stop' };
       }
       return { action: 'proceed', autoDeferEmbeds: false };

@@ -31,7 +31,8 @@ import {
 import { tryAcquireDbLock, type DbLockHandle } from '../core/db-lock.ts';
 import { embedBackfillLockId, EMBED_BACKFILL_LOCK_TTL_MIN } from '../core/embed-backfill-lock.ts';
 import { PGVECTOR_HNSW_VECTOR_MAX_DIMS, hnswIndexExpected } from '../core/vector-index.ts';
-import { annIndexValidity, buildDeferredAnnIndexes, canonicalChunkAnnIndex, mergeDeferredAnnIndexes, parseDeferredAnnIndexes } from '../core/embedding-ann-build.ts';
+import { annIndexValidity, buildDeferredAnnIndexes, canonicalChunkAnnIndex, halfvecChunkAnnIndex, mergeDeferredAnnIndexes, parseDeferredAnnIndexes, type DeferredAnnIndex } from '../core/embedding-ann-build.ts';
+import { HALFVEC_CHUNK_INDEX_NAME, isPostgresEngineKind } from '../core/vector-index.ts';
 import { redactPgUrl } from '../core/url-redact.ts';
 import { runEmbedCore, type EmbedResult, type parsePaceArgs } from './embed.ts';
 import { parseMigrateEmbeddingsFlags } from '../core/embedding-migration-cli.ts';
@@ -75,8 +76,9 @@ Flags:
   --dry-run               Plan + cost estimate only; change nothing.
   --yes                   The user's approval (paid + destructive); without it a
                           non-interactive run changes nothing and exits 3.
-  --max-cost-usd <USD>    Total durable authorization; must cover the printed worst case (or the run
-                          refuses before any change). Requests settle to reported usage; raise to renew.
+  --max-cost-usd <USD>    Total durable authorization (default: the printed worst case you approve). It
+                          must cover that worst case, or the run refuses before any change. Requests
+                          settle to reported usage; raise to renew.
   --json                  Machine-readable envelope on stdout.
   --no-embed              Apply schema + config + invalidation, but skip the
                           re-embed pass. Inspect --status, then rerun this migration
@@ -119,7 +121,7 @@ function renderPlan(ctx: MigrationPlanContext): string {
   lines.push(`  From: ${plan.from_model} (${plan.from_dims}d${plan.column_dims !== null && plan.column_dims !== plan.from_dims ? `; column is actually ${plan.column_dims}d` : ''})`);
   lines.push(`  To:   ${plan.to_model} (${plan.to_dims}d)`);
   lines.push(`  Work: ${plan.chunks_to_embed} chunks to embed, ${plan.chunks_to_restamp} to restamp, ${plan.facts_to_embed ?? 0} active facts, ${plan.takes_to_embed ?? 0} active takes; ${plan.blocked_projection_pages ?? 0} projection-blocked pages.`);
-  lines.push('  Paid authorization: --max-cost-usd is a durable total cap; each attempt reserves its maximum input size and settles to reported usage; unknown prices refuse.');
+  lines.push('  Paid authorization: --max-cost-usd is a durable total cap (approving without it authorizes the worst case below); each attempt reserves its maximum input size and settles to reported usage; unknown prices refuse.');
   // DB-reality census: what pages say they were embedded with (env can lie
   // about From; the census cannot).
   if (plan.signature_census.length > 0) {
@@ -197,8 +199,9 @@ function renderPlan(ctx: MigrationPlanContext): string {
   if (plan.resuming) {
     lines.push('  Resuming: a prior migration to this target was interrupted; continuing it.');
   }
-  if (concurrentWriters.workers > 0 || concurrentWriters.embedJobs > 0) {
-    lines.push(`  WARNING: ${concurrentWriters.workers} live minion worker(s) and ${concurrentWriters.embedJobs} waiting/running`);
+  if (concurrentWriters.workers !== 0 || concurrentWriters.embedJobs > 0) {
+    const workerCount = concurrentWriters.workers === null ? 'an unknown number of (worker registry unreadable)' : String(concurrentWriters.workers);
+    lines.push(`  WARNING: ${workerCount} live minion worker(s) and ${concurrentWriters.embedJobs} waiting/running`);
     lines.push('          embed job(s) detected. Generic embed/cycle jobs do not take the migration');
     lines.push('          locks — stop the worker (or let the queue drain) first, or their writes');
     lines.push('          will be counted stale by the final census and re-embedded.');
@@ -347,8 +350,16 @@ export async function probeTargetReranker(
 export async function persistEmbeddingFileConfig(
   toModel: string,
   toDims: number,
+  engine?: BrainEngine,
 ): Promise<void> {
-  const { loadConfig, loadConfigFileOnly, saveConfig } = await import('../core/config.ts');
+  const { loadConfig, loadConfigFileOnly, loadConfigWithEngine, saveConfig } = await import('../core/config.ts');
+  // #7666: the gateway this process embeds with after apply must keep the
+  // DB-plane overlay (provider_base_urls.*, DB-plane credentials) the probe
+  // ran against; file/env still win per key, and nothing DB-sourced is saved.
+  const effective = async () => {
+    const fileEnv = loadConfig();
+    return engine && fileEnv ? await loadConfigWithEngine(engine, fileEnv) : fileEnv;
+  };
   const { configureGateway } = await import('../core/ai/gateway.ts');
   const { buildGatewayConfig } = await import('../core/ai/build-gateway-config.ts');
   // Round-2 #2: read the FILE plane, not env-merged loadConfig(). Persisting
@@ -367,7 +378,7 @@ export async function persistEmbeddingFileConfig(
     const envPinsTarget = envFullyPinsTarget(toModel, toDims);
     if (envPinsTarget) {
       serr('  [migrate] no ~/.gbrain/config.json — env-canonical mode: GBRAIN_EMBEDDING_* pins the target; keep it set for every gbrain process.');
-      const merged = loadConfig();
+      const merged = await effective();
       if (merged) configureGateway(buildGatewayConfig(merged));
       return;
     }
@@ -392,7 +403,7 @@ export async function persistEmbeddingFileConfig(
   // Reconfigure the in-process gateway from the MERGED view (env still wins
   // at runtime; when env is set it matches the target — the ≠ case was
   // refused before apply).
-  const merged = loadConfig();
+  const merged = await effective();
   configureGateway(buildGatewayConfig(merged ?? fileCfg));
 }
 
@@ -405,6 +416,8 @@ export async function persistEmbeddingFileConfig(
 
 export interface MigrationFlowOpts {
   maxCostUsd?: number;
+  /** The user said yes to this plan: without `maxCostUsd` a new migration may spend up to its worst case. */
+  approved?: boolean;
   to: string;
   dim?: number;
   ignoreEnvOverride?: boolean;
@@ -441,8 +454,8 @@ export interface MigrationPlanContext {
   rerankerPlan: RerankerPlan;
   /** Which brain/DB this run is actually pointed at (wrong-brain visibility). */
   identity: { engine: string; target: string };
-  /** Quiesce-lite: live embed writers that are NOT under the migration locks. */
-  concurrentWriters: { workers: number; embedJobs: number };
+  /** Quiesce-lite: live embed writers that are NOT under the migration locks; workers is null when the worker registry is unreadable. */
+  concurrentWriters: { workers: number | null; embedJobs: number };
   /** Non-default search_embedding_column, if configured (read-path caveat). */
   customSearchColumn: string | null;
 }
@@ -551,10 +564,12 @@ export async function planMigrationFlow(
   // Quiesce-lite census (round-1 C2 / round-2 #3): embed writers outside the
   // migration locks. Report, don't block — the completion census is the
   // correctness backstop; this is the operator's "stop the worker first" cue.
-  let concurrentWriters = { workers: 0, embedJobs: 0 };
+  let concurrentWriters: { workers: number | null; embedJobs: number } = { workers: 0, embedJobs: 0 };
   try {
     const { readWorkers } = await import('../core/minions/worker-registry.ts');
-    const workers = readWorkers().length;
+    // An unreadable registry is an unknown worker count (null), and must not also drop the embed-job count below.
+    let workers: number | null = null;
+    try { workers = readWorkers().length; } catch { /* registry unreadable: worker count unknown */ }
     const rows = await engine.executeRaw<{ n: number }>(
       `SELECT count(*)::int AS n FROM minion_jobs
         WHERE status IN ('waiting', 'running')
@@ -663,7 +678,7 @@ export async function executeMigrationFlow(
     }
 
     const lockedCensus = await engine.executeRaw<{ id: string; incarnation: string; archived: boolean }>('SELECT id,incarnation::text,archived FROM sources ORDER BY id');
-    if (JSON.stringify(lockedCensus.map(s => s.id)) !== JSON.stringify(sourceIds)) {
+    if (JSON.stringify(lockedCensus.map(s => s.id).sort()) !== JSON.stringify(sourceIds)) {
       return { status: 'apply_failed', reason: 'Source census changed while acquiring locks; no embedding work performed. Retry the scoped preview.' };
     }
     expectedSources = JSON.stringify(lockedCensus);
@@ -682,10 +697,11 @@ export async function executeMigrationFlow(
     await withMigrationLeaseTransaction(engine, assertOwned,
       tx => assertRetainedEmbeddingRebuildability(tx, plan.to_dims, plan.to_model, plan), { deadlockRetries: 3 });
     const rerankerModel = ctx.rerankerPlan.action.kind === 'switch' ? ctx.rerankerPlan.action.to : undefined;
+    const approvedUsd = opts.approved ? approvedWorstCaseUsd(ctx.plan) : undefined;
     let debit: Awaited<ReturnType<typeof authorizeMigrationBudget>>;
     try {
       debit = await authorizeMigrationBudget(engine, plan, opts.maxCostUsd, heldLocks, rerankerModel,
-        await planMigrationWorstCase(engine, plan, { rerankerModel }));
+        await planMigrationWorstCase(engine, plan, { rerankerModel }), approvedUsd);
     } catch (error) {
       if (error instanceof MigrationBudgetRefusal) return { status: 'refused_budget', refusal: error.details };
       throw error;
@@ -704,7 +720,7 @@ export async function executeMigrationFlow(
 
     const applied = await applyEmbeddingMigration(engine, plan, {
       ignoreEnvOverride: opts.ignoreEnvOverride,
-      persistConfig: (m, d) => persistEmbeddingFileConfig(m, d),
+      persistConfig: (m, d, tx) => persistEmbeddingFileConfig(m, d, tx),
       assertOwned,
     });
     if (applied.status === 'refused') return { status: 'refused_env', warning: applied.warning };
@@ -767,7 +783,7 @@ export async function executeMigrationFlow(
       if (!active) continue;
       await assertOwned();
       const facts = await embedStaleFacts(engine, { sourceId, yes: true,
-        maxCostUsd: opts.maxCostUsd ?? marker.state?.budget?.max_cost_usd ?? 0,
+        maxCostUsd: opts.maxCostUsd ?? marker.state?.budget?.max_cost_usd ?? approvedUsd ?? 0,
         migrationDrain: { signal: controller.signal, assertOwned } });
       embeddedFacts += facts.embedded;
       if (facts.failures) break;
@@ -869,10 +885,19 @@ export async function executeMigrationFlow(
  */
 async function buildMigrationAnnIndexes(engine: BrainEngine, targetDims: number, assertOwned: (tx?: BrainEngine) => Promise<void>): Promise<void> {
   const canonical = canonicalChunkAnnIndex();
-  const expected = hnswIndexExpected('vector', targetDims) && await annIndexValidity(engine, canonical.name) !== true ? [canonical] : [];
+  const canonicalValidity = await annIndexValidity(engine, canonical.name);
+  const isPg = isPostgresEngineKind(engine.kind);
+  const halfvecValidity = isPg ? await annIndexValidity(engine, HALFVEC_CHUNK_INDEX_NAME) : null;
+  const initialPending = parseDeferredAnnIndexes((await readMigrationState(engine)).state?.deferred_ann_indexes, DEFERRED_ANN_TABLES);
+  const halfvecOnly = isPg && canonicalValidity === null
+    && (initialPending.some(i => i.recipe === 'chunks_embedding_halfvec') || halfvecValidity !== null)
+    && !initialPending.some(i => i.name === canonical.name);
+  const expected: DeferredAnnIndex[] = [];
+  if (!halfvecOnly && hnswIndexExpected('vector', targetDims) && canonicalValidity !== true) expected.push(canonical);
+  if (isPg && halfvecValidity === false && hnswIndexExpected('halfvec', targetDims)) expected.push(halfvecChunkAnnIndex(targetDims));
   await buildDeferredAnnIndexes(engine, {
     targetDims,
-    readPending: async () => mergeDeferredAnnIndexes(parseDeferredAnnIndexes((await readMigrationState(engine)).state?.deferred_ann_indexes, DEFERRED_ANN_TABLES), expected),
+    readPending: async () => mergeDeferredAnnIndexes(expected, parseDeferredAnnIndexes((await readMigrationState(engine)).state?.deferred_ann_indexes, DEFERRED_ANN_TABLES)),
     writePending: pending => engine.transaction(async tx => {
       await assertOwned(tx);
       const raw = await tx.getConfig(MIGRATION_STATE_KEY);
@@ -889,13 +914,17 @@ export interface RunMigrateEmbeddingsOpts {
   exit?: (code: number) => never;
 }
 
+/** The total a yes to the printed plan authorizes, in whole cents; null when the embedding model has no price. */
+const approvedWorstCaseUsd = (plan: MigrationPlan) =>
+  plan.worst_case_authorization.usd === null ? null : ceilCents(plan.worst_case_authorization.usd);
+
 /**
  * Consent gate (A4): effects paid + destructive. `spend.posture=tokenmax`
  * covers only the paid part; the schema rebuild (existing vectors are
  * dropped, retrieval is degraded until the re-embed finishes) still needs
  * `--yes`. Spend stays bounded by the migration's own durable authorization
- * (`--max-cost-usd` must cover the printed worst case), so the consent cap is
- * not threaded into the run. No plan hash: the brain-wide target is fully
+ * (`--max-cost-usd`, or the printed worst case this approves), so the consent
+ * cap is not threaded into the run. No plan hash: the brain-wide target is fully
  * named by the argv, and a resume re-runs the same command. Resolves false
  * after a printed refusal.
  */
@@ -917,9 +946,10 @@ async function migrateConsent(engine: BrainEngine, args: string[], flags: Return
     why: `Re-embeds ${plan.chunks_to_embed} chunk(s), ${plan.facts_to_embed ?? 0} fact(s) and ${plan.takes_to_embed ?? 0} take(s) with ${flags.to} (${priceNote}) so search runs in the new model's vector space; pages and facts are kept.`,
     risk: 'Rebuilds the embedding column in place: existing vectors are dropped and vector search is degraded until the re-embed finishes '
       + `(a killed run resumes with the same command; status: ${EMBEDDING_MIGRATION_RECOVERY.status_command}). `
-      + `Spends up to the --max-cost-usd authorization${worstCase !== null ? ` (worst case $${worstCase.toFixed(2)})` : ''} with the target provider.`,
+      + `Spends up to ${flags.maxCostUsd !== undefined ? `the --max-cost-usd authorization${worstCase !== null ? ` (worst case $${ceilCents(worstCase).toFixed(2)})` : ''}`
+        : worstCase !== null ? `the worst case, $${ceilCents(worstCase).toFixed(2)},` : 'an amount that has no price yet, so it refuses until priced,'} with the target provider.`,
     user_message: `Switch your brain's embeddings to ${flags.to}? It re-embeds ${plan.chunks_to_embed} chunk(s) for ${priceNote}`
-      + `${worstCase !== null ? ` (at most $${worstCase.toFixed(2)})` : ''}; search is degraded until it finishes. Your pages and facts are kept.`,
+      + `${worstCase !== null ? ` (at most $${ceilCents(worstCase).toFixed(2)})` : ''}; search is degraded until it finishes. Your pages and facts are kept.`,
     argv: ['gbrain', 'migrate', 'embeddings', ...args.filter(a => a !== '--yes')],
     preview_argv: ['gbrain', 'migrate', 'embeddings', ...args.filter(a => a !== '--yes' && a !== '--json'), '--dry-run', '--json'],
     est_usd: plan.price_known ? plan.est_cost_usd : null,
@@ -1109,7 +1139,7 @@ export async function runMigrateEmbeddings(
     retarget: flags.retarget,
     ...(flags.reranker !== undefined && { reranker: flags.reranker }),
     noEmbed: flags.noEmbed,
-    maxCostUsd: flags.maxCostUsd,
+    maxCostUsd: flags.maxCostUsd, approved: true,
     quiet: flags.json,
     ...(flags.batchSize !== undefined && { batchSize: flags.batchSize }),
     ...(flags.pace && { pace: flags.pace }),

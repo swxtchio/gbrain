@@ -41,6 +41,7 @@ function buildMockEngine(state: Partial<MockEngineState>): { engine: BrainEngine
     kind: 'pglite',
     async executeRaw<T>(sql: string, params?: unknown[]): Promise<T[]> {
       sqls.push({ sql, params: params ?? [] });
+      if (sql.includes('FROM persistence_brain')) return [{ enabled: false } as unknown as T]; // #6482: the strict mode reader needs one well-formed unmanaged row
       // SELECT distinct take_id
       if (sql.includes('SELECT DISTINCT take_id FROM take_grade_cache')) {
         return (state.targetTakeIds ?? []).map(id => ({ take_id: id })) as unknown as T[];
@@ -81,6 +82,9 @@ function buildMockEngine(state: Partial<MockEngineState>): { engine: BrainEngine
     },
     // The take un-resolution runs in a maintenance transaction; the mock is its own transaction engine.
     async transaction<T>(fn: (tx: BrainEngine) => Promise<T>): Promise<T> { return fn(engine); },
+    // The maintenance attribution reads and sets transaction settings through typed methods; nothing is set yet.
+    async readTransactionSettings(names: readonly string[]) { return names.map(() => null); },
+    async applyTransactionSettings() {},
   } as unknown as BrainEngine;
   return { engine, sqls };
 }

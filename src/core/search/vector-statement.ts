@@ -31,8 +31,10 @@
  * nearest `innerLimit` eligible ones: the same set the joined statement
  * selects whenever that many survive. Callers run it with sorting disabled so
  * the HNSW scan is the only ordered path, accept it when its window is full,
- * and otherwise run the joined statement as before, whose plans stay with the
- * planner for selective filters. A type or date filter skips the walk: it is
+ * widen it when a full window's pages fall short of the limit
+ * (searchIndexWalk), and otherwise run the joined statement as before, whose plans stay with the
+ * planner for selective filters, with materialization off
+ * (JOINED_STATEMENT_SETTINGS). A type or date filter skips the walk: it is
  * an explicit narrowing that usually leaves the window short, so the walk
  * would only add its cost. So does a source scope whose share of pages
  * (`pages.source_id` planner statistics, `scope.share`) is below
@@ -58,9 +60,11 @@
  * ran out of eligible chunks).
  */
 import type { SearchOpts } from '../types.ts';
-import { hnswIndexExpected } from '../vector-index.ts';
+import { PGVECTOR_HNSW_HALFVEC_MAX_DIMS, hnswIndexExpected } from '../vector-index.ts';
+import type { HalfvecStage1Plan } from './vector-halfvec-index.ts';
 import { unverifiedExtractionFragment } from '../extraction-review.ts';
 import { buildVectorCastFragment, normalizeEngineColumn } from './embedding-column.ts';
+import { frontmatterWhereClauses } from './frontmatter-where.ts';
 import { resolveBoostMap, resolveHardExcludes } from './source-boost.ts';
 import { buildBestPerPagePoolCte, buildHardExcludeClause, buildSourceFactorCase, buildVisibilityClause } from './sql-ranking.ts';
 import { chunkGenerationProbe } from './safe-chunks.ts';
@@ -81,6 +85,10 @@ export interface VectorSearchStatementInput {
   scope?: VectorScope;
   /** chunkManifestReads; unset reads the manifest. */
   chunkManifest?: boolean;
+  /** Estimated chunks in the whole brain (`brainChunkEstimateLoader`); read only for a date-bounded search. */
+  brainChunks?: number;
+  /** Postgres halfvec Stage-1 candidate plan (HALFVEC-289839 / AUTOPLAN-290144). Default undefined (canonical fp32). */
+  halfvecStage1?: HalfvecStage1Plan;
 }
 
 export interface VectorSearchStatement {
@@ -102,6 +110,10 @@ export interface VectorSearchStatement {
   indexWalkOverfetch: number;
   /** Exact scan over a small source scope's chunks (relaxed variant), same parameters as `sql`; runs after the walk when both exist. */
   scopeScanSql?: string;
+  /** The joined statement's ANN attempts run with JOINED_STATEMENT_SETTINGS although it backs no walk (DATE_FILTER_MATERIAL_OFF_MIN_CHUNKS). */
+  dateFilterMaterialOff: boolean;
+  /** True when ANN search walks the Postgres halfvec expression HNSW index directly (Stage-1 halfvec cosine scores ~1e-3). */
+  halfvecActive?: boolean;
 }
 
 /**
@@ -110,7 +122,14 @@ export interface VectorSearchStatement {
  * of the probe (a segmented page has no body string).
  */
 export const INDEX_WALK_PAGE_COLUMNS = ['id', 'slug', 'source_id', 'title', 'type', 'frontmatter', 'deleted_at', 'updated_at', 'effective_date',
-  'effective_date_source', 'trust_tier', 'body_generation', 'chunker_version', 'knowledge_revision', 'text_projection_revision'] as const;
+  'effective_date_source', 'trust_tier', 'body_generation', 'chunker_version', 'knowledge_revision', 'text_projection_revision', 'page_readers', 'folder_rule_ids'] as const;
+
+/**
+ * The chunk columns the index walk reads for the surviving <= innerLimit hits,
+ * probed by key after page/source/visibility filtering. Named, never `*`:
+ * vectors and tsvectors stay out of the probe, and rejected rows never touch it.
+ */
+export const INDEX_WALK_CHUNK_COLUMNS = ['id', 'chunk_index', 'chunk_text', 'chunk_source', 'embedded_text_hash'] as const;
 
 /** Raw rows the index walk orders per window slot, so page filters can drop some and still fill the window. */
 export const INDEX_WALK_OVERFETCH = 2;
@@ -120,6 +139,86 @@ export const INDEX_WALK_OVERFETCH = 2;
  * HNSW scan is the only path that delivers `ann` in distance order.
  */
 export const INDEX_WALK_SETTINGS: Readonly<Record<string, string>> = { enable_sort: 'off' };
+
+/**
+ * Session settings for the ANN attempts of a joined statement (`sql`) that
+ * backs an index walk, run when the walk times out or comes back short. The
+ * private-page rule's correlated subplans price each page lookup high and its
+ * row estimate low, so under the HNSW scan the planner preferred to filter
+ * every page once, materialize the survivors and rescan them for each
+ * candidate chunk, a join on `p.id = cc.page_id` run as a filter: about
+ * 12.7M comparisons and 3 GB of temp reads (the materialized pages pass
+ * work_mem) for a 250-row window over 51k pages, 2.2 s warm and 3-4 s under
+ * load. With materialization off, the same HNSW scan drives the same filters
+ * through a `pages_pkey` probe per candidate (10 ms). Materialize nodes
+ * Postgres needs for correctness stay. Statements without a walk (a type or
+ * date filter, a small source scope) keep their plans: there the planner may
+ * prefer an exact scope-first scan once the materialized join is ruled out,
+ * which orders a different, exact window.
+ */
+export const JOINED_STATEMENT_SETTINGS: Readonly<Record<string, string>> = { enable_material: 'off' };
+
+/**
+ * GST-4006 / #9817 (gbrain-evals#671): a relaxed joined statement with a date
+ * bound, alone or with a type filter, also runs its ANN attempts with
+ * JOINED_STATEMENT_SETTINGS once the brain holds this many chunks
+ * (`content_chunks` reltuples). On 1,490 Postgres 15-18 cells and 252 more on a
+ * fresh corpus none of the flipped cells lost recall or slowed down, and many
+ * got several times faster: on 1% date filters at limit 20 the materialized
+ * plan walked the HNSW index and returned 60-87% of the true top 20, and with
+ * materialization off the planner scored the filtered chunks exactly. Below
+ * this size, and for frontmatter filters, turning it off slowed 75k-chunk
+ * searches 2.3x warm and 5.9x cold, so they keep the planner's plan, as do the
+ * shapes the evaluation did not measure (caller slug or prefix exclusions, language, symbol
+ * kind, compiled-truth detail, and a source scope that is narrow or whose share
+ * is not known yet). Only
+ * materialization moves: HNSW_ORDERED_POOL_SETTINGS and the pool's exact
+ * fallback routing still follow the index walk alone.
+ */
+export const DATE_FILTER_MATERIAL_OFF_MIN_CHUNKS = 375_000;
+
+/** The statement bound on the estimate's background refresh (`brainChunkEstimateLoader`). */
+export const BRAIN_CHUNK_ESTIMATE_TIMEOUT_MS = 2_000;
+
+/** `content_chunks` planner row estimate; -1 before the first ANALYZE. A catalog read, never a count. */
+export const BRAIN_CHUNK_ESTIMATE_SQL = `SELECT reltuples::float8 AS chunks FROM pg_class WHERE oid = 'content_chunks'::regclass`;
+
+/**
+ * The engines' brain-wide chunk estimate. A search never waits for it: it gets the last completed value (undefined
+ * until the first read lands, which keeps the planner's plan), and a stale value starts BRAIN_CHUNK_ESTIMATE_SQL in the
+ * background through the caller's `refresh`, at most once a minute; a failed read keeps the last value. A caller with no
+ * `refresh` (a search inside a transaction, whose connection a failed read would abort) only reads the cache.
+ */
+export function brainChunkEstimateLoader(): (refresh?: () => Promise<Array<{ chunks: unknown }>>) => number | undefined {
+  let last: number | undefined, at = -Infinity, reading = false;
+  return refresh => {
+    if (refresh && !reading && performance.now() - at > 60_000) {
+      reading = true;
+      void refresh().then(rows => Number(rows[0]?.chunks ?? -1), () => last)
+        .then(value => { last = value; }).finally(() => { at = performance.now(); reading = false; });
+    }
+    return last;
+  };
+}
+
+/**
+ * Postgres adds these to the same pooled attempts (#10500): with sorting off
+ * the HNSW scan orders the candidates, as it does for the walk. A page filter
+ * the planner cannot see through, such as a row-security policy
+ * `page_id = ANY (ARRAY(SELECT p.id FROM pages p))` (priced at the default
+ * array length of 10), or one it undercounts, made a scan of
+ * `idx_chunks_page` and a sort over every visible chunk look cheap: 9 to 12 s
+ * per attempt at about 51k visible chunks, past the 8 s pool deadline, so the
+ * vector arm came back empty. A window the HNSW scan leaves short cannot fill
+ * by widening (`hnsw.max_scan_tuples` bounds it), so the pool goes straight
+ * to the exact fallback, which keeps its sort. PGLite keeps the planner's
+ * choice: it has no exact fallback, so a sorted window is its only complete
+ * answer, and no deadline or row security. Statements without a walk (a type
+ * or date filter, a scope under INDEX_WALK_MIN_SCOPE_SHARE) keep the planner's
+ * choice too: their filters are selective, where a sorted exact window is the
+ * cheap plan.
+ */
+export const HNSW_ORDERED_POOL_SETTINGS: Readonly<Record<string, string>> = { enable_sort: 'off' };
 
 /** Source scopes holding a smaller share of pages skip the index walk. */
 export const INDEX_WALK_MIN_SCOPE_SHARE = 0.04;
@@ -190,13 +289,23 @@ export const SCOPE_CHUNKS_SQL = `WITH scope_pages AS MATERIALIZED (
   SELECT (SELECT pages FROM total) AS pages, (SELECT count(*)::int FROM sample) AS sampled,
     (SELECT count(*)::int FROM content_chunks WHERE page_id = ANY(ARRAY(SELECT id FROM sample))) AS sample_chunks`;
 
+/** SCOPE_CHUNKS_SQL plus the live pages the connection sees (`all_pages`), counted only when `pg_stats` has no share for the scope. */
+export const SCOPE_CHUNKS_TOTAL_SQL = `${SCOPE_CHUNKS_SQL},
+    (SELECT count(*)::int FROM pages WHERE deleted_at IS NULL) AS all_pages`;
+
 export interface ScopeChunkCount {
   pages: number;
   sampled: number;
   sample_chunks: number;
+  /** SCOPE_CHUNKS_TOTAL_SQL only: live pages the connection sees, the share's denominator when `pg_stats` has no row for it. */
+  all_pages?: number;
 }
 
-/** Share of pages the source scope holds, or undefined without a scope or statistics. */
+/**
+ * Share of pages the source scope holds, or undefined without a scope or statistics. The float4
+ * `most_common_freqs` of a scope covering every source sum to 0.99999997, which widened the walk by
+ * half (#6728), so the sum is rounded to SCOPE_SHARE_PRECISION and capped at 1.
+ */
 export function sourceScopeShare(stats: PageSourceStats | undefined, opts?: SearchOpts): number | undefined {
   const scope = scopeSourceIds(opts);
   if (!scope || !stats) return undefined;
@@ -204,8 +313,11 @@ export function sourceScopeShare(stats: PageSourceStats | undefined, opts?: Sear
   const freqs = (stats.freqs ?? []).map(Number);
   const distinct = Number(stats.n_distinct) < 0 ? -Number(stats.n_distinct) * Number(stats.reltuples) : Number(stats.n_distinct);
   const unlisted = Math.max(0, 1 - Number(stats.null_frac) - freqs.reduce((sum, freq) => sum + freq, 0)) / Math.max(1, distinct - sources.length);
-  return scope.reduce((sum, id) => sum + (sources.includes(id) ? freqs[sources.indexOf(id)]! : unlisted), 0);
+  const share = scope.reduce((sum, id) => sum + (sources.includes(id) ? freqs[sources.indexOf(id)]! : unlisted), 0);
+  return Math.min(1, Math.round(share * SCOPE_SHARE_PRECISION) / SCOPE_SHARE_PRECISION);
 }
+
+const SCOPE_SHARE_PRECISION = 1e6;
 
 function scopeSourceIds(opts?: SearchOpts): string[] | undefined {
   const scope = opts?.sourceIds?.length ? opts.sourceIds : opts?.sourceId ? [opts.sourceId] : undefined;
@@ -214,11 +326,21 @@ function scopeSourceIds(opts?: SearchOpts): string[] | undefined {
 
 /**
  * Share of pages and estimated chunks the source scope holds, or undefined
- * without a scope or statistics. A SCOPE_CHUNKS_SQL count, when given and
- * sampled, replaces the share-of-reltuples chunk estimate.
+ * without a scope, or without both statistics and a count. A SCOPE_CHUNKS_SQL
+ * count, when given and sampled, replaces the share-of-reltuples chunk
+ * estimate, and without statistics SCOPE_CHUNKS_TOTAL_SQL's page counts give
+ * the share: `pg_stats` hides `pages.source_id` from a role that reads
+ * through row-level security (#10500), and has no row before the first
+ * ANALYZE. Both counts are the pages the counting connection sees, as the
+ * statistics count every page. A count that sees no scope page (a policy bound
+ * per request, `app.scopes`, that the count's connection does not carry)
+ * gives no share.
  */
 export function sourceScope(stats: PageSourceStats | undefined, opts?: SearchOpts, counted?: ScopeChunkCount): VectorScope | undefined {
-  const share = sourceScopeShare(stats, opts);
+  const allPages = Number(counted?.all_pages ?? 0);
+  const pages = Number(counted?.pages ?? 0);
+  const share = sourceScopeShare(stats, opts)
+    ?? (scopeSourceIds(opts) && pages > 0 && allPages > 0 ? Math.min(1, Math.round((pages / allPages) * SCOPE_SHARE_PRECISION) / SCOPE_SHARE_PRECISION) : undefined);
   if (share === undefined) return undefined;
   const sampled = Number(counted?.sampled ?? 0);
   if (sampled > 0) return { share, chunks: Math.round((Number(counted!.pages) * Number(counted!.sample_chunks)) / sampled) };
@@ -233,7 +355,8 @@ export function sourceScope(stats: PageSourceStats | undefined, opts?: SearchOpt
  * a path) SCOPE_CHUNKS_SQL through `count`, refreshed at most once a minute
  * per scope. The count never blocks a search: until a scope's first count
  * lands, and while a refresh runs, the search routes on the last count or the
- * share estimate. (`count` runs on the engine's own pool, so a search inside
+ * share estimate. Without statistics every scope is counted with
+ * SCOPE_CHUNKS_TOTAL_SQL, whose page totals give the share once it lands. (`count` runs on the engine's own pool, so a search inside
  * a caller's transaction on a one-connection pool would otherwise wait on
  * itself.) The estimate only picks the walk, the scope scan or the joined
  * statement, each of which falls back to the joined statement when it comes
@@ -242,7 +365,7 @@ export function sourceScope(stats: PageSourceStats | undefined, opts?: SearchOpt
  */
 export function vectorScopeLoader(
   load: () => Promise<PageSourceStats[]>,
-  count?: (sourceIds: string[]) => Promise<ScopeChunkCount[]>,
+  count?: (sourceIds: string[], total: boolean) => Promise<ScopeChunkCount[]>,
 ): (opts?: SearchOpts) => Promise<VectorScope | undefined> {
   let cached: { at: number; stats: Promise<PageSourceStats | undefined> } | undefined;
   const counts = new Map<string, { at: number; value?: ScopeChunkCount }>();
@@ -252,13 +375,13 @@ export function vectorScopeLoader(
     if (!cached || performance.now() - cached.at > 60_000) cached = { at: performance.now(), stats: load().then(rows => rows[0], () => undefined) };
     const stats = await cached.stats;
     const share = sourceScopeShare(stats, opts);
-    if (!count || share === undefined || share >= SCOPE_SCAN_MAX_SHARE) return sourceScope(stats, opts);
+    if (!count || (share !== undefined && share >= SCOPE_SCAN_MAX_SHARE)) return sourceScope(stats, opts);
     const key = [...ids].sort().join('\u0000');
     const entry = counts.get(key);
     if (!entry || performance.now() - entry.at > 60_000) {
       const next: { at: number; value?: ScopeChunkCount } = { at: performance.now(), value: entry?.value };
       counts.set(key, next);
-      count(ids).then(rows => { if (rows[0]) next.value = rows[0]; }, () => { /* keep the last count or the share estimate */ });
+      count(ids, share === undefined).then(rows => { if (rows[0]) next.value = rows[0]; }, () => { /* keep the last count or the share estimate */ });
     }
     return sourceScope(stats, opts, counts.get(key)!.value);
   };
@@ -279,10 +402,81 @@ export function vectorStatementForms(build: (chunkManifest: boolean) => VectorSe
   };
 }
 
+function buildHalfvecJoinedCandidates(p: {
+  candidateColumns: string; hashCurrent: string; relax: boolean; hvDistance: string;
+  candidateFrom: string; innerLimitParam: string;
+}): string {
+  return `
+      WITH hnsw_candidates AS (
+        SELECT
+          ${p.candidateColumns}${p.relax ? `
+          ${p.hashCurrent} AS hash_current,` : ''}
+          1 - (${p.hvDistance}) AS raw_score
+        ${p.candidateFrom}
+        ORDER BY ${p.hvDistance}
+        LIMIT ${p.innerLimitParam}
+      ),`;
+}
+
+function buildHalfvecIndexWalkCandidates(p: {
+  col: string; hvDistance: string; modalityFilter: string; chunkFilters: string[];
+  relaxedGeneration: string; innerLimitParam: string; overfetch: number; pageFilters: string[];
+  hardExcludeClause: string; walkVisibilityClause: string; candidateColumns: string; hashCurrent: string;
+}): string {
+  const hvDistanceOnC = p.hvDistance.replaceAll('cc.', 'c.');
+  return `
+      -- chunk-visibility-ok: walk_hits enforces p.walkVisibilityClause (buildVisibilityClause with chunkAlias 'ann') before any row exits
+      WITH ann AS NOT MATERIALIZED (
+        SELECT cc.id, cc.page_id, cc.body_generation
+        FROM content_chunks cc
+        WHERE cc.${p.col} IS NOT NULL ${p.modalityFilter}
+          ${p.chunkFilters.join('\n          ')}
+          ${p.relaxedGeneration}
+        ORDER BY ${p.hvDistance}
+        LIMIT ${p.innerLimitParam}::int * ${p.overfetch}
+      ),
+      walk_hits AS NOT MATERIALIZED (
+        SELECT ann.id AS walk_chunk_id, p.*
+        FROM ann
+        CROSS JOIN LATERAL (SELECT ${INDEX_WALK_PAGE_COLUMNS.map(c => `pg.${c}`).join(', ')} FROM pages pg WHERE pg.id = ann.page_id OFFSET 0) p
+        CROSS JOIN LATERAL (SELECT src.archived FROM sources src WHERE src.id = p.source_id OFFSET 0) s
+        WHERE true
+          ${p.pageFilters.join('\n          ')}
+          ${p.hardExcludeClause}
+          ${p.walkVisibilityClause}
+        LIMIT ${p.innerLimitParam}::int
+      ),
+      hnsw_candidates AS (
+        SELECT
+          ${p.candidateColumns}
+          ${p.hashCurrent} AS hash_current,
+          cc.hv_score AS raw_score
+        FROM walk_hits p
+        -- chunk-visibility-ok: p comes from walk_hits after p.walkVisibilityClause; PK probe reads surviving chunk columns only (zero TOAST detoasts on rejected ann rows)
+        CROSS JOIN LATERAL (
+          SELECT ${INDEX_WALK_CHUNK_COLUMNS.map(c => `c.${c}`).join(', ')},
+            1 - (${hvDistanceOnC}) AS hv_score
+          FROM content_chunks c
+          WHERE c.id = p.walk_chunk_id
+          OFFSET 0
+        ) cc
+      ),`;
+}
+
 export function buildVectorSearchStatement(input: VectorSearchStatementInput): VectorSearchStatement {
   const { dialect, limit, offset, opts } = input;
   const resolvedCol = normalizeEngineColumn(opts?.embeddingColumn);
-  const indexed = hnswIndexExpected(resolvedCol.type, resolvedCol.dimensions);
+  const hv = dialect === 'postgres'
+    && resolvedCol.name === 'embedding'
+    && resolvedCol.type === 'vector'
+    && input.halfvecStage1
+    && Number.isInteger(input.halfvecStage1.dims)
+    && input.halfvecStage1.dims >= 1
+    && input.halfvecStage1.dims <= PGVECTOR_HNSW_HALFVEC_MAX_DIMS
+    && input.embedding.length === input.halfvecStage1.dims
+    ? { dims: input.halfvecStage1.dims }
+    : undefined;
+  const indexed = Boolean(hv) || hnswIndexExpected(resolvedCol.type, resolvedCol.dimensions);
   // innerLimit scales with offset to preserve the pagination contract.
   const innerLimit = offset + Math.max(limit * 5, 100);
   // issue #160: the guard predicate is projected as `unverified_stub` so
@@ -297,6 +491,7 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
   if (opts?.type) filters.push(`AND p.type = ${bind(opts.type)}`);
   // v0.33: multi-type filter for whoknows, AND-applied with `type`.
   if (opts?.types && opts.types.length > 0) filters.push(`AND p.type = ANY(${bind(opts.types)}::text[])`);
+  filters.push(...frontmatterWhereClauses('p', opts?.where, bind));
   if (opts?.exclude_slugs?.length) filters.push(`AND p.slug != ALL(${bind(opts.exclude_slugs)}::text[])`);
   if (opts?.language) filters.push(`AND cc.language = ${bind(opts.language)}`);
   if (opts?.symbolKind) filters.push(`AND cc.symbol_type = ${bind(opts.symbolKind)}`);
@@ -326,10 +521,14 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
   // the caller narrowing the search; the walk would usually come back short,
   // so those keep the joined statement alone.
   const share = input.scope?.share, chunks = input.scope?.chunks;
-  const narrowed = !!(opts?.type || opts?.types?.length || opts?.afterDate || opts?.beforeDate)
+  const narrowed = !!(opts?.type || opts?.types?.length || opts?.where || opts?.afterDate || opts?.beforeDate)
     || (share !== undefined && share < INDEX_WALK_MIN_SCOPE_SHARE);
   const scopeScan = relaxed && share !== undefined && share < SCOPE_SCAN_MAX_SHARE && chunks !== undefined && chunks <= SCOPE_SCAN_MAX_CHUNKS;
   const walk = relaxed && !narrowed && !(scopeScan && chunks! <= SCOPE_SCAN_FIRST_MAX_CHUNKS);
+  const dateFilterMaterialOff = relaxed && !!(opts?.afterDate || opts?.beforeDate)
+    && !(opts?.where || opts?.exclude_slugs?.length || opts?.exclude_slug_prefixes?.length || opts?.language || opts?.symbolKind || opts?.detail === 'low')
+    && (opts?.sourceIds?.length || opts?.sourceId ? share !== undefined && share >= INDEX_WALK_MIN_SCOPE_SHARE : true)
+    && (input.brainChunks ?? -1) >= DATE_FILTER_MATERIAL_OFF_MIN_CHUNKS;
   const overfetch = indexWalkOverfetch(share);
   const preMigration = modelParam ? `(${modelParam}::text IS NULL AND NOT EXISTS(SELECT 1 FROM config WHERE key='embedding_migration.state'))` : '';
   const hashCurrent = `(cc.embedded_text_hash=md5(cc.chunk_text) OR cc.embedded_text_hash IS NULL)`;
@@ -349,6 +548,7 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
     : resolvedCol.name === 'embedding_multimodal' ? '' : `AND cc.modality = 'text'`;
   // v0.26.5: visibility in the inner CTE so hidden rows never take candidate slots.
   const visibilityClause = buildVisibilityClause('p', 's', { ...opts, chunkAlias: 'cc' });
+  const walkVisibilityClause = buildVisibilityClause('p', 's', { ...opts, chunkAlias: 'ann' });
   const pageVisibilityClause = buildVisibilityClause('p', 's', opts);
   const candidateFrom = (generation: string) => `FROM content_chunks cc
         JOIN pages p ON p.id = cc.page_id
@@ -369,8 +569,13 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
           cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source,
           (${unverifiedExtractionFragment('p')}) AS unverified_stub,`;
 
+  const hvDistance = hv ? `(cc.${col}::halfvec(${hv.dims})) <=> $1::text::halfvec(${hv.dims})` : null;
+
   const joinedCandidates = (exact: boolean) => {
     const relax = relaxed && !exact;
+    if (hv && !exact && hvDistance) {
+      return buildHalfvecJoinedCandidates({ candidateColumns, hashCurrent, relax, hvDistance, candidateFrom: candidateFrom(relax ? relaxedGeneration : guardedGeneration), innerLimitParam });
+    }
     return `
       WITH hnsw_candidates AS (
         SELECT
@@ -383,9 +588,11 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
       ),`;
   };
 
-  const indexWalkCandidates = `
-      WITH ann AS MATERIALIZED (
-        SELECT cc.id, cc.${col} <=> ${castSql} AS distance
+  const indexWalkCandidates = hv && hvDistance
+    ? buildHalfvecIndexWalkCandidates({ col, hvDistance, modalityFilter, chunkFilters, relaxedGeneration, innerLimitParam, overfetch, pageFilters, hardExcludeClause, walkVisibilityClause, candidateColumns, hashCurrent })
+    : `
+      WITH ann AS NOT MATERIALIZED (
+        SELECT cc.id, cc.page_id, cc.body_generation, cc.${col} <=> ${castSql} AS distance
         FROM content_chunks cc
         WHERE cc.${col} IS NOT NULL ${modalityFilter}
           ${chunkFilters.join('\n          ')}
@@ -393,26 +600,32 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
         ORDER BY cc.${col} <=> ${castSql}
         LIMIT ${innerLimitParam}::int * ${overfetch}
       ),
-      hnsw_candidates AS (
+      walk_hits AS NOT MATERIALIZED (
         SELECT
-          ${candidateColumns}
-          ${hashCurrent} AS hash_current,
-          1 - ann.distance AS raw_score
+          ann.id AS walk_chunk_id,
+          ann.distance AS walk_distance,
+          p.*
         FROM ann
-        -- Key probes behind OFFSET 0 fences: one chunk and one page lookup per
-        -- ANN row, so the plan is bounded by the window whatever the scope
-        -- size or page-filter estimate. A plain join let the planner
-        -- materialize the whole scope's chunk-page join under the ANN loop
-        -- and rescan it per row, spilling past work_mem on large scopes (#6728).
-        CROSS JOIN LATERAL (SELECT * FROM content_chunks c WHERE c.id = ann.id OFFSET 0) cc
-        CROSS JOIN LATERAL (SELECT ${INDEX_WALK_PAGE_COLUMNS.map(c => `pg.${c}`).join(', ')} FROM pages pg WHERE pg.id = cc.page_id OFFSET 0) p
+        -- Key probes behind OFFSET 0 fences: one page and source lookup per
+        -- streamed ANN row, then sort surviving (distance, id) hits to
+        -- innerLimit so relaxed_order and equal-distance ties keep exact
+        -- window cut order before probing content_chunks (#6728, GST-7032).
+        CROSS JOIN LATERAL (SELECT ${INDEX_WALK_PAGE_COLUMNS.map(c => `pg.${c}`).join(', ')} FROM pages pg WHERE pg.id = ann.page_id OFFSET 0) p
         CROSS JOIN LATERAL (SELECT src.archived FROM sources src WHERE src.id = p.source_id OFFSET 0) s
         WHERE true
           ${pageFilters.join('\n          ')}
           ${hardExcludeClause}
-          ${visibilityClause}
+          ${walkVisibilityClause}
         ORDER BY ann.distance, ann.id
         LIMIT ${innerLimitParam}::int
+      ),
+      hnsw_candidates AS (
+        SELECT
+          ${candidateColumns}
+          ${hashCurrent} AS hash_current,
+          1 - p.walk_distance AS raw_score
+        FROM walk_hits p
+        CROSS JOIN LATERAL (SELECT ${INDEX_WALK_CHUNK_COLUMNS.map(c => `c.${c}`).join(', ')} FROM content_chunks c WHERE c.id = p.walk_chunk_id OFFSET 0) cc
       ),`;
 
   const scopeScanCandidates = `
@@ -491,6 +704,8 @@ export function buildVectorSearchStatement(input: VectorSearchStatementInput): V
     indexed,
     relaxed,
     indexWalkOverfetch: overfetch,
+    dateFilterMaterialOff,
+    ...(hv ? { halfvecActive: true } : {}),
     ...(walk ? { indexWalkSql: statement(indexWalkCandidates, true) } : {}),
     ...(scopeScan ? { scopeScanSql: statement(scopeScanCandidates, true) } : {}),
   };

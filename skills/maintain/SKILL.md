@@ -1,7 +1,6 @@
 ---
 name: maintain
 version: 1.1.0
-upstream: maintain@fc834ee
 description: |
   Brain health checks: back-link enforcement, citation audit, filing validation,
   stale info detection, orphan pages, and benchmarks. Use when asked to check
@@ -166,8 +165,10 @@ or a third of the remaining time. Pause both with
 
 The two new phases consolidate yesterday's conversations into long-term memory:
 
-**Synthesize phase (two-stage cascade):** reads transcripts from
-`dream.synthesize.session_corpus_dir`, then triages before it spends: a cheap
+**Synthesize phase (two-stage cascade):** reads the cycle source's transcripts from
+`dream.synthesize.session_corpus_dir` (another source's sessions wait for their own
+`gbrain dream --source <id> --phase synthesize`; unresolved or legacy files are held,
+already-extracted ones included, until `gbrain sweep --assign-corpus <source>`), then triages before it spends: a cheap
 utility-tier judge (`models.dream.triage`) scores every new file 0–1 for
 salience and pre-extracts candidate quotes + entities, cached in
 `dream_verdicts` with the judging model + prompt version (bounded per cycle
@@ -252,11 +253,11 @@ cannot write outside that list. Trust comes from PROTECTED_JOB_NAMES — MCP
 cannot submit subagent jobs at all. Editing the JSON is the only way to add
 a new directory the synthesizer can write to.
 
-**Idempotency + privacy:** transcripts are keyed by `(file_path, content_hash)`,
-so re-running on the same content is a no-op. `dream.synthesize.exclude_patterns`
-(default `["medical", "therapy"]`) filters out transcripts before any LLM call.
-Each entry is auto-wrapped as a word-boundary regex (e.g. `medical` matches
-"medical advice" but NOT "comedical"). Power users may pass full regex.
+**Idempotency + exclusions:** transcripts are keyed by `(file_path, content_hash)`,
+so re-running on the same content is a no-op. Nothing is excluded by default;
+`dream.synthesize.exclude_patterns` (for example `["acme-example"]`) leaves out
+transcripts that match, before any LLM call. Each entry is auto-wrapped as a word-boundary regex (e.g. `acme`
+matches "acme launch" but NOT "acmeville"). Power users may pass full regex.
 
 **Cooldown:** `dream.synthesize.cooldown_hours` (default 12) skips synthesize
 for that long after a fully drained pass. The completion timestamp is stored
@@ -264,14 +265,21 @@ in `dream.synthesize.last_completion_ts` and is written only when every child
 completed and nothing was deferred (synthesis budget, triage time budget or
 publish pending), never on skipped or failed runs. So under a standing
 backlog the cooldown never applies and synthesize runs every cycle until the
-backlog drains (#6753); it is not a cap of ~2 runs a day. To cap spend, use
+backlog drains (#6753); it is not a cap of ~2 runs a day. The same setting
+also holds a growing transcript: one whose earlier version was synthesized
+within `dream.synthesize.cooldown_hours` is skipped as `resynthesis_cooldown`
+until that window passes, so it is re-synthesized at most about twice a day.
+To cap spend, use
 `dream.synthesize.max_submissions_per_source_per_day`. Explicit `--input` /
-`--date` / `--from` / `--to` invocations bypass cooldown.
+`--date` / `--from` / `--to` invocations bypass cooldown and the hold.
 
-**`--dry-run` semantics:** runs the scored triage pass (judges + caches
-verdicts for new files) but skips the synthesis subagents. NOT zero LLM
-calls — for a zero-call preview from cached scores use
-`gbrain dream retriage --dry-run` instead.
+**`--dry-run` semantics:** runs scored triage but skips synthesis subagents.
+With an inclusive `dream.synthesize.since` cutoff set, a paused or cooling
+phase instead reports `details.since` and candidate counts without triage.
+Set the [cutoff](https://github.com/garrytan/gbrain/blob/master/docs/guides/cron-schedule.md#resume-synthesis-without-processing-the-backlog)
+before re-enabling synthesis to keep older transcripts out of both CLI and
+autopilot runs. Without the cutoff, use `gbrain dream retriage --dry-run`
+for a zero-call preview of cached scores.
 
 **Configure synthesize on a fresh brain:**
 ```bash
@@ -300,8 +308,12 @@ a colon (`Source: Summary`) is prose, so the row keeps `source: markdown` and th
 whole text as its summary.
 Note: extracted entries improve structured queries (`gbrain timeline`), not vector search.
 
-### Autopilot check
-Verify autopilot is running:
+### Upkeep and autopilot check
+`gbrain maintain --status` shows the last free-upkeep run, which an open
+`gbrain serve` does while idle; an item serve could not finish in 30 slices is
+listed as parked, and `gbrain maintain --unattended` finishes it. For a brain
+no agent opens most days, offer `gbrain maintain --schedule` (asks consent). On a Postgres brain with a repo,
+verify autopilot:
 ```bash
 gbrain autopilot --status
 ```
@@ -408,18 +420,27 @@ and configuration improvements.
 
 ### Embedding freshness
 Chunks without an embedding yet (`--stale` selects exactly those). Embedding
-calls the configured provider, which bills per token, so this is paid work
-that needs the user's approval first:
-1. Preview with no provider calls: `gbrain embed --stale --dry-run`.
-2. Relay the chunk count and cost estimate to the user and wait for an answer.
-3. Only after they agree, run `gbrain embed --stale --yes --max-usd <cap>`
-   with the cap they approved.
+calls the configured provider, which bills per token. Run `gbrain embed --stale`:
+at or below the user's amount (`sync.cost_gate_min_usd`, $0.50 by default) it
+starts without a question. Above it, it stops with exit 3 and an `[AGENT]` block:
+1. Relay the chunk count and cost estimate to the user and wait for an answer
+   (`gbrain embed --stale --dry-run` shows them again without provider calls).
+2. Only after they agree, run `gbrain embed --stale --yes`, or with
+   `--max-usd <cap>` if they named an amount.
+3. If they don't want to be asked again, run
+   `gbrain config set sync.cost_gate_min_usd off`.
 
-Without approval the command stops with exit 3 and an `[AGENT]` block asking
-you to ask the user; relay it and stop. Never pass `--yes` on your own.
+Never pass `--yes` or change that setting on your own.
 For a long run (>1000 chunks), route the approved command through the
 durable ladder in `skills/minion-orchestrator/SKILL.md` instead of a bare
 background shell, which hides that exit 3 in a log file.
+
+To see what search cannot reach on one source, run
+`gbrain pages unsearchable --source <id> --json` (read-only). Read
+`semantic_unsearchable`, not only `unsearchable`: it adds `keyword_only`
+pages, which keyword search finds but vector search misses. `awaiting_sync`
+counts files sync still holds, which no embedding state includes; follow
+`gbrain sync status --source <id> --json` for those. Each row carries its `fix`.
 
 ### Security (RLS verification)
 Run `gbrain doctor --json` and check the RLS status.
@@ -468,14 +489,16 @@ your operational heartbeat.
 
 ### On every heartbeat (hourly or per-session)
 
-Run `gbrain doctor --json` and check for degradation. Report any failing checks
-to the user. Key signals: connection health, schema version, RLS status, embedding
-staleness.
+Run `gbrain doctor --alert --json`. Exit 0: report nothing. Exit 17: report each
+`alert.items` entry with its fix. Exit 18: report only when
+`alert.consecutive_unknown` is 2 or more. Never alert on `health_score`.
+
+When the session-start context carries the nightly-learning line, offer the user the `learned` note; keep or undo items only on their answer (`learned_keep`, `learned_undo`).
 
 ### Weekly maintenance
 
 Refresh embeddings for chunks that have none yet, with the same consent steps
-as "Embedding freshness" above: `gbrain embed --stale --dry-run`, relay the
+as "Embedding freshness" above: `gbrain embed --stale`, and if it stops, relay the
 estimate, and after the user agrees `gbrain embed --stale --yes --max-usd <cap>`
 (or a standing approval the user set with
 `consent.preapprove.paid.max_usd_per_run`). For large brains (>5000 pages),

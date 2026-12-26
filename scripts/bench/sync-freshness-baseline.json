@@ -1,0 +1,6 @@
+{
+  "schema": "gbrain-sync-freshness-baseline/2",
+  "commit": "1b777ffd162deba69dfde58601b883f3b3a07432",
+  "date": "2026-12-19",
+  "why": "The last commit before keyword search also looked up titles (#12859), which made each search on PGLite about 60 ms slower (#7338). Nightly runs up to it passed."
+}

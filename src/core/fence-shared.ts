@@ -103,6 +103,29 @@ export function isSeparatorRow(cells: string[]): boolean {
 }
 
 /**
+ * The text between a fence's markers with each table row numbered in `rowNums` replaced by `replacement`, or removed
+ * without one; every other line stays as it is. `numberAt` finds the row number's column from the header. Only for a
+ * table whose parse has no warnings: its first table line is then the header, and each later one a row or a separator.
+ */
+export function editTableRows(inner: string, rowNums: ReadonlySet<number>, numberAt: (header: readonly string[]) => number,
+  replacement?: (rowNum: number, columns: number) => string): string {
+  const lines = inner.split('\n');
+  let header: string[] | undefined;
+  return lines.flatMap((line, i) => {
+    const cells = parseRowCells(line);
+    if (!cells || isSeparatorRow(cells)) return [line];
+    if (!header) {
+      header = cells;
+      return [line];
+    }
+    const rowNum = parseInt(cells[numberAt(header)] ?? '', 10);
+    if (!rowNums.has(rowNum)) return [line];
+    if (replacement) return [replacement(rowNum, header.length) + (line.endsWith('\r') ? '\r' : '')];
+    return i === lines.length - 1 ? [''] : [];
+  }).join('\n');
+}
+
+/**
  * Detect strikethrough wrapping on a cell.
  *
  * `~~text~~` → `{ text: 'text', struck: true }`
@@ -129,6 +152,19 @@ export function parseStringCell(raw: string): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+const PLAIN_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * A numeric cell that is a plain number and nothing else, or `undefined`.
+ * `parseFloat` would read `0.7abc` as 0.7 and `50%` as 50 without a word.
+ */
+export function parsePlainNumberCell(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!PLAIN_NUMBER_RE.test(trimmed)) return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 /**
  * Escape a value for safe placement inside a pipe-separated cell. Replaces
  * literal `|` with `\|` and line breaks (`\r\n`, `\r`, `\n`) with `<br>` so
@@ -139,6 +175,14 @@ export function parseStringCell(raw: string): string | undefined {
  */
 export function escapeFenceCell(s: string): string {
   return encodeFenceMarkers(s.replace(/\|/g, '\\|').replace(/\r\n?|\n/g, '<br>'));
+}
+
+/** The most claim forms one segment-text statement tests per row; a longer list runs in batches of this size. */
+export const CLAIM_FORMS_BATCH = 512;
+
+/** Each claim lowered, plain and as a facts-fence cell stores it (escapeFenceCell), deduplicated: the forms stored text holds it in. */
+export function claimTextForms(claims: readonly string[]): string[] {
+  return [...new Set(claims.flatMap(claim => [claim.toLowerCase(), escapeFenceCell(claim).toLowerCase()]).filter(Boolean))];
 }
 
 /**
@@ -155,7 +199,21 @@ export class FenceRewriteRefusal extends Error {
   }
 }
 
-/** Throw `FenceRewriteRefusal` when the parse a rewrite starts from has warnings. */
-export function assertFenceRewritable(fence: 'facts' | 'takes', parsed: { warnings: readonly string[] }): void {
-  if (parsed.warnings.length > 0) throw new FenceRewriteRefusal(fence, parsed.warnings);
+/** Parse warning channels that make whole-fence re-rendering unsafe. */
+export interface FenceParseWarnings {
+  readonly warnings: readonly string[];
+  readonly rewriteWarnings?: readonly string[];
+}
+
+/** All warnings (canonical parse defects plus lossy unpreserved content) that block whole-fence re-rendering. */
+export function fenceRewriteWarnings(parsed: FenceParseWarnings): readonly string[] {
+  if (!parsed.rewriteWarnings?.length) return parsed.warnings;
+  if (!parsed.warnings.length) return parsed.rewriteWarnings;
+  return [...parsed.warnings, ...parsed.rewriteWarnings];
+}
+
+/** Throw `FenceRewriteRefusal` when the parse a rewrite starts from has warnings or lossy unpreserved content. */
+export function assertFenceRewritable(fence: 'facts' | 'takes', parsed: FenceParseWarnings): void {
+  const problems = fenceRewriteWarnings(parsed);
+  if (problems.length > 0) throw new FenceRewriteRefusal(fence, problems);
 }

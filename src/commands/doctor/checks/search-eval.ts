@@ -10,6 +10,11 @@ import type { Check } from '../../doctor.ts';
 // isn't imported from extract-conversation-facts.ts directly (#4135).
 import { ALLOWED_TYPES, conversationFactsEligibleSql, pageTypesForAllowed, isConversationFactsEligiblePage, requireParseableConversationFlag } from '../../../core/facts/conversation-types.ts';
 import { checkError } from '../check-fix.ts';
+import { activeConversationPauses } from '../../conversation-facts-pauses.ts';
+import { PASS_FLOOR_THRESHOLD, PASS_MEAN_THRESHOLD } from '../../../core/cross-modal-eval/aggregate.ts';
+import { CHUNK_FTS_NON_MODE_CONFIG_KEYS } from '../../../core/search/chunk-fts-config.ts';
+import { VECTOR_HALFVEC_NON_MODE_CONFIG_KEYS } from '../../../core/search/vector-halfvec-index.ts';
+import { VECTOR_BOUNDED_FALLBACK_KEY } from '../../../core/search/vector-fallback-admission.ts';
 
 /**
  * v0.32.3 [CDX-20]: surface mode + per-key override drift.
@@ -27,7 +32,7 @@ export async function checkSearchMode(engine: BrainEngine): Promise<Check> {
     const overrides = await engine.listConfigKeys('search.');
     // Exclude search.mode itself + the upgrade-notice state key from the
     // override roster — they aren't knobs.
-    const overrideKeys = overrides.filter(k => k !== 'search.mode' && k !== 'search.mode_upgrade_notice_shown' && k !== 'search.mode_source');
+    const overrideKeys = overrides.filter(k => k !== 'search.mode' && k !== 'search.mode_upgrade_notice_shown' && k !== 'search.mode_source' && k !== VECTOR_BOUNDED_FALLBACK_KEY && !CHUNK_FTS_NON_MODE_CONFIG_KEYS.has(k) && !VECTOR_HALFVEC_NON_MODE_CONFIG_KEYS.has(k));
 
     const { loadSearchModeConfig, resolveSearchMode } = await import('../../../core/search/mode.ts');
     const loaded = await loadSearchModeConfig(engine);
@@ -68,11 +73,7 @@ export async function checkSearchMode(engine: BrainEngine): Promise<Check> {
       message: `${context} To consolidate to the pure mode bundle: gbrain search modes --reset`,
     };
   } catch (e) {
-    return {
-      name: 'search_mode',
-      status: 'ok',
-      message: `Could not read search mode config (${(e as Error).message ?? 'unknown'}).`,
-    };
+    return checkError('search_mode', 'read the search mode config', e, { details: { health: 'unknown' } });
   }
 }
 
@@ -163,12 +164,27 @@ export async function checkEmbeddingEnvOverride(engine: BrainEngine): Promise<Ch
       message: `couldn't read DB config to compare env: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+  const dbModelVal = dbModel?.trim() || null;
+  const dbDimVal = dbDim?.trim() || null;
   const mismatches: Array<{ key: string; env: string; db: string }> = [];
-  if (envModel && dbModel && envModel !== dbModel) {
-    mismatches.push({ key: 'GBRAIN_EMBEDDING_MODEL', env: envModel, db: dbModel });
+  if (envModel && dbModelVal && envModel !== dbModelVal) {
+    mismatches.push({ key: 'GBRAIN_EMBEDDING_MODEL', env: envModel, db: dbModelVal });
   }
-  if (envDim && dbDim && envDim !== dbDim) {
-    mismatches.push({ key: 'GBRAIN_EMBEDDING_DIMENSIONS', env: envDim, db: dbDim });
+  if (envDim && dbDimVal && envDim !== dbDimVal) {
+    mismatches.push({ key: 'GBRAIN_EMBEDDING_DIMENSIONS', env: envDim, db: dbDimVal });
+  }
+  const unknown: string[] = [];
+  if (envModel && !dbModelVal) unknown.push('embedding_model');
+  if (envDim && !dbDimVal) unknown.push('embedding_dimensions');
+  if (mismatches.length === 0 && unknown.length > 0) {
+    return {
+      name: 'embedding_env_override',
+      status: 'warn',
+      message:
+        `comparison unknown: an embedding env var is set, but the DB config has no ${unknown.join(' or ')} value to compare against (env wins at runtime). ` +
+        `Set the DB config to the brain's embedding settings, or unset the env var.`,
+      details: { health: 'unknown', unknown },
+    };
   }
   if (mismatches.length === 0) {
     // Informational nuance (D10): agreeing env vars are still an override —
@@ -182,14 +198,17 @@ export async function checkEmbeddingEnvOverride(engine: BrainEngine): Promise<Ch
         : 'env vars agree with DB config',
     };
   }
+  const unknownNote = unknown.length
+    ? ` Comparison is unknown for ${unknown.join(' and ')} (no DB config value).`
+    : '';
   return {
     name: 'embedding_env_override',
     status: 'warn',
     message:
-      `${mismatches.length} embedding env var(s) disagree with DB config (env wins at runtime). ` +
+      `${mismatches.length} embedding env var(s) disagree with DB config (env wins at runtime).${unknownNote} ` +
       `Fix: \`unset ${mismatches.map((m) => m.key).join(' ')}\` in your shell profile / .env, ` +
       `or update DB config to match.`,
-    details: { mismatches },
+    details: { mismatches, ...(unknown.length ? { unknown } : {}) },
   };
 }
 
@@ -199,7 +218,7 @@ export async function checkEmbeddingEnvOverride(engine: BrainEngine): Promise<Ch
  * is mid-transition and retrieval may be degraded until it drains. Warn with
  * the exact resume + status commands.
  */
-export async function checkEmbeddingMigrationState(engine: BrainEngine): Promise<Check> {
+export async function checkEmbeddingMigrationState(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   try {
     const { readMigrationState, migrationSignature, renderResumeCommand } = await import('../../../core/embedding-migration.ts');
     const marker = await readMigrationState(engine);
@@ -216,10 +235,14 @@ export async function checkEmbeddingMigrationState(engine: BrainEngine): Promise
     const s = marker.state;
     let staleNote = '';
     try {
-      const stale = await engine.countStaleChunks({
-        signature: migrationSignature(s.to_model, s.to_dims),
-        includeNullSignature: true,
-      });
+      const signature = migrationSignature(s.to_model, s.to_dims);
+      // A remote caller's grant counts only its own sources' chunks.
+      let stale = 0;
+      if (opts.sourceIds) {
+        for (const sourceId of opts.sourceIds) stale += await engine.countStaleChunks({ sourceId, signature, includeNullSignature: true });
+      } else {
+        stale = await engine.countStaleChunks({ signature, includeNullSignature: true });
+      }
       staleNote = `; ${stale} chunk(s) not yet in the target space`;
     } catch { /* count is best-effort */ }
     return {
@@ -257,8 +280,8 @@ export async function checkSubagentCapability(engine: BrainEngine): Promise<Chec
             // #5432: an explicit models.subagent is not swapped; dispatch refuses it.
             (source === 'models.subagent'
               ? `jobs are refused at dispatch. `
-              : `runtime will fall back to claude-sonnet-4-6. `) +
-            `Fix: \`gbrain config set ${source} <provider>:<model-with-tools>\` (e.g. anthropic:claude-sonnet-4-6 or openai:gpt-5.2).`,
+              : `runtime will fall back to claude-sonnet-5-5. `) +
+            `Fix: \`gbrain config set ${source} <provider>:<model-with-tools>\` (e.g. anthropic:claude-sonnet-5-5 or openai:gpt-6.2-sol).`,
         };
       }
       if (verdict === 'unknown') {
@@ -268,7 +291,7 @@ export async function checkSubagentCapability(engine: BrainEngine): Promise<Chec
           message:
             `${source} is "${resolved}" which references an unknown provider. ` +
             `Use a recipe-declared provider. ` +
-            `Fix: \`gbrain config set ${source} anthropic:claude-sonnet-4-6\` or pick another known provider.`,
+            `Fix: \`gbrain config set ${source} anthropic:claude-sonnet-5-5\` or pick another known provider.`,
         };
       }
       if (verdict === 'unusable:no_subagent_loop') {
@@ -281,9 +304,9 @@ export async function checkSubagentCapability(engine: BrainEngine): Promise<Chec
             `The subagent loop cannot run on this model — ` +
             (source === 'models.subagent'
               ? `jobs are refused at dispatch. `
-              : `runtime will fall back to claude-sonnet-4-6. `) +
+              : `runtime will fall back to claude-sonnet-5-5. `) +
             `Fix: \`gbrain config set ${source} <provider>:<model>\` with a provider whose recipe declares ` +
-            `supports_subagent_loop: true (e.g. anthropic:claude-sonnet-4-6).`,
+            `supports_subagent_loop: true (e.g. anthropic:claude-sonnet-5-5).`,
         };
       }
       if (verdict === 'degraded:no_caching') {
@@ -294,7 +317,7 @@ export async function checkSubagentCapability(engine: BrainEngine): Promise<Chec
             `${source} is "${resolved}" — provider does not support prompt caching. ` +
             `The subagent loop runs hot (cost scales linearly with conversation length). ` +
             `For lower cost on long loops, use an Anthropic model: ` +
-            `\`gbrain config set models.tier.subagent anthropic:claude-sonnet-4-6\`.`,
+            `\`gbrain config set models.tier.subagent anthropic:claude-sonnet-5-5\`.`,
         };
       }
       return null;
@@ -351,7 +374,7 @@ export async function checkSubagentCapability(engine: BrainEngine): Promise<Chec
       status: 'ok',
       message: resolvedModel && resolvedSource
         ? `Subagent model resolves via ${resolvedSource} to "${resolvedModel}" with full tool-loop capability`
-        : `Subagent tier resolves to default (claude-sonnet-4-6) — full tool-loop capability`,
+        : `Subagent tier resolves to default (claude-sonnet-5-5) — full tool-loop capability`,
     };
   } catch (e) {
     return checkError('subagent_capability', 'check subagent capability', e);
@@ -476,9 +499,61 @@ function judgePanelNote(event: ProbeJudgePanelFields): string {
   return panel;
 }
 
+interface ProbeFailureFields {
+  failures?: ReadonlyArray<{ question_id?: string; dimensions?: ReadonlyArray<{ dimension: string; mean?: number; scores?: ReadonlyArray<number | null>; fail_reason: string }> }>;
+  reader_model?: string;
+  receipt_dir?: string;
+}
+
+/**
+ * #7145: which judge dimension the non-PASS runs failed on, against the bar (every dimension's mean across judges
+ * >= PASS_MEAN_THRESHOLD and every judge >= PASS_FLOOR_THRESHOLD, on the 1-10 scale), what the dimension asks
+ * (`rubric`: the probe's own dimension texts, PROBE_QA_DIMENSIONS), and where to look. A dimension failing while
+ * correctness never does means the answers were right and judged on style: the reader or the rubric, not retrieval.
+ * Empty when no run recorded a failing dimension.
+ */
+function probeFailureExplanation(bad: ReadonlyArray<ProbeFailureFields>, rubric: readonly string[]): { text: string; details?: Record<string, unknown> } {
+  const tally = new Map<string, { runs: number; questions: number; means: number[]; reasons: Set<string> }>();
+  for (const event of bad) {
+    const seen = new Set<string>();
+    for (const failure of event.failures ?? []) {
+      for (const d of failure.dimensions ?? []) {
+        const key = d.dimension.trim().toLowerCase();
+        const t = tally.get(key) ?? { runs: 0, questions: 0, means: [], reasons: new Set<string>() };
+        if (!seen.has(key)) { t.runs++; seen.add(key); }
+        t.questions++;
+        if (typeof d.mean === 'number' && Number.isFinite(d.mean)) t.means.push(d.mean);
+        t.reasons.add(d.fail_reason);
+        tally.set(key, t);
+      }
+    }
+  }
+  if (tally.size === 0) return { text: '' };
+  const dims = [...tally].sort((a, b) => b[1].questions - a[1].questions).map(([dimension, t]) => ({ dimension, runs: t.runs, questions: t.questions,
+    mean_min: t.means.length ? Math.min(...t.means) : null, mean_max: t.means.length ? Math.max(...t.means) : null, fail_reasons: [...t.reasons].sort() }));
+  const asks = (dimension: string) => rubric.find(r => r.split('—')[0]!.trim().toLowerCase() === dimension)?.split('—')[1]?.trim();
+  const range = (d: typeof dims[number]) => d.mean_min === null ? '' : `, judge mean ${d.mean_min}${d.mean_max !== d.mean_min ? `-${d.mean_max}` : ''}`;
+  const parts = dims.map(d => `${d.dimension} in ${plural(d.runs, 'run')} (${plural(d.questions, 'question')}${range(d)}; ${d.fail_reasons.join(', ')})`);
+  const top = dims[0]!;
+  const question = asks(top.dimension);
+  const styleOnly = !tally.has('correctness');
+  const latest = bad[bad.length - 1]!;
+  const receipt = [...bad].reverse().find(e => typeof e.receipt_dir === 'string')?.receipt_dir;
+  const text = ` Failing judge dimension(s): ${parts.join('; ')}. The bar is a mean of at least ${PASS_MEAN_THRESHOLD} across judges and no judge below ${PASS_FLOOR_THRESHOLD}, on a 1-10 scale.`
+    + (question ? ` ${top.dimension} asks: ${question}` : '')
+    + (styleOnly ? ` Correctness never failed, so the answers matched the expected facts and were judged on ${top.dimension} alone: this points at the reader's answer style`
+      + `${latest.reader_model ? ` (reader ${latest.reader_model})` : ''} or the judges' rubric, not at retrieval or your brain.` : '')
+    + ` Next: read the answers and per-judge scores the run kept ${receipt ? `in ${receipt} (lme-output.jsonl, summary.json)` : "under the audit dir's nightly-probe/ receipts"}; `
+    + 'an answer carrying notes or reasoning means the reader ran without --reader-mode direct (an autopilot daemon started before an upgrade keeps running the old probe: restart it); '
+    + "a terse correct answer scored low means the judges' rubric needs recalibrating (models.eval.cross_modal.slot_a, slot_b and slot_c choose the judges, models.eval.longmemeval the reader).";
+  return { text, details: { failing_dimensions: dims, bar: { mean_at_least: PASS_MEAN_THRESHOLD, every_judge_at_least: PASS_FLOOR_THRESHOLD, scale: '1-10' }, correctness_failed: !styleOnly,
+    ...(latest.reader_model ? { reader_model: latest.reader_model } : {}), ...(receipt ? { receipt_dir: receipt } : {}) } };
+}
+
 export function computeNightlyQualityProbeHealthCheck(
   probeEnabled: boolean,
-  events: ReadonlyArray<{ outcome: string; ts: string; detail?: string } & ProbeJudgePanelFields>,
+  events: ReadonlyArray<{ outcome: string; ts: string; detail?: string } & ProbeJudgePanelFields & ProbeFailureFields>,
+  rubric: readonly string[] = [],
 ): Check {
   const name = 'nightly_quality_probe_health';
   if (!probeEnabled && events.length === 0) {
@@ -513,10 +588,12 @@ export function computeNightlyQualityProbeHealthCheck(
       `no_embed_key=${events.filter(e => e.outcome === 'no_embedding_key').length} ` +
       `rate_limited=${events.filter(e => e.outcome === 'rate_limited').length}` +
       (skipped > 0 ? ` skipped=${skipped}` : '');
+    const explained = probeFailureExplanation(bad, rubric);
     return {
       name,
       status: 'warn',
-      message: `${bad.length} non-PASS run${bad.length === 1 ? '' : 's'} in last 7d (${counts}). Latest: ${latest.outcome} at ${latest.ts}${latest.detail ? ` (${latest.detail})` : ''}.${judgePanelNote(latest)}`,
+      message: `${bad.length} non-PASS run${bad.length === 1 ? '' : 's'} in last 7d (${counts}). Latest: ${latest.outcome} at ${latest.ts}${latest.detail ? ` (${latest.detail})` : ''}.${judgePanelNote(latest)}${explained.text}`,
+      ...(explained.details ? { details: explained.details } : {}),
     };
   }
   return {
@@ -586,8 +663,14 @@ export async function computeConversationFactsBacklogCheck(
     // #5330: the extractor's eligibility rule (aliases + conversation_parseable), not type alone.
     const concreteTypes = pageTypesForAllowed(types as Parameters<typeof pageTypesForAllowed>[0]);
     const strict = await requireParseableConversationFlag(engine);
+    const { cronExcludedPageSql, resolveNoiseScrubberConfig } = await import('../../../core/facts/noise-scrubber-config.ts');
+    const noiseCfg = await resolveNoiseScrubberConfig(engine);
+    const excludeCron = noiseCfg.mode === 'on' && noiseCfg.extractCronJobs.kind !== 'all';
+    const allowCronJobs = noiseCfg.extractCronJobs.kind === 'allowlist' ? [...noiseCfg.extractCronJobs.jobs] : [];
+    const pauses = new Set(await activeConversationPauses(engine));
     const rows = await engine.executeRaw<{
       backlog: string | number;
+      paused: string | number;
       completed: string | number;
       non_extractable: string | number;
     }>(
@@ -595,6 +678,7 @@ export async function computeConversationFactsBacklogCheck(
          SELECT
            p.source_id,
            p.slug,
+           p.id = ANY($4::bigint[]) AS paused,
            MAX(CASE WHEN f.source = 'cli:extract-conversation-facts:terminal:v2' THEN 1 ELSE 0 END) AS completed,
            MAX(CASE WHEN f.source = 'cli:extract-conversation-facts:non-extractable:v2' THEN 1 ELSE 0 END) AS non_extractable
          FROM pages p
@@ -606,24 +690,27 @@ export async function computeConversationFactsBacklogCheck(
             'cli:extract-conversation-facts:non-extractable:v2'
           )
           AND p.content_hash IS NOT NULL
-          AND f.source_session = f.source || ':' || p.slug || ':page-' ||
+          AND f.source_session LIKE f.source || ':%:page-' ||
             p.content_hash || '-' ||
             COALESCE(TO_CHAR(p.effective_date AT TIME ZONE 'UTC', 'YYYY-MM-DD'), 'none')
          WHERE ${conversationFactsEligibleSql('p', '$1', strict)}
            AND p.deleted_at IS NULL
+           AND ${cronExcludedPageSql('p', '$2', '$3')}
            AND COALESCE(BTRIM(p.frontmatter->>'raw_transcript'), '') = ''
            AND p.content_hash IS NOT NULL
-         GROUP BY p.source_id, p.slug
+         GROUP BY p.source_id, p.slug, p.id
        )
        SELECT
-         COALESCE(SUM(CASE WHEN completed = 0 AND non_extractable = 0 THEN 1 ELSE 0 END), 0) AS backlog,
-         COALESCE(SUM(completed), 0) AS completed,
-         COALESCE(SUM(CASE WHEN completed = 0 THEN non_extractable ELSE 0 END), 0) AS non_extractable
+         COALESCE(SUM(CASE WHEN completed = 0 AND non_extractable = 0 AND NOT paused THEN 1 ELSE 0 END), 0) AS backlog,
+         COUNT(*) FILTER (WHERE paused) AS paused,
+         COALESCE(SUM(completed) FILTER (WHERE NOT paused), 0) AS completed,
+         COALESCE(SUM(CASE WHEN completed = 0 AND NOT paused THEN non_extractable ELSE 0 END), 0) AS non_extractable
        FROM outcomes`,
-      [concreteTypes],
+      [concreteTypes, excludeCron, allowCronJobs, [...pauses]],
     );
 
     let backlog = Number(rows[0]?.backlog ?? 0);
+    let paused = Number(rows[0]?.paused ?? 0);
     let completed = Number(rows[0]?.completed ?? 0);
     let nonExtractable = Number(rows[0]?.non_extractable ?? 0);
 
@@ -671,7 +758,8 @@ export async function computeConversationFactsBacklogCheck(
             );
             for (const page of verifyInProcess) {
               const outcome = outcomes.get(page.slug);
-              if (outcome === 'complete') completed++;
+              if (pauses.has(page.id)) paused++;
+              else if (outcome === 'complete') completed++;
               else if (outcome === 'non_extractable') nonExtractable++;
               else backlog++;
             }
@@ -682,12 +770,14 @@ export async function computeConversationFactsBacklogCheck(
       }
     }
 
+    const pausedDetails = paused ? { retry_paused: paused, retry_check: 'extraction_input_truncated' } : {};
     if (backlog === 0) {
       return {
         name,
         status: 'ok',
-        message: 'all eligible pages have fresh durable extraction outcomes',
+        message: paused ? `${paused} unfinished page(s) paused; see extraction_input_truncated` : 'all eligible pages have fresh durable extraction outcomes',
         details: {
+          ...pausedDetails,
           backlog,
           completed,
           scanned_not_extractable: nonExtractable,
@@ -703,8 +793,9 @@ export async function computeConversationFactsBacklogCheck(
       return {
         name,
         status: 'warn',
-        message: `${backlog} eligible pages without extraction. Fix: ${fixHint}`,
+        message: `${backlog} eligible pages without an extraction outcome. See which of them can be extracted (free): gbrain extract-conversation-facts --dry-run. Extract them: ${fixHint}. A page with no parseable speaker turns is skipped and stays in this count.`,
         details: {
+          ...pausedDetails,
           backlog,
           completed,
           scanned_not_extractable: nonExtractable,
@@ -720,6 +811,7 @@ export async function computeConversationFactsBacklogCheck(
       status: 'ok',
       message: `${backlog} eligible page(s) below warn threshold (>10)`,
       details: {
+        ...pausedDetails,
         backlog,
         completed,
         scanned_not_extractable: nonExtractable,

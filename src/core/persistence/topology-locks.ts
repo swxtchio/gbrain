@@ -1,20 +1,24 @@
 import { join } from 'node:path';
-import { existsSync, realpathSync } from 'node:fs';
-import { assertPhysicalRoot } from './physical-root.ts';
-import { inspectRelocatedPhysicalRoot } from './physical-root-record.ts';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { assertPhysicalRoot, foreignPhysicalRootRefusalFor, movedPhysicalRootRefusal } from './physical-root.ts';
+import { describeForeignPhysicalRoot, inspectRelocatedPhysicalRoot, PHYSICAL_ROOT_MARKER, physicalRootError, readPhysicalRootReservation } from './physical-root-record.ts';
 import type { BrainEngine } from '../engine.ts';
-import { opError } from '../ops/contract.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
+import { opError, OperationError } from '../ops/contract.ts';
 import { readFix, trustedCliRequired } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
-import { localHostId, persistenceHome, currentVerifiedLocalWriter, readLocalWriter, verifyLocalWriter } from './identity.ts';
+import { persistenceHome, currentVerifiedLocalWriter, readLocalWriter, verifyLocalWriter, hostIdFor } from './identity.ts';
 import { acquireNativeLock, tryAcquireNativeLock, type NativeLockHandle } from './native-lock.ts';
-import { containsPath, getWorktreeBinding, type WorktreeBinding } from './ownership.ts';
+import { containsPath, getWorktreeBinding, readPersistenceBrain, type WorktreeBinding } from './ownership.ts';
 import { completeWrite, lockCounters } from './journal.ts';
 import { principalKey, requestPrincipal, type WriteRequest } from './model.ts';
 import { catalogueError } from '../error-catalogue.ts';
+import { discoverGitRoot } from '../sync-git.ts';
+import { checkoutGitMetadata } from './root-registry.ts';
 import { ACTIVE_REFRESH_STATES_SQL } from './worktree-refresh-schema.ts';
 
 export type TopologyBinding=WorktreeBinding & { unbound?:boolean };
+type TopologyRootOptions = { relocation?: boolean; operation?: string; automaticClaim?: boolean; requestedPath?: string };
 
 const ownerStatusFix=(sourceId:string):Action=>readFix(
   `Shows source ${sourceId}'s owner host, worktree state, pending or recovering requests and blocking effects, read-only.`,
@@ -40,7 +44,7 @@ export async function lockTopologyPrincipal(engine: BrainEngine, id: string): Pr
  * instead of failing the realpath check; the transaction moves its records.
  */
 export async function withTopologyLocks<T>(engine: BrainEngine, sourceId: string,
-  run: (bindings: TopologyBinding[]) => Promise<T>, additionalRoot?: string, waitMs=5000, opts: { relocation?: boolean } = {}): Promise<T> {
+  run: (bindings: TopologyBinding[]) => Promise<T>, additionalRoot?: string, waitMs=5000, opts: TopologyRootOptions = {}): Promise<T> {
   const [brain] = await engine.executeRaw<{ brain_id: string }>('SELECT brain_id FROM persistence_brain WHERE singleton=1');
   const handles: NativeLockHandle[] = [];
   const take = async (path: string) => {
@@ -54,29 +58,106 @@ export async function withTopologyLocks<T>(engine: BrainEngine, sourceId: string
     // Serializes discovery of new/unbound paths on this host. Worktree locks
     // remain the actual publication authority and never live in the checkout.
     await take(join(persistenceHome(), 'locks', `topology-${brain.brain_id}.lock`));
-    const binding = await getWorktreeBinding(engine, sourceId);
-    const bindings:TopologyBinding[] = binding ? [binding] : [];
-    if (additionalRoot) {
-      const local = await engine.executeRaw<TopologyBinding>(`SELECT w.id AS worktree_id,w.owner_host_id,w.owner_epoch,w.state,w.topology_generation,
-        h.local_path,h.coordination_path FROM persistence_host_bindings h JOIN persistence_worktrees w ON w.id=h.worktree_id WHERE h.host_id=$1::uuid`,[localHostId()]);
-      for (const row of local) if (row.local_path&&(containsPath(row.local_path,additionalRoot) || containsPath(additionalRoot,row.local_path))) {
-        const [member]=await engine.executeRaw<{source_id:string}>('SELECT source_id FROM persistence_source_bindings WHERE worktree_id=$1::uuid ORDER BY source_id LIMIT 1',[row.worktree_id]);
-        const other = member?await getWorktreeBinding(engine,member.source_id):{...row,source_id:'',source_incarnation:'00000000-0000-0000-0000-000000000000',relative_path:'',unbound:true};
-        if (other && !bindings.some(item=>item.worktree_id===other.worktree_id)) bindings.push(other);
-      }
-    }
+    const bindings = await topologyBindings(engine, sourceId, additionalRoot);
     for (const item of bindings.sort((a,b) => a.worktree_id.localeCompare(b.worktree_id))) {
-      if (item.owner_host_id !== localHostId() || !item.coordination_path) throw opError('owner_unavailable', 'Run source lifecycle on the current registered owner.',
-        `The worktree holding source ${item.source_id || sourceId} is owned by host ${item.owner_host_id}, not this host (${localHostId()}), or has no coordination path here, so nothing changed. Run the lifecycle command on the owning host; moving ownership is a separate, deliberate writer transfer.`,
+      if (item.owner_host_id !== hostIdFor(engine) || !item.coordination_path) throw opError('owner_unavailable', 'Run source lifecycle on the current registered owner.',
+        `The worktree holding source ${item.source_id || sourceId} is owned by host ${item.owner_host_id}, not this host (${hostIdFor(engine)}), or has no coordination path here, so nothing changed. Run the lifecycle command on the owning host; moving ownership is a separate, deliberate writer transfer.`,
         {fix:ownerStatusFix(sourceId)});
       await take(item.coordination_path);
-      if(!item.local_path||!existsSync(item.local_path)) continue;
-      const identity={worktreeId:item.worktree_id,coordinationPath:item.coordination_path};
-      if(opts.relocation&&item.source_id===sourceId&&additionalRoot&&item.local_path!==additionalRoot&&realpathSync(item.local_path)===additionalRoot) inspectRelocatedPhysicalRoot(item.local_path,additionalRoot,identity);
-      else assertPhysicalRoot(item.local_path,identity);
+      await assertBindingPhysicalRoot(engine,item,sourceId,additionalRoot,opts);
     }
     return await run(bindings);
   } finally { for (const handle of handles.reverse()) await handle.release(); }
+}
+
+async function topologyBindings(engine: BrainEngine, sourceId: string, additionalRoot?: string): Promise<TopologyBinding[]> {
+  const binding = await getWorktreeBinding(engine, sourceId);
+  const bindings: TopologyBinding[] = binding ? [binding] : [];
+  if (additionalRoot) {
+    const local = await engine.executeRaw<TopologyBinding>(`SELECT w.id AS worktree_id,w.owner_host_id,w.owner_epoch,w.state,w.topology_generation,
+      h.local_path,h.coordination_path FROM persistence_host_bindings h JOIN persistence_worktrees w ON w.id=h.worktree_id WHERE h.host_id=$1::uuid`, [hostIdFor(engine)]);
+    for (const row of local) if (row.local_path && (containsPath(row.local_path, additionalRoot) || containsPath(additionalRoot, row.local_path))) {
+      const [member] = await engine.executeRaw<{ source_id: string }>('SELECT source_id FROM persistence_source_bindings WHERE worktree_id=$1::uuid ORDER BY source_id LIMIT 1', [row.worktree_id]);
+      const other = member ? await getWorktreeBinding(engine, member.source_id) : { ...row, source_id: '', source_incarnation: '00000000-0000-0000-0000-000000000000', relative_path: '', unbound: true };
+      if (other && !bindings.some(item => item.worktree_id === other.worktree_id)) bindings.push(other);
+    }
+  }
+  return bindings;
+}
+
+async function isUnboundRecreatedRoot(engine: BrainEngine, item: TopologyBinding, additionalRoot: string | undefined, opts: TopologyRootOptions): Promise<boolean> {
+  const root = item.local_path;
+  if (opts.operation !== 'add' || opts.automaticClaim || item.unbound !== true || item.state !== 'active'
+    || !root || !item.coordination_path || additionalRoot !== root || (opts.requestedPath && !containsPath(root, opts.requestedPath))) return false;
+  try {
+    const hostId = hostIdFor(engine);
+    if (item.owner_host_id !== hostId || lstatSync(root).isSymbolicLink() || realpathSync(root) !== root) return false;
+    const brain = await readPersistenceBrain(engine);
+    if (brain.enabled !== true) return false;
+    const reservation = readPhysicalRootReservation(root);
+    if (!reservation || reservation.root !== root || reservation.brainId !== brain.brain_id || reservation.hostId !== hostId
+      || reservation.worktreeId !== item.worktree_id || reservation.coordinationPath !== item.coordination_path
+      || describeForeignPhysicalRoot(root, brain.brain_id)) return false;
+    try { lstatSync(join(root, PHYSICAL_ROOT_MARKER)); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT'; } // silent-read-ok: ENOENT confirms the stamp is absent; any other error returns false to preserve the fail-closed refusal
+  } catch (error) { rethrowCapabilityRefusal(error); return false; } // silent-read-ok: returning false preserves the fail-closed generic physicalRootError
+  return false;
+}
+
+async function assertBindingPhysicalRoot(engine: BrainEngine, item: TopologyBinding, sourceId: string, additionalRoot: string|undefined, opts: TopologyRootOptions): Promise<void> {
+  if(!item.local_path||!existsSync(item.local_path)) return;
+  const identity={worktreeId:item.worktree_id,coordinationPath:item.coordination_path};
+  if(opts.relocation&&item.source_id===sourceId&&additionalRoot&&item.local_path!==additionalRoot&&realpathSync(item.local_path)===additionalRoot) {
+    inspectRelocatedPhysicalRoot(item.local_path,additionalRoot,identity);
+    return;
+  }
+  try { assertPhysicalRoot(item.local_path,identity); }
+  catch (error) {
+    if (!(error instanceof OperationError) || error.code !== 'recovery_required' || error.detail !== undefined
+      || !await isUnboundRecreatedRoot(engine, item, additionalRoot, opts)) throw error;
+    throw opError('recovery_required',
+      `${item.local_path} still has an active unbound worktree reservation from a removed source on this brain. The checkout was recreated and its ownership stamp is missing. Writer transfer with --confirm-relocated-root requires a bound source.`,
+      `Clone or place the checkout in a different directory, neither inside nor above ${item.local_path}, then run gbrain sources add ${sourceId} --path <new-path>. `
+      + `If you must reuse this path, ask the user before switching the entire brain to classic mode. Run gbrain sources writer deactivate --dry-run, review blockers and run its printed apply command. `
+      + `Re-add ${sourceId} at ${opts.requestedPath ?? item.local_path}, run gbrain sources writer claim ${sourceId} --path <path> and reclaim the other checkouts, then run gbrain sources writer activate --confirm-quiesced. `
+      + `For each claim and activation, use the matching --admin-intent and a fresh --expected-state from gbrain sources writer status --json. Never remove ownership markers by hand.`,
+      { detail: 'unbound_recreated_root', docs: 'docs/guides/write-refusals.md#unbound-recreated-root' });
+  }
+}
+
+/**
+ * #6849: a lifecycle dry run predicts the physical-root refusal the real run hits in withTopologyLocks for the
+ * source's own binding on this host, and (#8625) for an add or claim the refusal `reservePhysicalRoot` raises at the
+ * new root. Read-only: it takes no lock and writes no stamp, reservation or row.
+ */
+export async function inspectTopologyPhysicalRoot(engine: BrainEngine, sourceId: string, additionalRoot?: string,
+  opts: TopologyRootOptions = {}): Promise<TopologyBinding[]> {
+  const bindings = await topologyBindings(engine, sourceId, opts.operation === 'add' ? additionalRoot : undefined);
+  for (const binding of bindings) if (binding.owner_host_id === hostIdFor(engine) && binding.coordination_path) await assertBindingPhysicalRoot(engine, binding, sourceId, additionalRoot, opts);
+  if (additionalRoot && (opts.operation === 'add' || opts.operation === 'claim')) await inspectClaimedPhysicalRoot(engine, sourceId, additionalRoot, opts.operation, hostIdFor(engine), opts.requestedPath);
+  return bindings;
+}
+
+/** #8625: the checkout root a claim of `path` reserves (its Git top, as claimWorktree resolves it), or null for a missing path. */
+export function claimedWorktreeRoot(path: string): string | null {
+  let root: string;
+  try { root = realpathSync(path); } catch { return null; }
+  if (!checkoutGitMetadata(root)) return root;
+  try { return realpathSync(discoverGitRoot(root)); } catch { return root; }
+}
+
+/**
+ * #8625: a stamp with no reservation beside it refuses the claim of `root` as a copied marker, named
+ * `physical_root_moved` when it is a checkout of this host that moved. The claim reserves `root` itself only when no
+ * local binding encloses it (otherwise it reuses that worktree's root), so only then does this predict the refusal.
+ */
+export async function inspectClaimedPhysicalRoot(engine: BrainEngine, sourceId: string, root: string, operation: 'add' | 'claim', hostId: string | null, requestedPath?: string): Promise<void> {
+  const local = hostId ? await engine.executeRaw<{ local_path: string | null }>('SELECT local_path FROM persistence_host_bindings WHERE host_id=$1::uuid', [hostId]) : [];
+  if (local.some(row => row.local_path && containsPath(row.local_path, root))) return;
+  const foreign = await foreignPhysicalRootRefusalFor(engine, root, { sourceId, operation, requestedPath });
+  if (foreign) throw foreign;
+  if (!existsSync(join(root, PHYSICAL_ROOT_MARKER)) || readPhysicalRootReservation(root)) return;
+  throw await movedPhysicalRootRefusal(engine, root, { sourceId, operation }, hostId) ?? physicalRootError();
 }
 
 /**
@@ -89,7 +170,7 @@ export async function lockTopologyRows(tx: BrainEngine, sourceId: string, bindin
   const ids = bindings.map(b => b.worktree_id).sort();
   const owners = await tx.executeRaw<{ id: string; owner_host_id: string; state: string; owner_epoch:string;topology_generation:string }>(
     'SELECT id,owner_host_id,state,owner_epoch,topology_generation FROM persistence_worktrees WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [ids]);
-  if (owners.length !== ids.length || owners.some(row => row.owner_host_id !== localHostId() || row.state !== 'active')) {
+  if (owners.length !== ids.length || owners.some(row => row.owner_host_id !== hostIdFor(tx) || row.state !== 'active')) {
     throw opError('recovery_required', 'The affected worktree is draining, recovering, or changed ownership.',
       `A worktree holding source ${sourceId} is draining, recovering, or now owned by another host, so the lifecycle change rolled back and nothing changed. Check its state with the command in fix; once it is active on this host, run the same lifecycle command again with the same request_id.`,
       {fix:ownerStatusFix(sourceId)});
@@ -106,7 +187,7 @@ export async function lockTopologyRows(tx: BrainEngine, sourceId: string, bindin
     if(before.unbound){
       const [member]=await tx.executeRaw('SELECT source_id FROM persistence_source_bindings WHERE worktree_id=$1::uuid LIMIT 1',[before.worktree_id]);
       const [host]=await tx.executeRaw<{local_path:string;coordination_path:string}>(
-        'SELECT local_path,coordination_path FROM persistence_host_bindings WHERE worktree_id=$1::uuid AND host_id=$2::uuid',[before.worktree_id,localHostId()]);
+        'SELECT local_path,coordination_path FROM persistence_host_bindings WHERE worktree_id=$1::uuid AND host_id=$2::uuid',[before.worktree_id,hostIdFor(tx)]);
       const owner=owners.find(owner=>owner.id===before.worktree_id)!;
       if(member||host?.local_path!==before.local_path||host.coordination_path!==before.coordination_path
         ||String(owner.owner_epoch)!==String(before.owner_epoch)||String(owner.topology_generation)!==String(before.topology_generation))
@@ -133,11 +214,11 @@ export async function topologyCanonicalStamp(tx:BrainEngine,worktreeId:string):P
   return row.stamp;
 }
 
-/** No provider or filesystem wait occurs while these database guards are held. */
-export async function settleTopologyRequests(tx: BrainEngine, sources: string[], worktrees: string[], principal: string): Promise<number> {
+/** Read-only half of settleTopologyRequests: refuses while a publication, recovery or blocking effect is unfinished. */
+export async function assertTopologyRequestsSettled(tx: BrainEngine, sources: string[], worktrees: string[]): Promise<WriteRequest[]> {
   const requests = await tx.executeRaw<WriteRequest>(`SELECT * FROM persistence_requests
     WHERE (source_id=ANY($1::text[]) OR worktree_id=ANY($2::uuid[]))
-      AND (state IN ('queued','running','recovering') OR recovery IS NOT NULL) ORDER BY sequence`, [sources,worktrees]);
+      AND (state IN ('queued','deferred','running','recovering') OR recovery IS NOT NULL) ORDER BY sequence`, [sources,worktrees]);
   const busy = requests.find(row => row.state === 'running' || row.state === 'recovering' || row.recovery != null);
   if (busy) {
     throw opError('write_pending', 'Publication must finish or recover before source lifecycle can proceed.',
@@ -153,7 +234,13 @@ export async function settleTopologyRequests(tx: BrainEngine, sources: string[],
       `Effect ${blocked.id} on source ${source} (a queued withdrawal mirror, a running effect or one holding a recovery record) has not finished, so the lifecycle change rolled back and nothing changed. The owner's effect worker settles it; check it with the command in fix, which lists it with its page and request. Then run the same lifecycle command again with the same request_id.`,
       {fix:ownerStatusFix(source)});
   }
-  const pending = requests.filter(row => row.state === 'queued');
+  return requests;
+}
+
+/** No provider or filesystem wait occurs while these database guards are held. */
+export async function settleTopologyRequests(tx: BrainEngine, sources: string[], worktrees: string[], principal: string): Promise<number> {
+  const requests = await assertTopologyRequestsSettled(tx, sources, worktrees);
+  const pending = requests.filter(row => row.state === 'queued' || row.state === 'deferred');
   // Revocation and publication use the same principal rows. Administrative
   // invalidation may terminate revoked work but still respects guard ordering.
   const principals = new Map(pending.map(row => [`${row.principal_kind}:${row.principal_id}`,requestPrincipal(row)]));

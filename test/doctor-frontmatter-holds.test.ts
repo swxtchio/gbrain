@@ -182,6 +182,8 @@ test('a deadline-partial frontmatter scan reports pending, never clean or explic
   const now: WaveFinding = { spec, check, state: 'finding' };
   expect(classifyWaveFindings([now], [now], { repairs: [], repairs_skipped: [] })).toEqual([expect.objectContaining({
     check_id: 'frontmatter_repairable', class: 'pending', repair_kind: 'frontmatter', instruction: expect.stringContaining('GBRAIN_DOCTOR_FM_TIMEOUT_MS') })]);
+  // #13732: without the override doctor's own deadline can stop the rerun first.
+  expect(classifyWaveFindings([now], [now], { repairs: [], repairs_skipped: [] })[0]!.instruction).toContain('gbrain doctor --only frontmatter_repairable --budget-ms 0');
 
   const clean = frontmatterRepairableFromReport({ ...report, per_source: [{ ...report.per_source[0]!, repairable: { files: 0, by_code: {}, sample: [] } }] }, 1000);
   expect(clean.status).toBe('warn');
@@ -218,6 +220,9 @@ test('post-upgrade: a source a file blocked is told the next sync recovers it, w
     + `to do it now run gbrain sync --source ${s.id} --no-pull.`);
   expect(banner).toContain(`gbrain repair frontmatter --source ${s.id}`);
 
-  expect(await s.sync()).toMatchObject({ status: 'first_sync', held_count: 1, converted_from_failed: [failed!.request_id] });
+  // #6712 PR 4b: no cursor converts in place; the next pass holds the file, imports the rest and leaves the old receipt as it was.
+  expect(await s.sync()).toMatchObject({ status: 'first_sync', held_count: 1, held: [{ code: 'invalid_frontmatter' }] });
+  expect(await engine.executeRaw('SELECT state,error_code,error_message FROM persistence_requests WHERE request_id=$1::uuid', [failed!.request_id]))
+    .toEqual([{ state: 'failed', error_code: 'invalid_params', error_message: 'Invalid YAML frontmatter: bad indentation of a mapping entry (3:1)' }]);
   expect((await postUpgradeRecoveryBanner(engine, 'host')).join('\n')).not.toContain('frontmatter_holds:');
 }), 180_000);

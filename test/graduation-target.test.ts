@@ -23,6 +23,7 @@ import {
   targetIdentity, targetProbeBlockers,
 } from '../src/core/persistence/graduation-target.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+import { LAST_KNOWN_OP, queueRefresh } from '../src/commands/doctor/last-known.ts';
 
 const SECRET = 's3cr3t-Pa55';
 const thrown = (fn: () => unknown): Record<string, any> => {
@@ -116,6 +117,14 @@ describe('plan blockers from a probe', () => {
     expect(targetProbeBlockers({ ...probe, role: { name: 'postgres', superuser: true, bypassRls: true } }, routes)).toEqual([]);
   });
 
+  test('a server without a Data API role needs neither BYPASSRLS nor the auto-RLS event trigger (#13986)', () => {
+    const probe: TargetProbe = { ...baseProbe, vector: { installed: '0.8.0', available: '0.8.0', halfvec: true },
+      role: { name: 'gbrain_app', superuser: false, bypassRls: false }, autoRls: { eventTrigger: false, functionOwner: 'postgres' } };
+    expect(targetProbeBlockers({ ...probe, dataApi: false }, routes)).toEqual([]);
+    expect(targetProbeBlockers({ ...probe, dataApi: true }, routes).map(b => b.id)).toEqual(['bypassrls', 'auto_rls_event_trigger']);
+    expect(targetProbeBlockers({ ...probe, dataApi: false, autoRls: { eventTrigger: true, functionOwner: 'postgres' } }, routes)).toEqual([]);
+  });
+
   test('auth failure, unreachable DDL route and the forced bypass', () => {
     const auth = thrown(() => assertTargetReachable({ ...baseProbe, auth: false, error: { code: '28P01', message: 'password authentication failed' } }, routes));
     expect(auth).toMatchObject({ code: 'graduation_target_auth_failed' });
@@ -171,6 +180,10 @@ describe.skipIf(!databaseUrl)('Postgres probes and the route cross-check', () =>
       const seeded = await probeTarget(routes);
       expect(seeded).toMatchObject({ empty: true, gbrainSchema: true, nonEmptyTables: [] });
       expect(seeded.embeddingColumns.map(c => `${c.relation}.${c.column}`)).toEqual(expect.arrayContaining(['content_chunks.embedding', 'facts.embedding']));
+      // #7142: a doctor run's last known results and its queued refresh are not brain data.
+      await engine.executeRaw(`INSERT INTO op_checkpoints (op, fingerprint, completed_keys) VALUES ($1, 'queue_health', '[{}]'::jsonb), ($1, 'schema_version', '[{}]'::jsonb)`, [LAST_KNOWN_OP]);
+      expect(await queueRefresh(engine)).not.toBeNull();
+      expect(await probeTarget(routes)).toMatchObject({ empty: true, nonEmptyTables: [] });
       await engine.executeRaw("INSERT INTO sources (id, name) VALUES ('notes', 'Notes')");
       await engine.executeRaw("UPDATE persistence_brain SET enabled = true");
       const used = await probeTarget(routes);

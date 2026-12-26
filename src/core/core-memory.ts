@@ -16,15 +16,19 @@
  */
 import { createHash } from 'node:crypto';
 import type { BrainEngine } from './engine.ts';
+import { withEngineScope } from './engine-scope.ts';
 import { sanitizeRemoteBody } from './remote-body.ts';
-import { privatePagesFilterFragment } from './search/private-visibility.ts';
+import { currentOwnerOnlyForm, privatePagesFilterForCaller, remoteReadFloorSql } from './search/private-visibility.ts';
+import { ownerOnlyPageSql } from './access/owner-only.ts';
 import { quarantineFilterFragment } from './quarantine.ts';
 import { compareTrust, OWNER_TIER_FLOOR, type TrustTier } from './trust/tier.ts';
 import type { ReadEligibility } from './eligibility/policy.ts';
 import { proactiveEligibility } from './eligibility/registry.ts';
-import { activationSuppressedSql, pageEligibleSql } from './eligibility/sql.ts';
+import { activationSuppressedSql, pageEligibleSql, rederiveHiddenSql } from './eligibility/sql.ts';
 import { compactTrustLabel, needsDataEnvelope, renderTrustedText, trustFields } from './eligibility/labels.ts';
 import { PAGE_MAX_BYTES } from './page-size-policy.ts';
+import { heldRowsForCaller } from './eligibility/fence-overlay.ts';
+import { CORE_BLOCK_FOOTER, CORE_BLOCK_HEADER_PREFIX } from './context/pack-headings.ts';
 
 export const CORE_DEFAULT_MAX_CHARS = 4000;
 export const CORE_MIN_MAX_CHARS = 500;
@@ -115,13 +119,15 @@ export interface CorePageInput {
   /** #5575 A6: the page's trust tier and short write origin; below `operator_curated` the header carries its label. */
   trust_tier?: TrustTier;
   origin?: string;
+  /** GST-2957: fence rows held from the reader (heldRowsForCaller), left out of the rendered text. */
+  omitRows?: ReadonlySet<number>;
 }
 
 export interface CorePage extends CorePageInput { priority: number; rendered: string; chars: number }
 
 /** The rendered unit: title header plus the remote-safe compiled truth. */
 export function renderCorePage(page: CorePageInput): string {
-  const body = sanitizeRemoteBody(page.compiled_truth ?? '').trim();
+  const body = sanitizeRemoteBody(page.compiled_truth ?? '', { omitRows: page.omitRows }).trim();
   const title = (page.title || page.slug).replace(/\s+/g, ' ').trim();
   const label = page.trust_tier && compareTrust(page.trust_tier, OWNER_TIER_FLOOR) < 0
     ? ` ${compactTrustLabel({ trust_tier: page.trust_tier, origin: page.origin ?? 'legacy' })}` : '';
@@ -150,13 +156,13 @@ export interface CoreBlock {
   text: string;
   chars_used: number;
   chars_limit: number;
-  pages: Array<{ source_id: string; slug: string; title: string; chars: number }>;
+  pages: Array<{ source_id: string; slug: string; title: string; chars: number; revision?: string | null }>;
   truncated: boolean;
   omitted: Array<{ source_id: string; slug: string; reason: 'budget' | 'page_limit' | 'withheld' }>;
   revision: string;
 }
 
-export const CORE_BLOCK_FOOTER = 'Owner-designated pages, loaded in every session. Edit with edit_page (exact text, expected_revision) and keep them lean: detail belongs in linked pages. Only the owner adds or removes core pages (gbrain core add|remove).';
+export { CORE_BLOCK_FOOTER, CORE_BLOCK_HEADER_PREFIX };
 
 /** sha256 over the rendered pages and the limit, so any visible change moves it. */
 export function coreRevision(pages: readonly Pick<CorePage, 'source_id' | 'slug' | 'rendered' | 'priority'>[], maxChars: number): string {
@@ -198,7 +204,7 @@ export function renderCoreBlock(input: readonly CorePage[], opts: RenderCoreBloc
   if (kept.length === 0 && omitted.length === 0) {
     return { text: '', chars_used: 0, chars_limit: opts.maxChars, pages: [], truncated: false, omitted, revision };
   }
-  const lines: string[] = [`## Core memory (always loaded) — ${used.toLocaleString('en-US')}/${opts.maxChars.toLocaleString('en-US')} chars`];
+  const lines: string[] = [`${CORE_BLOCK_HEADER_PREFIX} — ${used.toLocaleString('en-US')}/${opts.maxChars.toLocaleString('en-US')} chars`];
   const notices = opts.notices ?? [];
   for (const n of notices.slice(0, MAX_NOTICE_LINES)) lines.push(`> ${n}`);
   if (notices.length > MAX_NOTICE_LINES) lines.push(`> +${notices.length - MAX_NOTICE_LINES} more remote edits; review with gbrain core diff`);
@@ -211,7 +217,10 @@ export function renderCoreBlock(input: readonly CorePage[], opts: RenderCoreBloc
   const text = `${lines.join('\n')}\n\n${body}${body ? '\n\n' : ''}${CORE_BLOCK_FOOTER}`;
   return {
     text, chars_used: used, chars_limit: opts.maxChars,
-    pages: kept.map(p => ({ source_id: p.source_id, slug: p.slug, title: p.title, chars: p.chars })),
+    pages: kept.map(p => ({
+      source_id: p.source_id, slug: p.slug, title: p.title, chars: p.chars,
+      ...(p.revision !== undefined ? { revision: p.revision } : {}),
+    })),
     truncated: overBudget.length > 0, omitted, revision,
   };
 }
@@ -222,6 +231,8 @@ export interface ListCorePagesOpts {
   /** Restrict to these sources; omitted = every source in the brain. */
   sourceIds?: readonly string[];
   excludePrivate?: boolean;
+  /** A remote read: `excludePrivate` applies the caller's policy instead of the plain privacy fragment. */
+  forCaller?: boolean;
   /** Exclude one page (the page being written, measured separately). */
   exclude?: { sourceId: string; slug: string };
   /**
@@ -231,10 +242,12 @@ export interface ListCorePagesOpts {
    * Accounting reads (coreUsage) leave it unset.
    */
   eligibility?: ReadEligibility;
+  /** GST-2957: the reader's OperationContext.remote; a reader whose fact reads are world-only (worldOnlyFacts) gets no held rows. */
+  remote?: boolean;
 }
 
 interface CoreRow { id: number | string; source_id: string; slug: string; title: string | null; compiled_truth: string | null; frontmatter: unknown; withdrawn: boolean;
-  body_storage: string | null; body_bytes: number | string | null;
+  revision: string | null; body_storage: string | null; body_bytes: number | string | null;
   trust_tier?: string; write_origin?: unknown; suppressed?: boolean }
 
 /**
@@ -243,7 +256,7 @@ interface CoreRow { id: number | string; source_id: string; slug: string; title:
  */
 export async function listCorePages(exec: RawExec, opts: ListCorePagesOpts = {}): Promise<Array<CorePage & { suppressed?: boolean }>> {
   const params: unknown[] = [];
-  const where = [`p.deleted_at IS NULL`, `p.frontmatter @> '{"always_load": true}'::jsonb`];
+  const where = [`p.deleted_at IS NULL`, rederiveHiddenSql('pages', 'p'), `p.frontmatter @> '{"always_load": true}'::jsonb`];
   if (opts.sourceIds) {
     params.push([...opts.sourceIds]);
     where.push(`p.source_id = ANY($${params.length}::text[])`);
@@ -252,14 +265,16 @@ export async function listCorePages(exec: RawExec, opts: ListCorePagesOpts = {})
     params.push(opts.exclude.sourceId, opts.exclude.slug);
     where.push(`NOT (p.source_id = $${params.length - 1} AND p.slug = $${params.length})`);
   }
-  if (opts.excludePrivate) where.push(privatePagesFilterFragment('p'));
+  if (opts.excludePrivate) where.push(opts.forCaller ? privatePagesFilterForCaller('p') : remoteReadFloorSql('p'));
   const policy = opts.eligibility;
   if (policy) where.push(quarantineFilterFragment('p'), pageEligibleSql('p', { floor: policy.floor }));
   const trustCols = policy
     ? `p.trust_tier, p.write_origin, ${policy.suppressFlagged ? activationSuppressedSql('pages', 'p') : 'false'} AS suppressed,` : '';
   const rows = await exec.executeRaw<CoreRow>(
-    `SELECT p.id, p.source_id, p.slug, p.title, p.compiled_truth, p.frontmatter, p.body_storage, p.body_bytes, ${trustCols}
-        EXISTS (SELECT 1 FROM fact_withdrawals w WHERE w.source_id = p.source_id AND (w.subject = '*' OR w.subject = p.slug)) AS withdrawn
+    `SELECT p.id, p.source_id, p.slug, p.title, p.compiled_truth, p.frontmatter, p.body_storage, p.body_bytes,
+        p.knowledge_revision::text AS revision, ${trustCols}
+        (EXISTS (SELECT 1 FROM fact_withdrawals w WHERE w.source_id = p.source_id AND (w.subject = '*' OR w.subject = p.slug))
+          OR EXISTS (SELECT 1 FROM fact_purges fp WHERE fp.source_id = p.source_id AND (fp.subject = '*' OR fp.subject = p.slug))) AS withdrawn
       FROM pages p WHERE ${where.join(' AND ')} ORDER BY p.source_id, p.slug LIMIT ${CORE_MAX_PAGES * 4}`, params);
   const pages: Array<CorePage & { suppressed?: boolean }> = [];
   for (const r of rows) {
@@ -280,13 +295,27 @@ export async function listCorePages(exec: RawExec, opts: ListCorePagesOpts = {})
     } else if (segmented) {
       compiled = (await (await import('./page-body/ingest.ts')).materializeSegmentedBody(exec, Number(r.id), r.source_id)).compiled_truth;
     }
+    const omitRows = opts.remote === undefined ? undefined : await heldRowsForCaller(exec, opts.remote, { sourceId: r.source_id, slug: r.slug, compiled_truth: compiled });
     pages.push(toCorePage({
-      source_id: r.source_id, slug: r.slug, title: r.title ?? r.slug, compiled_truth: compiled,
+      source_id: r.source_id, slug: r.slug, title: r.title ?? r.slug, compiled_truth: compiled, ...(omitRows?.size ? { omitRows } : {}),
       frontmatter: typeof r.frontmatter === 'string' ? JSON.parse(r.frontmatter) : r.frontmatter,
+      revision: r.revision ?? null,
       ...(policy ? trustFields(r.trust_tier, r.write_origin) : {}),
     }));
   }
   return pages;
+}
+
+/**
+ * Which always-loaded pages of these sources are not owner-only, as a digest for the core cache identity, so a cached page
+ * that drops out changes it: a page becomes owner-only without an edit of its own when an input it was made from is
+ * recorded, or its source is marked.
+ */
+export async function coreMembersDigest(engine: BrainEngine, sourceIds: readonly string[]): Promise<string> {
+  const [row] = await withEngineScope(engine, () => engine.executeRaw<{ digest: string | null }>(
+    `SELECT md5(string_agg(p.id::text, ',' ORDER BY p.id)) AS digest FROM pages p
+      WHERE p.deleted_at IS NULL AND p.frontmatter @> $2::text::jsonb AND p.source_id = ANY($1::text[]) AND NOT ${ownerOnlyPageSql('p', currentOwnerOnlyForm())}`, [[...sourceIds], '{"always_load": true}']));
+  return row?.digest ?? 'none';
 }
 
 /** The sources a session sees: `default` plus the session source. */
@@ -300,10 +329,13 @@ export interface LoadCoreBlockOpts {
   /** Federated grant; when set, only these sources render. */
   allowedSources?: readonly string[] | null;
   excludePrivate?: boolean;
+  forCaller?: boolean;
   notices?: string[];
   settings?: CoreSettings;
   /** #5575: the caller's proactive eligibility (token floor); absent, the `core_delivery` surface policy applies. */
   eligibility?: ReadEligibility;
+  /** GST-2957: the reader's OperationContext.remote; a reader whose fact reads are world-only (worldOnlyFacts) gets no held rows. */
+  remote?: boolean;
 }
 
 /** Credential-like PII withholds the page; contact details and private paths are redacted in place. */
@@ -358,19 +390,21 @@ export function coreNoticeLine(n: { source_id: string; slug: string; revision: s
 
 /** The block a session receives; empty text when core is disabled or empty. */
 export async function loadCoreBlock(engine: BrainEngine, opts: LoadCoreBlockOpts = {}): Promise<CoreBlock & { enabled: boolean; activation_withheld?: number }> {
-  const settings = opts.settings ?? await readCoreSettings(engine);
-  if (!settings.enabled) {
-    return { text: '', chars_used: 0, chars_limit: settings.maxChars, pages: [], truncated: false, omitted: [], revision: 'disabled', enabled: false };
-  }
-  const sourceIds = sessionCoreSources(opts.sessionSourceId, opts.allowedSources ?? null);
-  const eligibility = opts.eligibility ?? await proactiveEligibility({ engine }, 'core_delivery');
-  const all = await listCorePages(engine, { sourceIds, excludePrivate: opts.excludePrivate ?? true, eligibility });
-  const listed = all.filter(p => !p.suppressed);
-  const suppressed = all.filter(p => p.suppressed).map(p => ({ source_id: p.source_id, slug: p.slug, family: 'unconfirmed agent-written instruction (gbrain trust review)' }));
-  const { pages, withheld } = await applyCoreSensitivity(listed);
-  const notices = opts.notices ?? (listed.length ? (await pendingCoreNotices(engine, sourceIds)).map(coreNoticeLine) : []);
-  return { ...renderCoreBlock(pages, { maxChars: settings.maxChars, notices, withheld: [...withheld, ...suppressed] }), enabled: true,
-    ...(suppressed.length ? { activation_withheld: suppressed.length } : {}) };
+  return withEngineScope(engine, async () => {
+    const settings = opts.settings ?? await readCoreSettings(engine);
+    if (!settings.enabled) {
+      return { text: '', chars_used: 0, chars_limit: settings.maxChars, pages: [], truncated: false, omitted: [], revision: 'disabled', enabled: false };
+    }
+    const sourceIds = sessionCoreSources(opts.sessionSourceId, opts.allowedSources ?? null);
+    const eligibility = opts.eligibility ?? await proactiveEligibility({ engine }, 'core_delivery');
+    const all = await listCorePages(engine, { sourceIds, excludePrivate: opts.excludePrivate ?? true, forCaller: opts.forCaller, eligibility, remote: opts.remote });
+    const listed = all.filter(p => !p.suppressed);
+    const suppressed = all.filter(p => p.suppressed).map(p => ({ source_id: p.source_id, slug: p.slug, family: 'unconfirmed agent-written instruction (gbrain trust review)' }));
+    const { pages, withheld } = await applyCoreSensitivity(listed);
+    const notices = opts.notices ?? (listed.length ? (await pendingCoreNotices(engine, sourceIds)).map(coreNoticeLine) : []);
+    return { ...renderCoreBlock(pages, { maxChars: settings.maxChars, notices, withheld: [...withheld, ...suppressed] }), enabled: true,
+      ...(suppressed.length ? { activation_withheld: suppressed.length } : {}) };
+  });
 }
 
 /** Brain-wide accounting used by the write-path guard and `gbrain core status`. */

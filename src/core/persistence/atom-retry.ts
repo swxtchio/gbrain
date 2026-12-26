@@ -3,6 +3,7 @@ import type { BrainEngine } from '../engine.ts';
 import { opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import type { Action } from '../agent-output.ts';
+import type { GenerationKey } from '../generations/contract.ts';
 import { atomRetryInputKey, managedAtomSession, publishManagedAtoms, readAtomOrigin, resumeManagedAtoms, type AtomIntent, type ManagedAtomRetirement } from './atom-maintenance.ts';
 import { isWriteReceipt, type WriteReceipt } from './types.ts';
 import { anyAbortSignal } from '../abort-signals.ts';
@@ -14,6 +15,8 @@ const drainFix = (sourceId: string): Action => ({
   argv: ['gbrain', 'dream', '--drain', '--source', sourceId, '--json'], consent: ['paid'], actor: 'agent', requires_exclusive: false,
   why: `Re-reads source ${sourceId}'s current content and extracts its atom backlog under a new run; extraction calls the configured LLM.`,
 });
+const assignFix = (sourceId: string): Action => readFix(`Lists the captured sessions held without a source and previews mapping them to ${sourceId}; writes nothing.`,
+  { argv: ['gbrain', 'sweep', '--assign-corpus', sourceId] });
 const pageFix = (sourceId: string, slug: string): Action => readFix(`Shows which page holds ${slug} in source ${sourceId} now, with its revision, read-only.`,
   { argv: ['gbrain', 'get', '--source', sourceId, '--', slug] });
 
@@ -53,13 +56,26 @@ export async function retryManagedAtomBatch(engine: BrainEngine, sourceId: strin
       stop = anyAbortSignal(opts.signal ? [opts.signal, lockSignal] : [lockSignal]);
       check();
       const wait = new MaintenanceWriteWait(opts.deadlineAtMs ?? null);
-      const session = await managedAtomSession(engine, sourceId, { requestId, retryId }, wait);
+      const session = await managedAtomSession(engine, sourceId, { requestId, retryId }, wait, stop.signal);
       check();
       if (!session?.retry) throw opError('invalid_params', 'Explicit atom retry requires a managed source.',
         `Source ${sourceId} is not under managed persistence, so retained atom batch ${requestId} cannot be retried there; nothing was started. Run the ordinary atom drain for the source instead (it calls the configured LLM, so confirm the spend).`,
         { fix: drainFix(sourceId) });
       const retry = session.retry;
       const origin = retry.origin;
+      if (origin.kind === 'transcript') {
+        const cfg = await (await import('../config.ts')).loadConfigWithEngine(engine) as unknown as { dream?: { synthesize?: { session_corpus_dir?: string } } } | null;
+        const { transcriptSourceHold } = await import('../cycle/synthesize-source-routing.ts');
+        const hold = await transcriptSourceHold(engine, origin.locator, { corpusDir: cfg?.dream?.synthesize?.session_corpus_dir ?? null, sourceId });
+        check();
+        if (hold) throw opError('transcript_source_mismatch', `The transcript of atom batch ${requestId} does not belong to source ${sourceId}, so nothing was started.`,
+          hold.owner
+            ? `Transcript ${origin.locator} is a captured session of source ${hold.owner}; its atoms are extracted only by a run for that source, never retried into ${sourceId}. Run the atom drain for ${hold.owner} instead (it calls the configured LLM, so confirm the spend).`
+            : hold.reason === 'transcript_outside_corpus'
+              ? `Transcript ${origin.locator} is not in the session corpus, and only source default reads transcripts from outside it, so the batch is not retried into ${sourceId}. Read the batch's receipt and report it to the user.`
+              : `Transcript ${origin.locator} is a captured session with no known source (${hold.reason}), so its atoms are not retried into ${sourceId}. Ask the user which source the session belongs to; gbrain sweep --assign-corpus <source> maps it, then a run for that source extracts it.`,
+          { reason: hold.reason, fix: hold.owner ? drainFix(hold.owner) : hold.reason === 'transcript_outside_corpus' ? receiptFix(requestId) : assignFix(sourceId) });
+      }
       const item = origin.kind === 'page'
         ? { kind: 'page' as const, slug: origin.locator, content: (await engine.readPageSnapshot(origin.locator, { sourceId }))?.page.compiled_truth ?? '', contentHash: origin.contentHash }
         : { kind: 'transcript' as const, filePath: origin.locator, content: readFileSync(origin.locator, 'utf8'), contentHash: origin.contentHash };
@@ -79,6 +95,9 @@ export async function retryManagedAtomBatch(engine: BrainEngine, sourceId: strin
       const saved = retry.rows.filter(row => row.intent?.kind === 'managed_atom_page');
       const deleted = retry.rows.filter(row => row.intent?.kind === 'managed_atom_delete');
       if (saved.length || deleted.length) {
+        const batchGenerationKey = retry.rows
+          .map(row => { const intent = row.intent as AtomIntent | undefined; return intent?.generationKey ?? intent?.retainedGenerationKey; })
+          .find((k): k is GenerationKey => Boolean(k));
         const atoms: Parameters<typeof publishManagedAtoms>[3] = [];
         for (const row of saved) {
           const p = row.intent as AtomIntent;
@@ -97,7 +116,10 @@ export async function retryManagedAtomBatch(engine: BrainEngine, sourceId: strin
           if (typeof p.content !== 'string') throw opError('storage_error', 'The retained atom publication content is unavailable.',
             `The receipt of atom page ${row.slug} (request ${row.request_id}) no longer holds its content (the retained payload expired), so the retry cannot republish it; nothing was published. Read the batch's receipt, then run a fresh atom drain for source ${sourceId}.`,
             { fix: receiptFix(requestId) });
-          atoms.push({ slug: row.slug, content: p.content, links: p.links ?? [], expectedTarget: { pageId, revision } });
+          const atomGenerationKey = p.generationKey ?? batchGenerationKey;
+          atoms.push({ slug: row.slug, content: p.content, links: p.links ?? [], expectedTarget: { pageId, revision },
+            ...(typeof p.requested_visibility === 'string' ? { requestedVisibility: p.requested_visibility } : {}),
+            ...(atomGenerationKey ? { generationKey: atomGenerationKey } : {}) });
         }
         const retirements: ManagedAtomRetirement[] = [];
         for (const row of deleted) {

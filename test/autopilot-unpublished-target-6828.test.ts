@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseSemver } from '../src/core/semver.ts';
 import { VERSION } from '../src/version.ts';
+import { writeChannelCache } from './helpers/update-cache.ts';
 
 const REPO = join(import.meta.dir, '..');
 const AUTOPILOT_TS = join(REPO, 'src', 'commands', 'autopilot.ts');
@@ -53,9 +54,9 @@ function harness(label: string, opts: { spec?: string; cache?: string } = {}): H
   writeFileSync(join(dotG, 'config.json'), JSON.stringify({
     engine: 'pglite',
     database_path: join(dotG, 'brain.pglite'),
-    self_upgrade: { mode: 'auto', quiet_hours: { start: hour, end: (hour + 2) % 24, tz: 'UTC' } },
+    self_upgrade: { mode: 'auto', channel: 'alpha', quiet_hours: { start: hour, end: (hour + 2) % 24, tz: 'UTC' } },
   }));
-  if (opts.cache) writeFileSync(join(dotG, 'last-update-check'), `${opts.cache}\n`);
+  if (opts.cache) writeChannelCache(dotG, opts.cache);
 
   const bunInstall = join(root, 'bunhome');
   const globalRoot = join(bunInstall, 'install', 'global');
@@ -64,7 +65,10 @@ function harness(label: string, opts: { spec?: string; cache?: string } = {}): H
   writeFileSync(join(globalRoot, 'package.json'), JSON.stringify({ dependencies: { gbrain: opts.spec ?? 'github:garrytan/gbrain#latest-stable' } }));
   writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: 'gbrain', repository: { url: 'git+https://github.com/garrytan/gbrain.git' } }));
 
-  const driver = join(pkgDir, 'src', 'cli.ts');
+  // #10536: the upgrade's post-swap checks run the package's own src/cli.ts, so it stands in for the installed release by
+  // handing off to the gbrain recorder on PATH; the autopilot driver lives beside it.
+  writeFileSync(join(pkgDir, 'src', 'cli.ts'), "const r = Bun.spawnSync(['gbrain', ...process.argv.slice(2)], { stdio: ['inherit', 'inherit', 'inherit'] });\nprocess.exit(r.exitCode ?? 1);\n");
+  const driver = join(pkgDir, 'src', 'autopilot-driver.ts');
   writeFileSync(driver, [
     'const fetched: string[] = [];',
     'globalThis.fetch = (async (url: unknown) => {',
@@ -78,7 +82,7 @@ function harness(label: string, opts: { spec?: string; cache?: string } = {}): H
     'const realExit = process.exit.bind(process);',
     "process.exit = ((code?: number) => { console.log('FETCHED ' + JSON.stringify(fetched)); console.log('EXIT_CALLED ' + code); realExit(code); }) as typeof process.exit;",
     `const { attemptAutopilotSelfUpgrade } = await import(${JSON.stringify(AUTOPILOT_TS)});`,
-    `await attemptAutopilotSelfUpgrade({ kind: 'pglite', db: { query: async () => ({ rows: [] }) } } as never, 'pglite', ${JSON.stringify(join(root, 'autopilot.lock'))});`,
+    `await attemptAutopilotSelfUpgrade({ kind: 'pglite', db: { query: async () => ({ rows: [] }) }, readCycleLocks: async () => [] } as never, 'pglite', ${JSON.stringify(join(root, 'autopilot.lock'))});`,
     "console.log('FETCHED ' + JSON.stringify(fetched));",
     "console.log('RETURNED');",
     '',
@@ -116,6 +120,9 @@ function harness(label: string, opts: { spec?: string; cache?: string } = {}): H
     '  --version) echo "gbrain ${FAKE_INSTALLED_VERSION}"; exit 0;;',
     '  --help) exit "${FAKE_HELP_EXIT:-0}";;',
     `  upgrade) shift; exec "${process.execPath}" "${upgradeDriver}" "$@";;`,
+    // The addon install records whether the swap receipt still exists: it does inside the swap, and settling the
+    // swap deletes it. FAKE_ADDON_EXIT makes the install fail.
+    `  engine) if [ -e "$GBRAIN_HOME/.gbrain/swap-receipt.json" ]; then r=present; else r=absent; fi; printf 'addon-install swap-receipt=%s\\n' "$r" >> "${argvLog}"; exit "\${FAKE_ADDON_EXIT:-0}";;`,
     'esac',
     'exit 0',
     '',
@@ -148,14 +155,14 @@ async function run(h: Harness, script: string, env: Record<string, string> = {})
     ? readdirSync(auditDir).flatMap((f) => readFileSync(join(auditDir, f), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)))
     : [];
   const config = JSON.parse(readFileSync(join(h.home, '.gbrain', 'config.json'), 'utf8'));
-  const cachePath = join(h.home, '.gbrain', 'last-update-check');
+  const cachePath = join(h.home, '.gbrain', 'update-check.alpha.json');
   return {
     code, out, err, audit,
     su: config.self_upgrade,
     calls: readFileSync(h.argvLog, 'utf8').split('\n').filter(Boolean),
     fetched: JSON.parse(/FETCHED (.*)/.exec(out)?.[1] ?? '[]') as string[],
-    cache: existsSync(cachePath) ? readFileSync(cachePath, 'utf8').trim() : null,
-    upgradeState: existsSync(join(h.root, '.gbrain', 'upgrade-state.json')),
+    cache: existsSync(cachePath) ? JSON.parse(readFileSync(cachePath, 'utf8')).marker : null,
+    upgradeState: existsSync(join(h.home, '.gbrain', 'upgrade-state.json')),
     justUpgraded: existsSync(join(h.home, '.gbrain', 'just-upgraded-from')),
   };
 }
@@ -171,7 +178,7 @@ describe('#6828: auto-update while master is ahead of latest-stable', () => {
     expect(tick.cache).toBe(`UP_TO_DATE ${VERSION}`);
     expect(tick.out).toContain('RETURNED');
     expect(tick.out).not.toContain('EXIT_CALLED');
-    expect(tick.calls.filter((c) => c.includes('update gbrain') || c.startsWith('gbrain upgrade'))).toEqual([]);
+    expect(tick.calls.filter((c) => c.includes('update --backend=copyfile gbrain') || c.startsWith('gbrain upgrade'))).toEqual([]);
     expect(tick.audit.some((e) => e.reason === 'swapped; exiting for supervisor relaunch')).toBe(false);
 
     const boot = await run(h, h.bootDriver);
@@ -187,7 +194,7 @@ describe('#6828: auto-update while master is ahead of latest-stable', () => {
     const h = harness('noop', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
     const tick = await run(h, h.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD });
     expect(tick.code, tick.err).toBe(0);
-    expect(tick.calls).toContain('bun update gbrain');
+    expect(tick.calls).toContain('bun update --backend=copyfile gbrain');
     expect(tick.out).toContain('RETURNED');
     expect(tick.out).not.toContain('EXIT_CALLED');
     expect(tick.out).not.toContain('Upgrade complete');
@@ -201,7 +208,7 @@ describe('#6828: auto-update while master is ahead of latest-stable', () => {
     expect(tick.audit.at(-1).reason).toContain('nothing newer was installed');
 
     const again = await run(h, h.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD });
-    expect(again.calls.filter((c) => c === 'bun update gbrain')).toHaveLength(1);
+    expect(again.calls.filter((c) => c === 'bun update --backend=copyfile gbrain')).toHaveLength(1);
     expect(again.su.failed_versions).toBeUndefined();
 
     const boot = await run(h, h.bootDriver);
@@ -236,6 +243,39 @@ describe('#6828: auto-update while master is ahead of latest-stable', () => {
   }, 90_000);
 });
 
+describe('Rust engine addon after an automatic upgrade', () => {
+  test('a real swap on a Rust brain runs the new binary\'s addon install before the relaunch; a PGLite brain does not', async () => {
+    const rust = harness('rust-addon', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
+    const cfgPath = join(rust.home, '.gbrain', 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(readFileSync(cfgPath, 'utf8')), engine: 'rust', database_path: join(rust.home, '.gbrain', 'brain.rust') }));
+    const tick = await run(rust, rust.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD, FAKE_INSTALLED_VERSION: MASTER_AHEAD });
+    expect(tick.out).toContain('EXIT_CALLED 0');
+    expect(tick.calls).toContain('gbrain engine install rust --json');
+    // After the swap is settled (its receipt is gone), so the install never runs under the swap's own time limit.
+    expect(tick.calls).toContain('addon-install swap-receipt=absent');
+    expect(tick.calls.indexOf('gbrain engine install rust --json')).toBeGreaterThan(tick.calls.findIndex((c) => c.startsWith('gbrain upgrade --swap-only')));
+    expect(tick.audit.at(-1)).toMatchObject({ action: 'apply', outcome: 'applied' });
+
+    const pglite = harness('pglite-addon', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
+    const plain = await run(pglite, pglite.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD, FAKE_INSTALLED_VERSION: MASTER_AHEAD });
+    expect(plain.out).toContain('EXIT_CALLED 0');
+    expect(plain.calls.filter((c) => c.startsWith('gbrain engine'))).toEqual([]);
+  }, 90_000);
+
+  test('a failed addon install still relaunches and does not mark the installed release known-bad', async () => {
+    const rust = harness('rust-addon-fail', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
+    const cfgPath = join(rust.home, '.gbrain', 'config.json');
+    writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(readFileSync(cfgPath, 'utf8')), engine: 'rust', database_path: join(rust.home, '.gbrain', 'brain.rust') }));
+    const tick = await run(rust, rust.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD, FAKE_INSTALLED_VERSION: MASTER_AHEAD, FAKE_ADDON_EXIT: '1' });
+    expect(tick.calls).toContain('gbrain engine install rust --json');
+    expect(tick.err).toContain('Run gbrain engine install rust');
+    expect(tick.out).toContain('EXIT_CALLED 0');
+    expect(tick.audit.at(-1)).toMatchObject({ action: 'apply', outcome: 'applied', reason: 'swapped; exiting for supervisor relaunch' });
+    expect(tick.su.failed_versions).toBeUndefined();
+    expect(tick.justUpgraded).toBe(true);
+  }, 90_000);
+});
+
 describe('#6828 review replays', () => {
   const setConfig = (h: Harness, patch: Record<string, unknown>) => {
     const p = join(h.home, '.gbrain', 'config.json');
@@ -249,7 +289,7 @@ describe('#6828 review replays', () => {
     // A directory where the receipt goes: the swap cannot write it and the channel cannot read one.
     mkdirSync(join(h.home, '.gbrain', 'swap-receipt.json'));
     const tick = await run(h, h.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD });
-    expect(tick.calls).toContain('bun update gbrain');
+    expect(tick.calls).toContain('bun update --backend=copyfile gbrain');
     expect(tick.out).not.toContain('EXIT_CALLED');
     expect(tick.su.attempting_version).toBeUndefined();
     expect(tick.su.failed_versions).toBeUndefined();
@@ -262,10 +302,10 @@ describe('#6828 review replays', () => {
     const h = harness('throttle', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
     setConfig(h, { last_check_ts: Date.now() - 25 * 60 * 60 * 1000 });
     const tick = await run(h, h.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD });
-    expect(tick.calls).toContain('bun update gbrain');
+    expect(tick.calls).toContain('bun update --backend=copyfile gbrain');
     setConfig(h, { last_check_ts: Date.now() - 23 * 60 * 60 * 1000 });
     const held = await run(h, h.driver, { FAKE_TARGET_VERSION: MASTER_AHEAD });
-    expect(held.calls.filter((c) => c === 'bun update gbrain')).toHaveLength(1);
+    expect(held.calls.filter((c) => c === 'bun update --backend=copyfile gbrain')).toHaveLength(1);
   }, 90_000);
 
   test('the version the install would get is checked against known-bad, not only the checked version', async () => {
@@ -273,7 +313,7 @@ describe('#6828 review replays', () => {
     const h = harness('gate-installed', { cache: `UPGRADE_AVAILABLE ${VERSION} ${MASTER_AHEAD}` });
     setConfig(h, { failed_versions: [delivered] });
     const tick = await run(h, h.driver, { FAKE_TARGET_VERSION: delivered });
-    expect(tick.calls.filter((c) => c === 'bun update gbrain')).toEqual([]);
+    expect(tick.calls.filter((c) => c === 'bun update --backend=copyfile gbrain')).toEqual([]);
     expect(tick.audit.at(-1)).toMatchObject({ action: 'known_bad', outcome: 'skipped', latest: MASTER_AHEAD });
     expect(tick.audit.at(-1).reason).toContain(delivered);
   }, 90_000);

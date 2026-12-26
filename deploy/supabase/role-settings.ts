@@ -8,7 +8,7 @@
  * Connects with GBRAIN_DIRECT_DATABASE_URL (the :5432 session pooler), which
  * ~/.gbrain/http.env provides.
  */
-import postgres from 'postgres';
+import postgres from '#postgres';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 

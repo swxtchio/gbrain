@@ -20,15 +20,20 @@
  * _brain-filing-rules.json) always ship, mirroring the openclaw bundler.
  *
  * Starter-surface gap snapshot: each bundled skill's frontmatter `tools:`
- * list is compared against the REGISTRATION_SURFACE op set (the plugin lanes
- * serve `--surface full` today, the surface every stdio registration gbrain
- * writes pins; the root plugin manifests must pin the same value). Harness tools (shell/exec/read/write/edit/
+ * list is compared against the PLUGIN_SURFACE op set (the plugin lanes
+ * serve `--surface full`; each root plugin manifest must pin its harness's
+ * PLUGIN_PROFILE). Harness tools (shell/exec/read/write/edit/
  * web_search/web_fetch), literal `gbrain` (CLI usage marker), and unknown
  * non-op names are not MCP ops; `mcp:`-prefixed names count with the prefix
  * stripped. The computed per-skill gap set must equal the `starter_gaps`
  * snapshot recorded in skills/plugin-lanes.json — a new beyond-starter op is
  * a conscious, review-visible curation event, not silent drift. Refresh the
  * snapshot with --write-gaps.
+ *
+ * Unlisted tools: the Claude Code plugin lists only the short tool list
+ * (PLUGIN_PROFILE), so each bundled skill that names any other tool gets one
+ * sentence under its frontmatter saying how to load it. The Codex plugin shares
+ * the tree and lists everything, so the sentence is conditional.
  *
  * Usage:
  *   bun run scripts/generate-plugin-tree.ts --out <dir> [--write-gaps]
@@ -39,8 +44,8 @@
 
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
-import { allowedOpNames } from '../src/mcp/surface.ts';
-import { REGISTRATION_SURFACE } from '../src/core/mcp-registration.ts';
+import { advertisedOps, allowedOpNames } from '../src/mcp/surface.ts';
+import { PLUGIN_PROFILE, PLUGIN_SURFACE } from '../src/core/mcp-registration.ts';
 import { operations } from '../src/core/operations.ts';
 import { cliEquivalent } from '../src/core/ops/cli-equivalent.ts';
 import { parseSkillFrontmatter } from '../src/core/skill-frontmatter.ts';
@@ -48,6 +53,7 @@ import { FAILSAFE_SCHEMA, load } from 'js-yaml';
 // Personas: the SINGLE validation implementation (the harness-bridge CLI
 // imports the same module), so CLI errors and CI errors match by construction.
 import { loadPersonas, type PersonaDef } from '../src/core/skillpack/personas.ts';
+import { INSTALL_PIN } from '../src/core/install-ref.ts';
 
 // GBRAIN_PLUGIN_TREE_ROOT is the negative-fixture test seam: the manifest
 // test points the generator at a synthetic repo root to prove each curation
@@ -133,7 +139,7 @@ try {
 }
 
 // ── Starter-gap snapshot ────────────────────────────────────────────────────
-const SURFACE_OPS = allowedOpNames(operations, REGISTRATION_SURFACE);
+const SURFACE_OPS = allowedOpNames(operations, PLUGIN_SURFACE);
 // Harness-native tool names a skill may declare that are not gbrain MCP ops.
 const HARNESS_TOOLS = new Set(['shell', 'exec', 'read', 'write', 'edit', 'web_search', 'web_fetch', 'gbrain']);
 
@@ -176,11 +182,35 @@ function surfaceNote(gaps: readonly string[]): string {
   });
   return [
     '', '## Tools outside your MCP surface', '',
-    `This plugin serves the ${REGISTRATION_SURFACE} tool surface. When a step above names one of these tools and your tool list`,
+    `This plugin serves the ${PLUGIN_SURFACE} tool surface. When a step above names one of these tools and your tool list`,
     'does not have it, call request_tools {"surface":"full"} to add it to this session, or run its gbrain CLI equivalent:', '',
     ...rows, '',
     "To widen every new session, set this machine's plugin surface with GBRAIN_SURFACE=full.", '',
   ].join('\n');
+}
+
+const LISTED_OPS = new Set(advertisedOps(operations, PLUGIN_SURFACE, PLUGIN_PROFILE['claude-code'].advertise).map(op => op.name));
+const UNLISTED_OPS = operations.map(op => op.name).filter(name => !LISTED_OPS.has(name));
+const LOAD_SENTENCE = 'If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).';
+
+/** Whether a skill's `tools:` list or any of its Markdown files names a tool the Claude Code plugin leaves off its list. */
+function namesUnlistedTool(slug: string): boolean {
+  if (frontmatterTools(slug).some(t => UNLISTED_OPS.includes(t.replace(/^mcp:/, '')))) return true;
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+  const dir = join(ROOT, 'skills', slug);
+  const files = (readdirSync(dir, { recursive: true }) as string[]).filter(f => f.endsWith('.md'));
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+  const text = files.map(f => readFileSync(join(dir, f), 'utf8')).join('\n');
+  const words = [...text.matchAll(/(?<![\w/-])([a-z][a-z0-9]*_[a-z0-9_]+)(?![\w/-])/g), ...text.matchAll(/`([a-z][a-z0-9]*)(?:`|\(| ?\{)/g)].map(m => m[1]!);
+  return words.some(w => UNLISTED_OPS.includes(w));
+}
+
+/** The skill text with the load sentence on its own line under the frontmatter. */
+function withLoadSentence(slug: string, text: string): string {
+  if (!namesUnlistedTool(slug)) return text;
+  const close = text.indexOf('\n---', 4);
+  const end = text.indexOf('\n', close + 1);
+  return `${text.slice(0, end + 1)}\n${LOAD_SENTENCE}\n${text.slice(end + 1)}`;
 }
 
 /** Claude Code's skill listing caps description + when_to_use at this many characters per skill. */
@@ -211,14 +241,14 @@ function withWhenToUse(text: string): string {
   return `${text.slice(0, close)}\nwhen_to_use: ${JSON.stringify(render(picked))}${text.slice(close)}`;
 }
 
-/** Copy one bundled skill; add `when_to_use` and append the surface note to its SKILL.md when it has gaps. */
+/** Copy one bundled skill; add `when_to_use` and the load sentence, and append the surface note to its SKILL.md when it has gaps. */
 function copySkill(slug: string, destSkillsDir: string): void {
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
   cpSync(join(ROOT, 'skills', slug), join(destSkillsDir, slug), { recursive: true });
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- build-time generator; slug comes from this repository's own plugin definition
   const skillMd = join(destSkillsDir, slug, 'SKILL.md');
   const gaps = starterGaps(slug);
-  const text = withWhenToUse(readFileSync(skillMd, 'utf8'));
+  const text = withLoadSentence(slug, withWhenToUse(readFileSync(skillMd, 'utf8')));
   writeFileSync(skillMd, gaps.length === 0 ? text : text.replace(/\n*$/, '\n') + surfaceNote(gaps));
 }
 
@@ -238,17 +268,15 @@ if (writeGaps) {
   }
 }
 
-// The root plugin manifests (copied into every variant) must pin the registration surface.
-function pinnedSurface(args: unknown): string | undefined {
-  if (!Array.isArray(args)) return undefined;
-  const i = args.indexOf('--surface');
-  return i >= 0 ? String(args[i + 1]) : undefined;
-}
-for (const file of ['.codex-plugin/mcp.json', '.claude-plugin/plugin.json']) {
+// The root plugin manifests (copied into every variant) must pin their harness's plugin profile.
+for (const [file, harness] of [['.codex-plugin/mcp.json', 'codex'], ['.claude-plugin/plugin.json', 'claude-code']] as const) {
   if (!existsSync(join(ROOT, file))) continue;
-  const servers = (JSON.parse(readFileSync(join(ROOT, file), 'utf8')) as { mcpServers?: Record<string, { args?: unknown }> }).mcpServers;
-  const pinned = pinnedSurface(servers?.gbrain?.args);
-  if (pinned !== REGISTRATION_SURFACE) fail(`${file} pins --surface ${pinned ?? '(none)'}; plugin lanes serve the registration surface '${REGISTRATION_SURFACE}' (src/core/mcp-registration.ts)`);
+  const servers = (JSON.parse(readFileSync(join(ROOT, file), 'utf8')) as { mcpServers?: Record<string, { args?: string[] }> }).mcpServers;
+  const args = servers?.gbrain?.args ?? [];
+  const pinned = (flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+  const { surface, advertise } = PLUGIN_PROFILE[harness];
+  if (pinned('--surface') !== surface) fail(`${file} pins --surface ${pinned('--surface') ?? '(none)'}; plugin lanes serve the plugin surface '${surface}' (src/core/mcp-registration.ts)`);
+  if ((pinned('--advertise') ?? null) !== advertise) fail(`${file} pins --advertise ${pinned('--advertise') ?? '(none)'}; the ${harness} plugin lists '${advertise ?? 'the whole surface'}' (PLUGIN_PROFILE in src/core/mcp-registration.ts)`);
 }
 
 if (failed) process.exit(1);
@@ -298,14 +326,19 @@ addition/exclusion).
 
 ## MCP surface note (read once)
 
-The plugin's MCP server runs \`gbrain serve --surface ${REGISTRATION_SURFACE}\` — ${SURFACE_OPS.size}
-operations, the same surface every stdio registration gbrain writes pins.
+The plugin's MCP server runs \`gbrain serve --surface ${PLUGIN_SURFACE}\` — ${SURFACE_OPS.size}
+operations. The Claude Code plugin adds \`--advertise ${PLUGIN_PROFILE['claude-code'].advertise}\`,
+so its tool list starts with the everyday memory tools, the same list
+\`gbrain setup claude-code\` gives. Any other tool loads on request with
+\`request_tools {"tools":["<name>"]}\`. Codex does not reload its tool list, so
+the Codex plugin lists every tool.
 ${gapSkills === 0
-    ? `Every gbrain operation the bundled skills name is on it. A harness that caps
-its tool count can narrow this machine's plugin surface with
-\`GBRAIN_SURFACE=starter\` (or \`verbs\`); the server honors it and new sessions
-pick it up. Skills keep their first-class \`gbrain\` CLI paths for anything a
-narrowed list leaves out.`
+    ? `Every gbrain operation the bundled skills name is on that surface. To choose
+the list yourself, set \`GBRAIN_SURFACE\` to \`verbs\`, \`core\`, \`starter\` or
+\`full\`: the server then serves and lists exactly that surface, and new
+sessions pick it up. \`GBRAIN_SURFACE=full\` lists every tool from the start.
+Skills keep their first-class \`gbrain\` CLI paths for anything a narrower
+surface leaves out.`
     : `${gapSkills} bundled skills reference gbrain operations beyond that surface; every one of
 them has a first-class \`gbrain\` CLI path, which is the primary way skills
 drive gbrain. When a skill step names an operation your MCP tool list doesn't
@@ -315,7 +348,7 @@ with \`GBRAIN_SURFACE=full\` (the server honors it; new sessions pick it up).`}
 
 ## Requirements
 
-- gbrain CLI installed: \`bun install -g github:garrytan/gbrain#latest-stable\`
+- gbrain CLI installed: \`bun install -g ${INSTALL_PIN}\`
   (the npm package named \`gbrain\` is unrelated — never \`npm install -g gbrain\`).
 - A brain: \`gbrain init\` (the bundled \`setup\` skill walks the full path).
 `,
@@ -343,6 +376,19 @@ function emitVariant(variantsDir: string, personaName: string, def: PersonaDef, 
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
   cpSync(join(ROOT, '.agents', 'gbrain-launcher'), join(root, '.agents', 'gbrain-launcher'));
 
+  // The per-turn hook names its plugin (GBRAIN_PLUGIN) so that, with several
+  // gbrain plugins enabled, the CLI runs only the highest-precedence one's
+  // (pluginHookYields, src/core/bootstrap/plugin-lanes.ts).
+  const LANE = 'env GBRAIN_HOOK_LANE=plugin ';
+  const withIdentity = (hooks: unknown): unknown => {
+    const text = JSON.stringify(hooks);
+    if (!/^[a-z0-9-]+$/.test(def.plugin_name) || !text?.includes(LANE)) {
+      console.error(`generate-plugin-tree: cannot name ${def.plugin_name} in the root manifests' hook commands (expected "${LANE}…")`);
+      process.exit(1);
+    }
+    return JSON.parse(text.replaceAll(LANE, `${LANE}GBRAIN_PLUGIN=${def.plugin_name} `));
+  };
+
   // Claude plugin manifest: model on the root manifest, retargeted at the
   // variant root (skills live at ./skills/ here, not ./plugin/skills/).
   const claudeBase = JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'plugin.json'), 'utf8')) as Record<
@@ -355,6 +401,7 @@ function emitVariant(variantsDir: string, personaName: string, def: PersonaDef, 
     version,
     description: `${def.description} (persona variant of the gbrain plugin — ${slugs.length} skills)`,
     skills: './skills/',
+    hooks: withIdentity(claudeBase.hooks),
   };
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
   mkdirSync(join(root, '.claude-plugin'), { recursive: true });
@@ -374,6 +421,7 @@ function emitVariant(variantsDir: string, personaName: string, def: PersonaDef, 
     description: `${def.description} (persona variant of the gbrain plugin — ${slugs.length} skills)`,
     skills: './skills/',
     mcpServers: './.codex-plugin/mcp.json',
+    hooks: withIdentity(codexBase.hooks),
   };
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
   mkdirSync(join(root, '.codex-plugin'), { recursive: true });

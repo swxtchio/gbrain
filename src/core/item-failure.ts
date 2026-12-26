@@ -25,6 +25,7 @@ import { OperationError, opError } from './ops/contract.ts';
 import { CODES } from './error-registry.ts';
 import { acceptedPendingReceipt } from './persistence/accepted-pending.ts';
 import { providerItemRefusal } from './ai/errors.ts';
+import { quotesPath } from './retry-matcher.ts';
 
 /** Every per-item loop that isolates its items, with the inventory row it fixes (reports/GBRA-130-inventory.md). */
 export const ISOLATE_SITES = {
@@ -52,6 +53,7 @@ export const ISOLATE_SITES = {
   'propose_takes.pages': 'A-25',
   'sync.import_files': 'A-18',
   'extract_facts.phantom_redirect': 'A-24',
+  'memory_proposals.upkeep_authority': 'A-68',
 } as const satisfies Record<string, string>;
 
 export type IsolateSite = keyof typeof ISOLATE_SITES;
@@ -66,6 +68,8 @@ export interface ClassifiedItemFailure {
   message: string;
   /** An accepted write's request id (scope `pending`), or the failed receipt's. */
   requestId: string | null;
+  /** The item's own text is the cause, so however many fail this way, ItemRun's breaker does not count them. */
+  ownFault?: boolean;
 }
 
 /** Codes that mean the writer, the database, the budget or the run itself is unavailable: never one item's fault. */
@@ -77,7 +81,8 @@ export const RUN_SCOPED_CODES: ReadonlySet<string> = new Set([
   'writer_not_quiesced', 'writer_admin_locked', 'unsupported_mutation_protocol', 'write_claim_lost', 'connection_lost',
   'permission_denied', 'schema_owner_required', 'scope_denied', 'config', 'auth', 'connector_holds_exhausted', 'transfer_in_progress', 'disk_full',
   'invalid_token', 'insufficient_scope', 'trusted_local_only', 'requires_local_engine', 'not_owner_host', 'host_identity_mismatch',
-  'recovery_required', 'cancelled', 'persistence_restart_required', 'writer_regrant_required', 'writer_manifest_rescope_required',
+  'recovery_required', 'owner_marker_missing', 'cancelled', 'persistence_restart_required', 'writer_regrant_required', 'writer_manifest_rescope_required',
+  'connection_inherited_read_only',
 ]);
 
 /** Item codes that fail the same way until the item changes. Every other item code is transient. */
@@ -93,6 +98,7 @@ function sqlstateFailure(state: string): { code: string; scope: 'run' | 'item'; 
     || state.startsWith('58') || state.startsWith('XX')) return { code: 'database_contention', scope: 'run', class: 'transient' };
   if (state === '42P01' || state === '42703' || state === '42883') return { code: 'schema_behind', scope: 'run', class: 'transient' };
   if (state === '42501') return { code: 'permission_denied', scope: 'run', class: 'transient' };
+  if (state === '25006') return { code: 'connection_inherited_read_only', scope: 'run', class: 'transient' };
   if (state.startsWith('28')) return { code: 'auth', scope: 'run', class: 'transient' };
   if (state === '57014') return { code: 'statement_timeout', scope: 'item', class: 'transient' };
   if (state === '55P03') return { code: 'lock_timeout', scope: 'item', class: 'transient' };
@@ -101,24 +107,32 @@ function sqlstateFailure(state: string): { code: string; scope: 'run' | 'item'; 
 }
 
 const RUN_ERRNOS = new Set(['ENOSPC', 'EMFILE', 'ENFILE', 'EROFS', 'EDQUOT']);
+/** A database socket or driver connection that went away (the codes the connection text below names); a child process's ETIMEDOUT or EPIPE stays the item's. */
+const ITEM_CONNECTION_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED']);
 const ITEM_ERRNOS = new Set(['EACCES', 'EPERM', 'ENOENT', 'ELOOP', 'EISDIR', 'ENOTDIR', 'ENAMETOOLONG', 'EILSEQ']);
 const RUN_ERROR_NAMES: Record<string, string> = { AbortError: 'aborted', LockStolenError: 'lock_stolen', BudgetExhausted: 'budget_exhausted' };
 /** A model or embedding provider's own failure (the gateway's error classes, an HTTP fetch that failed): never the database connection; a provider outage trips the breaker. */
 const AI_ERROR_NAMES = new Set(['AIServiceError', 'AITransientError', 'AIConfigError']);
 /** Typed refusals of one item raised as plain errors: content, because the item fails the same way until it or its source changes. */
-const ITEM_ERROR_NAMES: Record<string, string> = { PageSourceMissingError: 'unknown_source' };
+const ITEM_ERROR_NAMES: Record<string, string> = {
+  PageSourceMissingError: 'unknown_source',
+  TextScanLimitError: 'unreadable_item',
+  ExtractorTruncatedError: 'output_truncated',
+  ExtractorUnparseableError: 'malformed',
+};
 
 function classifyOne(error: unknown): ClassifiedItemFailure | null {
   const message = error instanceof Error ? error.message : String(error);
   const name = (error as { name?: unknown } | null)?.name;
   if (typeof name === 'string' && RUN_ERROR_NAMES[name]) return { code: RUN_ERROR_NAMES[name]!, scope: 'run', class: 'transient', message, requestId: null };
-  if (typeof name === 'string' && ITEM_ERROR_NAMES[name]) return { code: ITEM_ERROR_NAMES[name]!, scope: 'item', class: 'content', message, requestId: null };
+  if (typeof name === 'string' && ITEM_ERROR_NAMES[name]) return { code: ITEM_ERROR_NAMES[name]!, scope: 'item', class: 'content', message, requestId: null, ...(name === 'TextScanLimitError' ? { ownFault: true } : {}) };
   const pending = acceptedPendingReceipt(error);
   if (pending) return { code: 'write_pending', scope: 'pending', class: 'transient', message, requestId: pending.request_id };
   if (error instanceof OperationError) {
     const code = String(error.code === 'storage_error' && error.writeError ? error.writeError : error.canonicalCode);
     const requestId = error.writeRequest?.request_id ?? null;
-    if (RUN_SCOPED_CODES.has(code) || (code === 'storage_error' && error.detail === 'database_contention')) {
+    if (code === 'storage_error' && error.detail === 'database_contention') return { code: 'database_contention', scope: 'run', class: 'transient', message, requestId };
+    if (RUN_SCOPED_CODES.has(code)) {
       return { code, scope: 'run', class: 'transient', message, requestId };
     }
     const registryClass = (CODES as Record<string, { class: string }>)[code]?.class;
@@ -130,13 +144,15 @@ function classifyOne(error: unknown): ClassifiedItemFailure | null {
     if (sql) return { ...sql, message, requestId: null };
   }
   if (typeof raw === 'string' && RUN_ERRNOS.has(raw)) return { code: 'disk_full', scope: 'run', class: 'transient', message, requestId: null };
+  if (typeof raw === 'string' && ITEM_CONNECTION_CODES.has(raw)) return { code: 'connection_lost', scope: 'run', class: 'transient', message, requestId: null };
   if (typeof raw === 'string' && ITEM_ERRNOS.has(raw)) return { code: 'unreadable_item', scope: 'item', class: 'content', message, requestId: null };
   const refusal = providerItemRefusal(error);
   if (refusal) return { code: refusal, scope: 'item', class: 'content', message, requestId: null };
   if ((typeof name === 'string' && AI_ERROR_NAMES.has(name)) || /^fetch failed\b/i.test(message)) {
     return { code: 'provider_error', scope: 'item', class: 'transient', message, requestId: null };
   }
-  if (/ECONNRESET|ECONNREFUSED|connection (terminated|ended|closed)|Connection terminated|socket hang up/i.test(message)) {
+  // GBRA-133 S-65/S-70: connection text is read only from an uncoded error naming no path; a coded error was decided above.
+  if (raw === undefined && !quotesPath(message) && /ECONNRESET|ECONNREFUSED|connection (terminated|ended|closed)|Connection terminated|socket hang up/i.test(message)) {
     return { code: 'connection_lost', scope: 'run', class: 'transient', message, requestId: null };
   }
   return null;
@@ -197,8 +213,9 @@ export class ItemRun {
     if (classified.scope === 'run') throw error;
     const failure: ItemFailure = { ...classified, key, message: classified.message.slice(0, 500) };
     if (classified.scope === 'pending') { this.pendingItems.push(failure); return { failure, systemic: null }; }
-    this.attempted++;
     this.failed.push(failure);
+    if (failure.ownFault) return { failure, systemic: null };
+    this.attempted++;
     return { failure, systemic: this.systemic() };
   }
 
@@ -211,16 +228,17 @@ export class ItemRun {
   /** Holds are recorded only for runs whose failures look like the items' own: call before persisting any hold. */
   systemic(): OperationError | null {
     const min = this.opts.minItems ?? ITEM_BREAKER_MIN_ITEMS;
-    if (this.attempted < min || this.failed.length === 0) return null;
-    const transient = this.failed.filter(f => f.class === 'transient').length;
+    const failed = this.failed.filter(f => !f.ownFault);
+    if (this.attempted < min || failed.length === 0) return null;
+    const transient = failed.filter(f => f.class === 'transient').length;
     const byCode = new Map<string, number>();
-    for (const f of this.failed) byCode.set(f.code, (byCode.get(f.code) ?? 0) + 1);
+    for (const f of failed) byCode.set(f.code, (byCode.get(f.code) ?? 0) + 1);
     const [topCode, sameCode] = [...byCode.entries()].sort((a, b) => b[1] - a[1])[0]!;
     const tripped = this.successes === 0 || transient * 2 >= this.attempted || (sameCode >= min && sameCode * 2 >= this.attempted);
     if (!tripped) return null;
-    const sample = this.failed.slice(0, 3).map(f => `${f.key} (${f.code})`).join(', ');
+    const sample = failed.slice(0, 3).map(f => `${f.key} (${f.code})`).join(', ');
     const error = opError('item_failures_systemic',
-      `${this.failed.length} of ${this.attempted} items failed at ${this.site} (most often ${topCode}: ${sameCode}); this looks systemic, so no item was held. First failures: ${sample}.`,
+      `${failed.length} of ${this.attempted} items failed at ${this.site} (most often ${topCode}: ${sameCode}); this looks systemic, so no item was held. First failures: ${sample}.`,
       'Fix the shared cause the first failures name, then rerun; run `gbrain doctor --json` if the cause is unclear.',
       { detail: this.site, reason: topCode });
     return error;

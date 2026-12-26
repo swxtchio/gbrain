@@ -16,6 +16,8 @@
  * 2. Fails when: the check refuses every fenced file whenever the source has
  *    any withdrawal (page_body_segmented), or the file overlay differs from the
  *    stored overlay.
+ * The huge page is seeded through the owner's own steps (helpers/owner-import.ts), sealed before the test goes on: the
+ * subject is the drift check, and on a loaded host the projection of a 24.5 MiB page can outlast importManagedFile's wait.
  * Runs on PGLite, and on Postgres when DATABASE_URL is set.
  */
 import { afterAll, beforeAll, expect, test } from 'bun:test';
@@ -41,6 +43,7 @@ import { disposePersistenceConsumer } from '../../src/core/persistence/service.t
 import { isolatedPersistencePostgres } from '../helpers/persistence-postgres.ts';
 import { withEnv } from '../helpers/with-env.ts';
 import { conversationPage } from '../helpers/conversation-page.ts';
+import { ownerImportFile } from '../helpers/owner-import.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'gbrain-segmented-file-drift-ledger-'));
 const engines: BrainEngine[] = [];
@@ -84,7 +87,8 @@ async function managedSource(engine: BrainEngine): Promise<Fixture> {
 async function importHuge(engine: BrainEngine, f: Fixture, slug: string): Promise<string> {
   const file = join(f.root, `${slug}.md`);
   writeFileSync(file, huge);
-  expect(await importManagedFile(engine, file, `${slug}.md`, { sourceId: f.sourceId, noEmbed: true })).toMatchObject({ status: 'imported' });
+  await disposePersistenceConsumer(engine);
+  await ownerImportFile(engine, f.sourceId, file, `${slug}.md`);
   const [row] = await engine.executeRaw<{ body_storage: string; body_bytes: string }>('SELECT body_storage, body_bytes::text AS body_bytes FROM pages WHERE source_id=$1 AND slug=$2', [f.sourceId, slug]);
   expect(row?.body_storage).toBe('segmented');
   expect(Number(row?.body_bytes)).toBeGreaterThan(PAGE_MAX_BYTES);
@@ -138,7 +142,7 @@ test('a fenced file under withdrawals is overlaid block by block to the stored d
     await withdraw(engine, f.sourceId, 'Door code is 5512');
     await withdraw(engine, f.sourceId, 'Vault code is 8841');
     const ledger = await readBodyLedger(engine, f.sourceId, slug);
-    expect(ledger.withdrawals.length).toBeGreaterThanOrEqual(2);
+    expect(ledger.globalWithdrawals?.count ?? 0).toBeGreaterThanOrEqual(2);
     const bytes = Buffer.from(content, 'utf8');
     // The timeline fence straddles the file side's first 1 MiB read boundary in its region.
     const timeline = Buffer.from(parseMarkdown(content, `${slug}.md`).timeline, 'utf8');
@@ -151,7 +155,7 @@ test('a fenced file under withdrawals is overlaid block by block to the stored d
     const overlays: string[] = [];
     const overlaid = await overlaidFileBodyDigests(bytes, reading, file.regions, async text => {
       overlays.push(text);
-      return (await overlayCanonicalBodies(engine.executeRaw.bind(engine), text, '', ledger.withdrawals, { sourceId: f.sourceId, marker: ledger.globalPurges })).compiled_truth;
+      return (await overlayCanonicalBodies(engine.executeRaw.bind(engine), text, '', ledger.withdrawals, { sourceId: f.sourceId, marker: ledger.globalPurges, withdrawalMarker: ledger.globalWithdrawals })).compiled_truth;
     }, () => new Error('refused'));
     // Without the ledger the file is the stored body byte for byte; with it, both sides strike the same rows.
     expect(file.digests).toEqual(await storedBodyDigests(engine, Number(page!.id), { withdrawals: [] }));

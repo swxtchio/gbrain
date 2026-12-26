@@ -1,7 +1,8 @@
 /**
  * GBRA-130 C-1 / A-16: a withdrawal-mirror effect stuck in recovery after a hand edit.
  *
- * Protects: a `forget` whose mirror crashed after writing the file, followed by a hand edit of that file (it matches
+ * Protects: a `forget` queued by a gbrain before GBRA-190 G4 (test/helpers/legacy-forget.ts; a current forget publishes
+ * its files itself and the mirror only drains such rows) whose mirror crashed after writing the file, followed by a hand edit of that file (it matches
  * neither the pre-withdrawal nor the withdrawn bytes), blocks every write on the worktree. `gbrain repair
  * stuck-recovery` resolves it with `--keep withdrawn` only: the preview lists the file, both fingerprints and the
  * request; the apply is bound to the preview hash, backs the edited bytes up first, writes the recorded withdrawn
@@ -18,10 +19,10 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BrainEngine } from '../../src/core/engine.ts';
-import { operations } from '../../src/core/operations.ts';
+import { legacyForget } from '../helpers/legacy-forget.ts';
 import { performSync } from '../../src/commands/sync/perform.ts';
 import { parseFactsFence } from '../../src/core/facts-fence.ts';
 import { sha256 } from '../../src/core/persistence/digest.ts';
@@ -79,7 +80,7 @@ async function stuckEffect(databaseUrl: string | undefined, run: (s: StuckEffect
     const [fact] = await engine.executeRaw<{ id: number }>('SELECT id FROM facts WHERE source_id=$1 AND fact=$2 AND expired_at IS NULL', [SOURCE, CLAIM]);
     let killed = 0;
     installFaultHook(async point => { if (point === 'effect_recovery:before_clear' && killed++ === 0) throw new Error('process ended before the mirror commit'); });
-    await operations.find(o => o.name === 'forget')!.handler(ctx, { id: Number(fact!.id) });
+    await legacyForget(ctx, Number(fact!.id));
     await waitFor(async () => killed > 0, { timeoutMs: 30_000, intervalMs: 50, label: 'mirror killed before commit' });
     installFaultHook(undefined);
     const file = join(root, 'affected.md');
@@ -158,6 +159,46 @@ for (const { backend, databaseUrl } of pathologicalArms()) {
       expectOthersUnchanged(before, await snapshotItems(s.engine, SOURCE), { changed: ['affected'], expectProgress: ['sibling'], progressFields: ['content_hash'] });
     }), 240_000);
 
+    test('C-1 race: an edit made while --keep withdrawn runs is not overwritten', () => stuckEffect(databaseUrl, async s => {
+      const preview = await repair(s.engine), second = beliefPage({ facts: [CLAIM], prose: 'A second edit nobody previewed.' });
+      const transaction = s.engine.transaction;
+      let started = false, edited = false;
+      installFaultHook(async point => { if (point === 'stuck_recovery:backed_up') started = true; });
+      s.engine.transaction = (async (...args: Parameters<BrainEngine['transaction']>) => {
+        const out = await (transaction as (...a: unknown[]) => Promise<unknown>).apply(s.engine, args);
+        if (started && !edited) { edited = true; writeFileSync(s.file, second); }
+        return out;
+      }) as BrainEngine['transaction'];
+      try { await repair(s.engine, { apply: true, expect: preview.preview_hash!, keep: 'withdrawn' }).catch(() => undefined); } finally { s.engine.transaction = transaction; }
+      expect(edited).toBe(true);
+      expect(readFileSync(s.file, 'utf8')).toBe(second);
+      const again = await repair(s.engine);
+      expect((await repair(s.engine, { apply: true, expect: again.preview_hash!, keep: 'withdrawn' })).outcomes).toEqual({ resolved: 1 });
+      expect(readFileSync(s.file, 'utf8')).toBe(Buffer.from(s.record.after, 'base64').toString('utf8'));
+    }), 240_000);
+
+    test('C-1 resume: --keep withdrawn backs the edit up again when its backup was deleted before the run resumed', () => stuckEffect(databaseUrl, async s => {
+      const preview = await repair(s.engine), edit = readFileSync(s.file, 'utf8');
+      const transaction = s.engine.transaction;
+      let started = false;
+      installFaultHook(async point => { if (point === 'stuck_recovery:backed_up') started = true; });
+      s.engine.transaction = (async (...args: Parameters<BrainEngine['transaction']>) => {
+        const out = await (transaction as (...a: unknown[]) => Promise<unknown>).apply(s.engine, args);
+        if (started) writeFileSync(s.file, 'Something else.');
+        return out;
+      }) as BrainEngine['transaction'];
+      try { await repair(s.engine, { apply: true, expect: preview.preview_hash!, keep: 'withdrawn' }).catch(() => undefined); } finally { s.engine.transaction = transaction; }
+      installFaultHook(undefined);
+      writeFileSync(s.file, edit);
+      const [journal] = await s.engine.executeRaw<{ completed_keys: Array<{ phase: string; backup_dir: string }> }>("SELECT completed_keys FROM op_checkpoints WHERE op='stuck-recovery-resolution'");
+      const { phase, backup_dir } = journal!.completed_keys[0]!;
+      expect(phase).toBe('backed_up');
+      rmSync(backup_dir, { recursive: true });
+      expect((await repair(s.engine, { apply: true, expect: preview.preview_hash!, keep: 'withdrawn' })).outcomes).toEqual({ resolved: 1 });
+      expect(readFileSync(s.file, 'utf8')).toBe(Buffer.from(s.record.after, 'base64').toString('utf8'));
+      expect(readFileSync(join(backup_dir, '0.disk'), 'utf8')).toBe(edit);
+    }), 240_000);
+
     test('C-1 refusal: an effect record without its withdrawn bytes stays refused recovery_effect_unsupported with an ask_user fix naming the exact preview', () => stuckEffect(databaseUrl, async s => {
       await s.engine.transaction(async tx => {
         await declarePersistenceProtocol(tx);
@@ -197,7 +238,7 @@ for (const { backend, databaseUrl } of pathologicalArms()) {
 
     test('C-1 stale: a later withdrawal on the same page makes the stuck record stale; no interruption of --keep withdrawn publishes a withdrawn fact, and the same apply resumes to resolved', () => stuckEffect(databaseUrl, async s => {
       const [second] = await s.engine.executeRaw<{ id: number }>('SELECT id FROM facts WHERE source_id=$1 AND fact=$2 AND expired_at IS NULL', [SOURCE, CLAIM_B]);
-      await operations.find(o => o.name === 'forget')!.handler(s.b.ctx, { id: Number(second!.id) });
+      await legacyForget(s.b.ctx, Number(second!.id));
       const active = async () => (await s.engine.executeRaw<{ fact: string }>('SELECT fact FROM facts WHERE source_id=$1 AND fact = ANY($2::text[]) AND expired_at IS NULL',
         [SOURCE, [CLAIM, CLAIM_B]])).map(row => row.fact);
       expect(await active()).toEqual([]);

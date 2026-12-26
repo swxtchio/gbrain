@@ -25,13 +25,22 @@ import { parseGoogleSourceConfig } from '../google/source-config.ts';
 import { parseGitHubSourceConfig } from '../github-source-config.ts';
 import type { GitHubSourceConfig } from '../github-source.ts';
 import { DEFAULT_CONTACTS_DIR, type GoogleSourceConfig } from '../google/types.ts';
+import { parseMeetingsSourceConfig } from '../meetings/source-config.ts';
+import type { MeetingsSourceConfig } from '../meetings/types.ts';
+import { parseSlackSourceConfig } from '../slack/source-config.ts';
+import type { SlackSourceConfig } from '../slack/types.ts';
+import { parseIMessageSourceConfig } from '../imessage/source-config.ts';
+import type { IMessageSourceConfig } from '../imessage/types.ts';
+import { parseAppleContactsSourceConfig } from '../apple-contacts/source-config.ts';
+import type { AppleContactsSourceConfig } from '../apple-contacts/types.ts';
+import { parsePublishedWorksSourceConfig } from '../published-works/source-config.ts';
+import type { PublishedWorksSourceConfig } from '../published-works/types.ts';
+import { assertNever } from '../types.ts';
 
-export type ConnectorKind = 'google' | 'github';
+import type { ConnectorKind } from './connector-kinds.ts';
 
-export const CONNECTOR_SOURCE_KINDS: readonly ConnectorKind[] = ['google', 'github'];
-/** A managed Google or GitHub connector source (`sources.config.kind`). */
-export function isConnectorSourceKind(kind: unknown): kind is ConnectorKind { return CONNECTOR_SOURCE_KINDS.includes(kind as ConnectorKind); }
-export type ConnectorConfig = GoogleSourceConfig | GitHubSourceConfig;
+export { CONNECTOR_KINDS_SQL, CONNECTOR_SOURCE_KINDS, isConnectorSourceKind, type ConnectorKind } from './connector-kinds.ts';
+export type ConnectorConfig = GoogleSourceConfig | GitHubSourceConfig | MeetingsSourceConfig | SlackSourceConfig | IMessageSourceConfig | AppleContactsSourceConfig | PublishedWorksSourceConfig;
 type LeafClass = 'identity' | 'excluded';
 /** An identity leaf left out of the digest while it holds the default it was introduced with (#6561). */
 interface ElidedLeaf { elideWhen: unknown }
@@ -44,17 +53,48 @@ const underAuto = (config: GitHubSourceConfig): LeafClass => config.scope === 'a
  * output and fails on a leaf missing here; an unlisted leaf still joins the
  * identity at runtime, never the exclusion list.
  */
-export const CONNECTOR_LEAF_RULES: { google: Record<string, LeafClass | ElidedLeaf>; github: Record<string, Rule> } = {
+export const CONNECTOR_LEAF_RULES: { google: Record<string, LeafClass | ElidedLeaf>; github: Record<string, Rule>; meetings: Record<string, LeafClass>; slack: Record<string, LeafClass>;
+  imessage: Record<string, LeafClass>; 'apple-contacts': Record<string, LeafClass>; 'published-works': Record<string, LeafClass> } = {
   google: {
     account: 'identity', services: 'identity', historyDays: 'identity', futureDays: 'identity', calendarId: 'identity', dir: 'identity',
     contactsDir: { elideWhen: DEFAULT_CONTACTS_DIR },
     access: 'excluded', tokenCommand: 'excluded', tokenEnv: 'excluded', loopsExcludeLabels: 'excluded',
+    // Where the gbrainio command and the private-senders file live never changes which mail a sweep reads; a grown
+    // list re-tiers the matching pages in place. Tiers decide which pages exist, so they join the identity when on.
+    gbrainioCommand: 'excluded', privateSendersFile: 'excluded', ingestTiers: { elideWhen: false },
   },
   github: {
     scope: 'identity', repos: 'identity', dir: 'identity',
     // Under `scope: auto` the repo set is whatever the authenticated identity can see.
     tokenEnv: config => config.scope === 'auto' && !config.app ? 'identity' : 'excluded',
     app: underAuto, 'app.appId': underAuto, 'app.installId': underAuto, 'app.pemPath': 'excluded',
+  },
+  meetings: {
+    provider: 'identity', historyDays: 'identity', lookbackDays: 'identity', transcript: 'identity', record: 'identity', dir: 'identity', privateOnly: 'identity',
+    // The key's location and the schedule never change what a sweep reads; the account pin covers a swapped key.
+    tokenEnv: 'excluded', syncIntervalMin: 'excluded',
+  },
+  slack: {
+    channels: 'identity', historyDays: 'identity', lookbackDays: 'identity', timezone: 'identity', record: 'identity', dir: 'identity', privateOnly: 'identity', skip: 'identity',
+    // Where the token lives, the schedule and the per-run request cap never change what a sweep reads; the account pin covers a swapped token.
+    tokenEnv: 'excluded', syncIntervalMin: 'excluded', maxRequests: 'excluded',
+  },
+  imessage: {
+    historyDays: 'identity', lookbackDays: 'identity', timezone: 'identity',
+    // Where the helper token lives and the schedule never change what a sweep reads.
+    tokenEnv: 'excluded', syncIntervalMin: 'excluded',
+  },
+  'apple-contacts': {
+    contactsDir: 'identity', record: 'identity', dir: 'identity',
+    // How the box reaches the helper (address, port, proxy), where the token file lives and the schedule never change
+    // which Contacts store a sweep reads.
+    helperHost: 'excluded', helperPort: 'excluded', proxy: 'excluded', tokenFile: 'excluded', syncIntervalMin: 'excluded',
+  },
+  'published-works': {
+    record: 'identity', dir: 'identity',
+    // Adding/removing feeds, updating owner slug/link sources, API key env var, or sync cadence must not re-key the
+    // catalog cursor or orphan pinned slugs, suppressions, or held items.
+    ownerSlug: 'excluded', tokenEnv: 'excluded', linkSources: 'excluded', syncIntervalMin: 'excluded', feeds: 'excluded',
   },
 };
 
@@ -100,7 +140,16 @@ export function connectorIdentityLeaves(kind: ConnectorKind, config: ConnectorCo
 export interface ConnectorIdentity { kind: ConnectorKind; config: ConnectorConfig; digest: string; aliasDigests: string[] }
 
 export function parseConnectorConfig(kind: ConnectorKind, raw: Record<string, unknown>, localPath: string | null): ConnectorConfig {
-  return kind === 'google' ? parseGoogleSourceConfig(raw, localPath ?? '') : parseGitHubSourceConfig(raw, localPath ?? '');
+  switch (kind) {
+    case 'google': return parseGoogleSourceConfig(raw, localPath ?? '');
+    case 'github': return parseGitHubSourceConfig(raw, localPath ?? '');
+    case 'meetings': return parseMeetingsSourceConfig(raw, localPath ?? '');
+    case 'slack': return parseSlackSourceConfig(raw, localPath ?? '');
+    case 'imessage': return parseIMessageSourceConfig(raw);
+    case 'apple-contacts': return parseAppleContactsSourceConfig(raw);
+    case 'published-works': return parsePublishedWorksSourceConfig(raw, localPath ?? '');
+    default: return assertNever(kind);
+  }
 }
 
 /** The parsed connector config plus its identity digest. The raw config is never an identity. */

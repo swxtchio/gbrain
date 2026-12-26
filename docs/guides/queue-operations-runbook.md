@@ -43,7 +43,11 @@ gbrain doctor --json | jq '.checks[] | select(.name == "wedged_queue")'
 ```
 
 `wedged_queue` is a per-queue health **error** (0 active_healthy + waiting > 0 +
-stale completions). Manual fix if you ever need it:
+stale completions). While an autopilot pause is in place (`gbrain autopilot
+pause`, or the marker a migration sets), workers claim nothing, so the check
+reports the held queue as a **warning** that names the resume step, and the
+worker's stall watchdog stays quiet. Restarting a worker doesn't help then.
+Manual fix if you ever need it:
 
 ```bash
 # Restart the supervisor with a fresh pool. `start` alone runs in the
@@ -103,7 +107,14 @@ gbrain jobs list --status waiting --limit 50
 
 # What's wrong with a specific job?
 gbrain jobs get <id>
+
+# Which queues hold the work? One line per queue (`by_queue` in --json);
+# the per-run dream-inline-* queues share one `dream-inline (N queues)` line.
+gbrain jobs stats
 ```
+
+`gbrain jobs stats --queue dream-inline-<ms>-<id>` still scopes the wedge and
+ABANDONED PRIVATE QUEUE lines to one per-run queue.
 
 ## Rescue actions (in order of escalation)
 
@@ -233,7 +244,7 @@ resizing the database instance does nothing for it.
 |---|---|---|
 | `pool_starved` | The read-pool probe failed but the DIRECT-lane probe succeeded — the database server is reachable; the fault is in the transaction-pooler path (client pool exhaustion or a pooler-layer fault; the probe deliberately does not distinguish the two). | Look at client-side load: long-running handler queries holding slots, `GBRAIN_POOL_SIZE` too small for the workload, or a pooler-layer incident. Do NOT resize the database. The worker exit is correct recovery — it frees every client-held slot. |
 | `server_unreachable` | Both the pooler lane and the direct lane failed. | Check connectivity/capacity first: network, DNS, the database itself. Both-lanes-failed is the evidence — credential/config errors or a saturated direct lane can also land here, so glance at the probe detail text before concluding the server is down. |
-| `unknown` | The read probe failed and no direct lane exists to disambiguate (single-pool mode: non-Supabase, kill switch active, or no derivable direct URL). | Check the startup log for the single-pool warning; consider `GBRAIN_DIRECT_DATABASE_URL` so future incidents self-diagnose. |
+| `unknown` | The read probe failed and no direct lane exists to disambiguate (single-pool mode: non-Supabase, kill switch active, or no derivable direct URL). | Check the startup log for the single-pool warning; for the host brain, consider `GBRAIN_DIRECT_DATABASE_URL` so future incidents self-diagnose. Mounted brains ignore this variable. |
 
 The `gbrain-tracked in flight` counts in the message are a tracked SUBSET
 (raw/direct/reserved/transaction seams only) — most template-path queries are

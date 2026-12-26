@@ -1,6 +1,8 @@
-import { maintenancePreflight, stampMaintenancePage, verifyMaintenanceOutputs, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
+import { maintenancePreflight, maintenanceStampFrontmatter, publishMaintenancePages, stampTarget, verifyMaintenanceOutputs, type MaintenanceAuthority } from '../persistence/prepared-maintenance.ts';
 import { digest } from '../persistence/digest.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
+import { isConnectorSourceKind } from '../persistence/connector-identity.ts';
+import { parseSourceConfig } from '../sources-load.ts';
 /**
  * Patterns phase (v0.23) — cross-session theme detection.
  *
@@ -23,18 +25,19 @@ import { managedPersistenceEnabled } from '../persistence/ownership.ts';
  *     is refused revision_required).
  */
 
-import { join, dirname } from 'node:path';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute, resolve } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import { boundedBodyPrefixSql } from '../page-window/bounded-lead.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
 import type { PhaseResult, PhaseError } from '../cycle.ts';
 import { DEFAULT_PRIVATE_QUEUE_LEASE_MS, MinionQueue } from '../minions/queue.ts';
 import { isQueueQuotaExceededError } from '../minions/admission.ts';
 import { waitForCompletionRenewing, TimeoutError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, MinionJobStatus, SubagentHandlerData } from '../minions/types.ts';
-import { serializeMarkdown } from '../markdown.ts';
+import { parseMarkdown, serializeMarkdown, serializePageToMarkdown } from '../markdown.ts';
 import { truncateUtf8 } from '../text-safe.ts';
+import { publicBody } from '../mentions/aliases.ts';
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
 import type { Page, PageType } from '../types.ts';
 // #2415: allow-list + output-root resolution shared with the synthesize
@@ -46,6 +49,7 @@ import type { Page, PageType } from '../types.ts';
 // slot and can deadlock a fully-occupied worker (#2050). synthesize.ts
 // drains its own children the same way.
 import { loadAllowedSlugPrefixes, loadOutputRoot, runSubagentsInline } from './synthesize.ts';
+import { reportFileHolds, reverseWriteDreamRefs } from './derived-write-through.ts';
 import { stampDreamProvenance } from './dream-provenance.ts';
 import { probeChatModelWithKey } from '../ai/chat-key-probe.ts';
 import { normalizeModelId } from '../model-id.ts';
@@ -53,15 +57,16 @@ import { throwIfAborted } from '../abort-check.ts';
 import { resolveCycleDate } from './cycle-date.ts';
 import { clearPatternsSourceDeaths, patternsBreakerSkip } from './dream-breaker.ts';
 import { dedupePatternClaimSources, withClaimSources } from './pattern-claim-sources.ts';
-import { publishOrHold } from '../persistence/accepted-pending.ts';
+import { publicationHold, publishOrHold } from '../persistence/accepted-pending.ts';
 import { derivedMaintenanceTransaction, isExternalTier, type DerivationDeclaration } from '../trust/taint.ts';
 import { storedTrustTier, type TaintInput } from '../trust/tier.ts';
 import { patternsDerivation, type Derivation } from './dream-taint.ts';
+import { closedReflections, PRIVATE_MARK, markPagesPrivate, withPrivateMark } from './dream-visibility.ts';
 import { ItemRun } from '../item-failure.ts';
 import { beginGroundingRun, finishGroundingRun, groundingHeld, withGroundingStatus, type GroundingReport, type GroundingRun } from './pattern-grounding.ts';
 
 export interface PatternsPhaseOpts {
-  brainDir: string;
+  brainDir: string | null;
   dryRun: boolean;
   /** C-15: the cycle's calendar date (runCycle resolves one per cycle). */
   cycleDate?: string;
@@ -173,6 +178,22 @@ export async function runPhasePatterns(
       );
     }
 
+    const sourceId = opts.sourceId ?? 'default';
+    if (opts.brainDir !== null && !opts.brainDir?.trim()) {
+      return failed(makeError('InternalError', 'BRAINDIR_EMPTY',
+        'opts.brainDir is empty; refusing to run patterns. Pass an absolute path.'));
+    }
+    if (opts.brainDir !== null && !isAbsolute(opts.brainDir)) {
+      opts = { ...opts, brainDir: resolve(opts.brainDir) };
+    }
+    if (opts.brainDir === null && !opts.dryRun) {
+      const sourceRow = await engine.getSource(sourceId);
+      const isConnector = isConnectorSourceKind(parseSourceConfig(sourceRow?.config).kind);
+      if ((!isConnector && sourceRow?.local_path?.trim()) || (sourceId === 'default' && (await engine.getConfig('sync.repo_path'))?.trim())) {
+        return skipped('no_brain_dir', 'the configured brain directory is unavailable; pass --dir <path> to run patterns');
+      }
+    }
+
     const [source] = await managedPersistenceEnabled(engine)
       ? await engine.executeRaw<{ incarnation: string }>('SELECT incarnation FROM sources WHERE id=$1', [opts.sourceId ?? 'default']) : [];
     evidenceKey = source ? `${LAST_EVIDENCE_KEY}.${opts.sourceId ?? 'default'}.${source.incarnation}` : LAST_EVIDENCE_KEY;
@@ -192,9 +213,20 @@ export async function runPhasePatterns(
   const external = reflections.filter(r => isExternalTier(r.taint?.tier ?? 'unknown'));
   const owner = await runPatternsPass(engine, opts, config, reflections.filter(r => !external.includes(r)), { evidence: evidenceKey, cadence: cadenceKey });
   if (!external.length) return withAppendRetry(owner, retried);
-  const externalPass = external.length >= config.minEvidence
+  const externalPass = distinctOrigins(external) >= config.minEvidence
     ? await runPatternsPass(engine, opts, config, external, { evidence: `${evidenceKey}.external`, cadence: `${cadenceKey}.external` }) : null;
   return withAppendRetry(mergeExternalPass(owner, externalPass, external.length), retried);
+}
+
+function insufficientOriginsSkip(
+  reflections: ReadonlyArray<Pick<ReflectionRef, 'slug' | 'rawSource'>>,
+  config: PatternsConfig,
+  scope = '',
+  resolveOrigin?: CohortOriginResolver,
+): PhaseResult | null {
+  const origins = distinctOrigins(reflections, resolveOrigin);
+  if (origins >= config.minEvidence) return null;
+  return skipped('insufficient_evidence', `${reflections.length} reflections${scope} (${origins} distinct origin transcripts) in last ${config.lookbackDays}d (need ≥${config.minEvidence})`);
 }
 
 /** One patterns child over one partition of the reflections; `keys` are that partition's evidence watermark and cadence stamp. */
@@ -203,12 +235,9 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
   const start = Date.now();
   let ownedPrivateQueue: { queue: MinionQueue; name: string } | null = null;
   try {
-    if (reflections.length < config.minEvidence) {
-      return skipped(
-        'insufficient_evidence',
-        `${reflections.length} reflections in last ${config.lookbackDays}d (need ≥${config.minEvidence})`,
-      );
-    }
+    const resolveOrigin = buildCohortOriginResolver(reflections);
+    const initialSkip = insufficientOriginsSkip(reflections, config, '', resolveOrigin);
+    if (initialSkip) return initialSkip;
 
     // #4879: evidence watermark. Autopilot re-dispatches this phase every
     // global tick (~60 min); without a consumed-marker it re-paid a Sonnet
@@ -251,7 +280,7 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // (#6705: probeChatModelWithKey, not the lazy probeChatModel, so a keyless
     // non-Anthropic model never submits a subagent that fails at dispatch).
     // (Takeover of PR #2279's intent by @brettdavies.)
-    const maintenance = await maintenancePreflight(engine, opts.sourceId ?? 'default', opts.brainDir);
+    const maintenance = await maintenancePreflight(engine, opts.sourceId ?? 'default', opts.brainDir ?? undefined);
     const probe = probeChatModelWithKey(normalizeModelId(config.model));
     if (!probe.ok) {
       return skipped('no_provider', `pattern detection skipped: ${probe.detail}`);
@@ -289,7 +318,9 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // #6177: size an in-cycle run from the recorded cost of recent runs; a run that cannot fit is skipped before any spend.
     const sized = await sizePatternsRun(engine, { budgetMs: opts.deadlineAtMs == null ? null : budgets.timeoutMs, reflections: reflections.length, minEvidence: config.minEvidence });
     if (sized.kind === 'skip') return sized.result;
-    const { plan } = sized, selected = reflections.length, submitted = reflections.slice(0, plan.n);
+    const { plan } = sized, selected = reflections.length, submitted = selectReflectionsForBudget(reflections, plan.n, resolveOrigin);
+    const sliceSkip = insufficientOriginsSkip(submitted, config, ' in cycle slice', resolveOrigin);
+    if (sliceSkip) return sliceSkip;
 
     const queue = new MinionQueue(engine);
     // #2050: children drain inline on BOTH engines (see runSubagentsInline),
@@ -310,7 +341,7 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // #5575 ENG-3: decided at prompt-build time from exactly the reflections in the prompt.
     const derivation = patternsDerivation(submitted);
     const data: SubagentHandlerData = {
-      prompt: buildPatternsPrompt(submitted, config.minEvidence, config.sourceSlugPrefix, config.outputSlugPrefix, cycleDate),
+      prompt: buildPatternsPrompt(submitted, config.minEvidence, config.sourceSlugPrefix, config.outputSlugPrefix, cycleDate, resolveOrigin),
       model: config.model,
       max_turns: 30,
       // #4217/CDX-12: a patterns child whose every put_page failed must
@@ -325,7 +356,8 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
       ...await patternsChildReadBudgetBytes(engine).then(bytes => bytes ? { read_budget_bytes: bytes } : {}), // #6297: get_page results past it come back summarized
       // #1586: scope every child tool call to the cycle's resolved source so
       // put_page writes land there instead of the hardcoded 'default'.
-      ...(opts.sourceId ? { source_id: opts.sourceId } : {}),
+      made_from: { reflections: reflectionInputs(submitted) },
+      ...(opts.sourceId ? { source_id: opts.sourceId } : {}), ...(maintenance ? { stage_writes: true } : {}), // GBRA-60: managed pages stage, then publish as one batch
     };
     const submitOpts: Partial<MinionJobInput> = {
       ...(maintenance ? { idempotency_key: `dream:patterns:${digest({ source: maintenance.writer.sourceIncarnation,
@@ -366,10 +398,10 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // the terminal state instead of polling waitForCompletion until
     // subagentWaitTimeoutMs expires. Runs on BOTH engines — on Postgres the
     // parent job otherwise deadlocks a fully-occupied worker (#2050).
-    await runSubagentsInline(
+    const stopped = (await runSubagentsInline(
       engine, queue, childQueueName, renewPrivateQueueLease,
       undefined, undefined, 1, null, opts.signal ?? null,
-    );
+    ))?.stopped;
 
     let outcome: MinionJobStatus | 'timeout';
     let errorText: string | null = null;
@@ -418,14 +450,15 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // #4077: no post-abort derived-state writes (collection is a read, but
     // the reverse-write below dual-writes files).
     throwIfAborted(opts.signal, '[dream] patterns output');
-    const { putPageRefs, appends, writtenRefs, appendedUnverified } = await collectPatternOutputs(engine, job.id, cycleSourceId, config.outputSlugPrefix);
+    const { putPageRefs, staged, appends, writtenRefs, appendedUnverified } = await collectPatternOutputs(engine, job.id, cycleSourceId, config.outputSlugPrefix);
 
     // #6052: `finalized` leaves out outputs whose managed publication is held (pending or contended); `held` counts them.
-    const { quoteVerify, finalized, held, grounding } = await stampPatternOutputs(engine, maintenance, putPageRefs, appends, submitted, derivation, config, cycleSourceId, cycleDate, opts.signal);
+    const { quoteVerify, finalized, held, grounding } = await stampPatternOutputs(engine, maintenance, putPageRefs, staged, appends, submitted, derivation, config, cycleSourceId, cycleDate, opts.signal);
+    const fileHolds: string[] = [];
     const reverseWriteCount = maintenance ? await verifyMaintenanceOutputs(engine, maintenance, finalized)
-      : await reverseWriteRefs(engine, opts.brainDir, writtenRefs, cycleSourceId, opts.signal);
+      : opts.brainDir === null ? 0 : await reverseWriteRefs(engine, opts.brainDir, writtenRefs, cycleSourceId, opts.signal, fileHolds);
     const details = { reflections_considered: submitted.length, reflections_selected: selected, plan_basis: plan.basis, patterns_written: finalized.length,
-      ...(quoteVerify ? { quote_verify: quoteVerify } : {}), reverse_write_count: reverseWriteCount, publish_deferred: held, ...grounding.details,
+      ...(quoteVerify ? { quote_verify: quoteVerify } : {}), reverse_write_count: reverseWriteCount, publish_deferred: held, ...grounding.details, ...(fileHolds.length ? { file_holds: fileHolds } : {}),
       timeline_appends: appends.length, appended_unverified: appendedUnverified, child_outcome: outcome, job_id: job.id };
     const appendedNote = appends.length > 0 ? `; ${appends.length} timeline entr${appends.length === 1 ? 'y' : 'ies'} appended${quoteVerify ? ' (quote-verified)' : ''}` : '';
 
@@ -435,6 +468,7 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // pattern pages were written — a silent no-op for days.
     if (outcome !== 'completed') {
       if (finalized.length === 0 && appends.length === 0 && appendedUnverified === 0) {
+        if (stopped) return skipped('spend_hook', stopped.message);
         return {
           phase: 'patterns',
           status: 'fail',
@@ -471,7 +505,7 @@ async function runPatternsPass(engine: BrainEngine, opts: PatternsPhaseOpts, con
     // named nothing; re-running it is exactly the spend bug.
     await engine.setConfig(keys.evidence, new Date(newestEvidenceMs).toISOString());
 
-    return withGroundingStatus(ok(`${writtenRefs.length} pattern page(s) written/updated${appendedNote} (${outcome})`, details), grounding);
+    return reportFileHolds(withGroundingStatus(ok(`${writtenRefs.length} pattern page(s) written/updated${appendedNote} (${outcome})`, details), grounding), fileHolds, 'page');
   } catch (e) {
     return failed(makeError('InternalError', 'PATTERNS_PHASE_FAIL',
       e instanceof Error ? (e.message || 'patterns phase threw') : String(e)));
@@ -591,6 +625,105 @@ async function loadPatternsConfig(engine: BrainEngine): Promise<PatternsConfig> 
  *  `dream.synthesize.last_completion_ts`; `dream.` is already a known prefix. */
 const LAST_EVIDENCE_KEY = 'dream.patterns.last_evidence_ts';
 
+/**
+ * #11068: Identify which conversation/transcript produced a reflection page so
+ * multiple reflections synthesized from one transcript count once toward
+ * `dream.patterns.min_evidence`. Prefers stored `frontmatter.raw_source`
+ * provenance; falls back to the trailing 6-hex transcript hash suffix
+ * (`-<hash6>` or `-<hash6>-c<idx>`), else treats the slug as its own origin.
+ */
+const SLUG_HASH_RE = /-([0-9a-f]{6})(?:-c\d+)?$/;
+
+export function reflectionOrigin(reflection: Pick<ReflectionRef, 'slug' | 'rawSource'>): string {
+  const raw = reflection.rawSource?.trim();
+  if (raw) return `raw:${raw}`;
+  const m = SLUG_HASH_RE.exec(reflection.slug);
+  return m ? `hash:${m[1]}` : `slug:${reflection.slug}`;
+}
+
+export type CohortOriginResolver = (reflection: Pick<ReflectionRef, 'slug' | 'rawSource'>) => string;
+
+function buildCohortOriginIndex(
+  reflections: ReadonlyArray<Pick<ReflectionRef, 'slug' | 'rawSource'>>,
+): { resolve: CohortOriginResolver; ambiguousHashes: Set<string> } {
+  const hashToRaws = new Map<string, Set<string>>();
+  for (const r of reflections) {
+    const raw = r.rawSource?.trim();
+    if (!raw) continue;
+    const m = SLUG_HASH_RE.exec(r.slug);
+    if (!m) continue;
+    let set = hashToRaws.get(m[1]!);
+    if (!set) { set = new Set(); hashToRaws.set(m[1]!, set); }
+    set.add(`raw:${raw}`);
+  }
+  const unambiguous = new Map<string, string>();
+  const ambiguousHashes = new Set<string>();
+  for (const [hash, raws] of hashToRaws) {
+    if (raws.size === 1) unambiguous.set(hash, [...raws][0]!);
+    else if (raws.size > 1) ambiguousHashes.add(hash);
+  }
+  const resolve: CohortOriginResolver = (r) => {
+    const raw = r.rawSource?.trim();
+    if (raw) return `raw:${raw}`;
+    const m = SLUG_HASH_RE.exec(r.slug);
+    return m ? (unambiguous.get(m[1]!) ?? `hash:${m[1]}`) : `slug:${r.slug}`;
+  };
+  return { resolve, ambiguousHashes };
+}
+
+export function buildCohortOriginResolver(
+  reflections: ReadonlyArray<Pick<ReflectionRef, 'slug' | 'rawSource'>>,
+): CohortOriginResolver {
+  return buildCohortOriginIndex(reflections).resolve;
+}
+
+export function distinctOrigins(
+  reflections: ReadonlyArray<Pick<ReflectionRef, 'slug' | 'rawSource'>>,
+  resolveOrigin?: CohortOriginResolver,
+): number {
+  const resolve = resolveOrigin ?? buildCohortOriginResolver(reflections);
+  return new Set(reflections.map(resolve)).size;
+}
+
+/**
+ * #11068: Select up to `limit` reflections while preserving origin diversity so
+ * tight cycle slices / probe runs (where `limit === minEvidence`) do not pick
+ * multiple reflections from one newest transcript and falsely skip on
+ * `insufficient_evidence`.
+ */
+export function selectReflectionsForBudget<T extends Pick<ReflectionRef, 'slug' | 'rawSource'>>(
+  reflections: readonly T[],
+  limit: number,
+  resolveOrigin?: CohortOriginResolver,
+): T[] {
+  if (reflections.length <= limit) return [...reflections];
+  const { resolve: cohortResolve, ambiguousHashes } = buildCohortOriginIndex(reflections);
+  const resolve = resolveOrigin ?? cohortResolve;
+  const isAmbiguous = (r: Pick<ReflectionRef, 'slug' | 'rawSource'>): boolean => {
+    if (r.rawSource?.trim()) return false;
+    const m = SLUG_HASH_RE.exec(r.slug);
+    return m !== null && ambiguousHashes.has(m[1]!);
+  };
+  const selected: T[] = [];
+  const taken = new Set<number>();
+  const seenOrigins = new Set<string>();
+  for (const allowAmbiguous of [false, true]) {
+    for (let i = 0; i < reflections.length && selected.length < limit; i++) {
+      if (taken.has(i) || isAmbiguous(reflections[i]!) !== allowAmbiguous) continue;
+      const origin = resolve(reflections[i]!);
+      if (seenOrigins.has(origin)) continue;
+      seenOrigins.add(origin);
+      taken.add(i);
+      selected.push(reflections[i]!);
+    }
+  }
+  for (let i = 0; i < reflections.length && selected.length < limit; i++) {
+    if (taken.has(i)) continue;
+    selected.push(reflections[i]!);
+  }
+  return selected;
+}
+
 export interface ReflectionRef {
   slug: string;
   title: string;
@@ -598,6 +731,8 @@ export interface ReflectionRef {
   updatedAt: Date;
   /** #4618: the seat the reflection was synthesized from, when stamped. */
   seat: string | null;
+  /** #11068: stored transcript provenance (`frontmatter.raw_source`); never part of the submission key. */
+  rawSource?: string | null;
   /** #5575: the reflection page's stored tier; never part of the submission key. */
   taint?: TaintInput;
 }
@@ -614,6 +749,9 @@ function sharedSeat(reflections: ReflectionRef[]): string | undefined {
   return seats.size === 1 ? (reflections[0]?.seat ?? undefined) : undefined;
 }
 
+/** The reflections as the private-mark check takes them. */
+const reflectionInputs = (reflections: readonly ReflectionRef[]) => reflections.flatMap(r => r.taint ? [{ id: Number(r.taint.id), rawSource: r.rawSource ?? null }] : []);
+
 async function gatherReflections(
   engine: BrainEngine,
   lookbackDays: number,
@@ -624,18 +762,21 @@ async function gatherReflections(
   // Reflections live under the configured source slug prefix (bound as a
   // parameter; see PatternsConfig.sourceSlugPrefix / dream.patterns.source_slug_prefix).
   const rows = await engine.executeRaw<{
-    id: number | string; slug: string; title: string | null; compiled_truth: string | null; updated_at: string | Date; seat: string | null; trust_tier: string | null;
+    id: number | string; slug: string; title: string | null; compiled_truth: string | null; updated_at: string | Date; seat: string | null; raw_source: string | null; trust_tier: string | null;
   }>(
-    `SELECT id, slug, title, ${boundedBodyPrefixSql('pages')} AS compiled_truth, updated_at, frontmatter->>'seat' AS seat, trust_tier
+    `SELECT id, slug, title, ${boundedBodyPrefixSql('pages')} AS compiled_truth, updated_at, frontmatter->>'seat' AS seat, frontmatter->>'raw_source' AS raw_source, trust_tier
        FROM pages
       WHERE slug LIKE $2
-        AND source_id = $3 AND deleted_at IS NULL AND COALESCE(frontmatter->>'visibility','') <> 'private'
+        AND source_id = $3 AND deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'pages')} AND COALESCE(frontmatter->>'visibility','') <> 'private'
         AND updated_at >= $1::timestamptz
       ORDER BY updated_at DESC
       LIMIT 100`,
     [since, `${sourceSlugPrefix}/%`, sourceId],
   );
-  return rows.map(r => ({
+  // A pattern is read by everyone who reads the source, so a reflection that not all of them get, or whose conversation
+  // is private now, is not its evidence.
+  const closed = await closedReflections(engine, rows.map(r => ({ id: Number(r.id), rawSource: r.raw_source })));
+  return rows.filter(r => !closed.has(Number(r.id))).map(r => ({
     slug: r.slug,
     title: r.title ?? r.slug,
     // Both engines hand timestamptz back as Date; wrap so a string-returning
@@ -645,29 +786,42 @@ async function gatherReflections(
     // leave a lone surrogate. Postgres rejects that when the prompt is bound
     // into the minion job's JSONB payload. Use the shared safe truncator so a
     // reflection containing emoji cannot abort the entire patterns phase.
-    excerpt: truncateUtf8(r.compiled_truth ?? '', 600),
+    excerpt: truncateUtf8(publicBody(r.compiled_truth ?? ''), 600),
     seat: r.seat ?? null,
+    rawSource: r.raw_source ?? null,
     taint: { table: 'pages', id: Number(r.id), tier: storedTrustTier(r.trust_tier) },
   }));
 }
 
 // ── Prompt ────────────────────────────────────────────────────────────
 
-function buildPatternsPrompt(
+export function buildPatternsPrompt(
   reflections: ReflectionRef[],
   minEvidence: number,
   sourceSlugPrefix = 'wiki/personal/reflections',
   outputSlugPrefix = 'wiki/personal/patterns',
   today: string,
+  resolveOrigin?: CohortOriginResolver,
 ): string {
+  const resolve = resolveOrigin ?? buildCohortOriginResolver(reflections);
+  const originLabels = new Map<string, string>();
+  const labelFor = (r: ReflectionRef): string => {
+    const key = resolve(r);
+    let label = originLabels.get(key);
+    if (!label) {
+      label = `origin-${originLabels.size + 1}`;
+      originLabels.set(key, label);
+    }
+    return label;
+  };
   const corpus = reflections
-    .map((r, i) => `### ${i + 1}. [[${r.slug}]] — ${r.title}\n${r.excerpt}`)
+    .map((r, i) => `### ${i + 1}. [[${r.slug}]] — ${r.title} (${labelFor(r)})\n${r.excerpt}`)
     .join('\n\n---\n\n');
 
   return `You are surfacing recurring themes across the user's recent reflections.
 
 OUTPUT POLICY
-- Only name a pattern if it appears in at least ${minEvidence} DISTINCT reflections.
+- Only name a pattern if it recurs across at least ${minEvidence} DISTINCT origin conversations (multiple reflections synthesized from the same transcript share an origin and count as one piece of evidence).
 - Each pattern page MUST cite the reflections that constitute its evidence (use [[${sourceSlugPrefix}/...]] wikilinks).
 - Use \`search\` to check whether a similar pattern page already exists. If no, create a new one.
 - If one exists, keep its slug. Skip it when its cited evidence already covers the pattern. Otherwise read it with \`get_page\` and write the merged page back with \`put_page\`, passing the \`revision\` get_page returned as \`expected_revision\` (a \`put_page\` without it is refused \`revision_required\`). When the read comes back summarized (\`read_budget_exhausted\`), do not rewrite the page: append the new evidence with \`add_timeline_entry\` or skip it.
@@ -676,7 +830,7 @@ OUTPUT POLICY
 
 DO NOT WRITE
 - A "patterns from today" digest (that's the dream-cycle-summaries page; not your job).
-- Patterns with <${minEvidence} reflections cited.
+- Patterns with <${minEvidence} distinct origin conversations cited.
 - Anything outside ${outputSlugPrefix}/.
 
 CONTEXT
@@ -703,22 +857,43 @@ When done, briefly list the pattern slugs you wrote/updated in your final messag
  * report (pattern-grounding.ts): a page whose grounding failed is neither stamped nor counted as written.
  */
 async function stampPatternOutputs(engine: BrainEngine, maintenance: MaintenanceAuthority | null, written: Array<{ slug: string; source_id: string }>,
-  appends: TimelineAppend[], reflections: ReflectionRef[], derivation: Derivation & { declaration: DerivationDeclaration },
+  staged: ReadonlyMap<string, string>, appends: TimelineAppend[], reflections: ReflectionRef[], derivation: Derivation & { declaration: DerivationDeclaration },
   config: { outputSlugPrefix: string; sourceSlugPrefix: string }, sourceId: string, cycleDate: string, signal?: AbortSignal) {
   const heldSlugs = new Set<string>();
   const run = await beginGroundingRun(engine, sourceId);
-  const pages = await groundPatternPages(engine, maintenance, written, reflections, config.outputSlugPrefix, sourceId, cycleDate, signal, heldSlugs, derivation, run);
+  // G6: on a managed brain a page this run grounds carries its provenance stamp in the same publication.
+  const stamp = { reason: `derived from reflections under ${config.sourceSlugPrefix}/; raw traces live on the cited reflection pages`, seat: sharedSeat(reflections) ?? null,
+    // A reflection marked private while the child ran: what the child wrote from it is private too.
+    private: (await closedReflections(engine, reflectionInputs(reflections))).size > 0 };
+  if (stamp.private && !maintenance) await markPagesPrivate(engine, [...written, ...appends.map(a => ({ slug: a.slug, source_id: sourceId }))], signal);
+  const pages = await groundPatternPages(engine, maintenance, written, reflections, config.outputSlugPrefix, sourceId, cycleDate, signal, heldSlugs, derivation, run, stamp, staged);
   const appended = await groundTimelineAppends(engine, maintenance, appends, reflections, sourceId, cycleDate, signal, heldSlugs, derivation, run);
   const grounding = await finishGroundingRun(engine, run);
   const outputs = [...written, ...[...new Set(appends.map(a => a.slug))].map(slug => ({ slug, source_id: sourceId }))]
     .filter(ref => ref.source_id !== sourceId || !grounding.failedSlugs.has(ref.slug));
-  await stampProvenance(engine, maintenance, outputs.filter(ref => ref.slug.startsWith(`${config.outputSlugPrefix}/`)), cycleDate, config.sourceSlugPrefix, sharedSeat(reflections), signal, heldSlugs, derivation);
+  const stamped = new Set(maintenance ? written.filter(ref => ref.source_id === sourceId && run.grounded.has(ref.slug)).map(ref => ref.slug) : []);
+  await stampProvenance(engine, maintenance, outputs.filter(ref => ref.slug.startsWith(`${config.outputSlugPrefix}/`) && !(ref.source_id === sourceId && stamped.has(ref.slug))),
+    cycleDate, stamp, signal, heldSlugs, derivation, staged);
+  // A staged page outside the output prefix is neither grounded nor stamped: it publishes as the child wrote it.
+  const elsewhere = maintenance ? [...staged].filter(([slug]) => !slug.startsWith(`${config.outputSlugPrefix}/`)) : [];
+  if (elsewhere.length) {
+    const pages = await Promise.all(elsewhere.map(async ([slug, content]) => ({ slug, content: stamp.private ? withPrivateMark(content, slug) : content, derivation: derivation.declaration,
+      expectedRevision: (await engine.readPageSnapshot(slug, { sourceId }))?.revision ?? null })));
+    (await publishMaintenancePages(engine, maintenance!, pages)).forEach((outcome, i) => {
+      if (!('error' in outcome)) return;
+      if (!publicationHold(outcome.error)) throw outcome.error;
+      heldSlugs.add(pages[i]!.slug);
+    });
+  }
+  // GBRA-60: a staged page whose publication failed exists only in the child's ledger, so it is held too: the evidence
+  // watermark stays and the next cycle publishes it from the same completed child (its idempotency key coalesces).
+  for (const slug of staged.keys()) if (grounding.failedSlugs.has(slug)) heldSlugs.add(slug);
   // Holds are recorded for this cycle's source only, so a ref in any other source is never excused from verification.
   const finalized = outputs.filter(ref => ref.source_id !== sourceId || !heldSlugs.has(ref.slug));
   return { quoteVerify: pages ? { ...pages, ...(appended ? { timeline_appends: appended } : {}) } : null, finalized, held: heldSlugs.size, grounding };
 }
 
-type AppendRetry = { report: GroundingReport; stats: { pages: number; entries: number; quarantined: number; repaired: number } };
+type AppendRetry = { report: GroundingReport; stats: { pages: number; entries: number; quarantined: number; repaired: number }; fileHolds: string[] };
 
 /**
  * GBRA-130 A-23: ground the timeline appends earlier runs failed to ground (pattern-grounding.ts), each page against
@@ -731,10 +906,10 @@ async function retryPendingAppends(engine: BrainEngine, opts: PatternsPhaseOpts,
   const slugs = Object.keys(run.pending);
   if (slugs.length === 0) return null;
   const hashes = new Map((await engine.executeRaw<{ slug: string; content_hash: string | null }>(
-    'SELECT slug, content_hash FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL', [sourceId, slugs]))
+    `SELECT slug, content_hash FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'pages')}`, [sourceId, slugs]))
     .map(r => [r.slug, r.content_hash ?? null]));
   const due = slugs.filter(slug => !groundingHeld(run, slug, hashes.get(slug) ?? null, run.pending));
-  const maintenance = due.length ? await maintenancePreflight(engine, sourceId, opts.brainDir) : null;
+  const maintenance = due.length ? await maintenancePreflight(engine, sourceId, opts.brainDir ?? undefined) : null;
   const cycleDate = opts.cycleDate ?? await resolveCycleDate(engine);
   const heldSlugs = new Set<string>();
   const stats = { pages: 0, entries: 0, quarantined: 0, repaired: 0 };
@@ -749,11 +924,12 @@ async function retryPendingAppends(engine: BrainEngine, opts: PatternsPhaseOpts,
   }
   const report = await finishGroundingRun(engine, run);
   const rewritten = [...run.appendsResolved.keys()].filter(slug => !heldSlugs.has(slug)).map(slug => ({ slug, source_id: sourceId }));
+  const fileHolds: string[] = [];
   if (rewritten.length) {
     if (maintenance) await verifyMaintenanceOutputs(engine, maintenance, rewritten);
-    else await reverseWriteRefs(engine, opts.brainDir, rewritten, sourceId, opts.signal);
+    else if (opts.brainDir !== null) await reverseWriteRefs(engine, opts.brainDir, rewritten, sourceId, opts.signal, fileHolds);
   }
-  return { report, stats };
+  return { report, stats, fileHolds };
 }
 
 /**
@@ -763,6 +939,10 @@ async function retryPendingAppends(engine: BrainEngine, opts: PatternsPhaseOpts,
  */
 function withAppendRetry(result: PhaseResult, retried: AppendRetry | null): PhaseResult {
   if (!retried) return result;
+  return reportFileHolds(withGroundingRetry(result, retried), retried.fileHolds, 'page');
+}
+
+function withGroundingRetry(result: PhaseResult, retried: AppendRetry): PhaseResult {
   const { report, stats } = retried;
   const passGrounded = Array.isArray(result.details.grounding_held);
   const failed = [...report.details.grounding_failed, ...((result.details.grounding_failed ?? []) as GroundingReport['details']['grounding_failed'])];
@@ -775,18 +955,40 @@ function withAppendRetry(result: PhaseResult, retried: AppendRetry | null): Phas
     summary: `${result.summary}; timeline-append retry: ${report.details.grounding_failed.length} page(s) failed, ${retryHeld} held (details.grounding_failed, details.grounding_held)` };
 }
 
+/** The provenance stamp of a run's pattern outputs; a pattern earns a seat only while its reflections share one (null drops an earlier run's seat). */
+type PatternStamp = { reason: string; seat: string | null; private: boolean };
+
+/** GBRA-60: a page as the child's staged put_page leaves it: its staged markdown over the page's current revision (null: a new page). */
+function stagedSnapshot(content: string, slug: string, current: { page: Page; revision: string } | null): { page: Page; tags: string[]; revision: string | null } {
+  const parsed = parseMarkdown(content, `${slug}.md`);
+  return { page: { ...current?.page, slug, type: parsed.type, title: parsed.title, compiled_truth: parsed.compiled_truth, timeline: parsed.timeline,
+    frontmatter: parsed.frontmatter } as Page, tags: parsed.tags, revision: current?.revision ?? null };
+}
+
 async function stampProvenance(engine: BrainEngine, maintenance: MaintenanceAuthority | null,
-  refs: Array<{ slug: string; source_id: string }>, cycleDate: string, sourceSlugPrefix: string, seat: string | undefined, signal: AbortSignal | undefined,
-  heldSlugs: Set<string>, derivation: Derivation & { declaration: DerivationDeclaration }): Promise<void> {
-  const reason = `derived from reflections under ${sourceSlugPrefix}/; raw traces live on the cited reflection pages`;
-  // A pattern earns a seat only while its reflections share one, so a pattern without one drops a seat an earlier run stamped.
-  if (!maintenance) return stampDreamProvenance(engine, refs.map(ref => ({ ...ref, raw_trace_exempt_reason: reason, seat: seat ?? null, derivation })), cycleDate, signal);
-  for (const ref of refs) {
-    throwIfAborted(signal, '[dream] patterns provenance');
-    // A page whose grounding publish is held must not be stamped over the pending revision.
-    if (heldSlugs.has(ref.slug)) continue;
-    if (await publishOrHold(() => stampMaintenancePage(engine, maintenance, ref.slug, cycleDate, undefined, reason, seat ?? null, derivation.declaration))) heldSlugs.add(ref.slug);
+  refs: Array<{ slug: string; source_id: string }>, cycleDate: string, stamp: PatternStamp, signal: AbortSignal | undefined,
+  heldSlugs: Set<string>, derivation: Derivation & { declaration: DerivationDeclaration }, staged: ReadonlyMap<string, string>): Promise<void> {
+  if (!maintenance) return stampDreamProvenance(engine, refs.map(ref => ({ ...ref, raw_trace_exempt_reason: stamp.reason, seat: stamp.seat, private: stamp.private, derivation })), cycleDate, signal);
+  // A page whose grounding publish is held must not be stamped over the pending revision.
+  const due = refs.filter(ref => !heldSlugs.has(ref.slug));
+  if (!due.length) return;
+  throwIfAborted(signal, '[dream] patterns provenance');
+  const pages: Array<{ slug: string; content: string; expectedRevision: string | null; derivation: DerivationDeclaration }> = [];
+  for (const ref of due) {
+    const staging = staged.get(ref.slug);
+    const snapshot = staging !== undefined
+      ? stagedSnapshot(staging, ref.slug, await engine.readPageSnapshot(ref.slug, { sourceId: maintenance.writer.sourceId }))
+      : await stampTarget(engine, maintenance, ref.slug);
+    const page = { ...snapshot.page, frontmatter: { ...maintenanceStampFrontmatter(snapshot.page.frontmatter, cycleDate, undefined, stamp.reason, stamp.seat), ...(stamp.private ? PRIVATE_MARK : {}) } };
+    pages.push({ slug: ref.slug, content: serializePageToMarkdown(page, snapshot.tags), expectedRevision: snapshot.revision, derivation: derivation.declaration });
   }
+  // G6: the run's stamps are one maintenance batch (one publication group on Postgres).
+  const published = await publishMaintenancePages(engine, maintenance, pages);
+  published.forEach((outcome, i) => {
+    if (!('error' in outcome)) return;
+    if (!publicationHold(outcome.error)) throw outcome.error;
+    heldSlugs.add(pages[i]!.slug);
+  });
 }
 
 // ── Quote grounding ──────────────────────────────────────────────────
@@ -806,12 +1008,12 @@ async function stampProvenance(engine: BrainEngine, maintenance: MaintenanceAuth
  */
 export async function groundPatternPages(engine: BrainEngine, maintenance: MaintenanceAuthority | null, refs: Array<{ slug: string; source_id: string }>,
   reflections: ReflectionRef[], outputSlugPrefix: string, sourceId: string, cycleDate: string, signal?: AbortSignal, heldSlugs?: Set<string>,
-  derivation?: Derivation & { declaration: DerivationDeclaration }, grounding?: GroundingRun):
+  derivation?: Derivation & { declaration: DerivationDeclaration }, grounding?: GroundingRun, stamp?: PatternStamp, staged?: ReadonlyMap<string, string>):
   Promise<{ pages: number; quarantined: number; repaired: number } | null> {
   const { dreamQuoteVerifyEnabled, groundSource, verifyBody } = await import('./synthesize-verify.ts');
   if (!await dreamQuoteVerifyEnabled(engine)) return null;
   const leftover = (await engine.executeRaw<{ slug: string; content_hash: string | null }>(
-    `SELECT slug, content_hash FROM pages WHERE source_id = $1 AND slug LIKE $2 AND deleted_at IS NULL
+    `SELECT slug, content_hash FROM pages WHERE source_id = $1 AND slug LIKE $2 AND deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'pages')}
        AND frontmatter->>'dream_generated' = 'true' AND frontmatter->>'quote_verified_at' IS NULL`, [sourceId, `${outputSlugPrefix}/%`]))
     .filter(r => !grounding || !groundingHeld(grounding, r.slug, r.content_hash ?? null));
   const slugs = [...new Set([...refs.map(r => r.slug).filter(slug => slug.startsWith(`${outputSlugPrefix}/`)), ...leftover.map(r => r.slug)])];
@@ -820,14 +1022,23 @@ export async function groundPatternPages(engine: BrainEngine, maintenance: Maint
   const stats = { pages: 0, quarantined: 0, repaired: 0 };
   const { serializePageToMarkdown } = await import('../markdown.ts');
   const run = grounding ? new ItemRun('patterns.ground_pages') : null;
+  const fail = (slug: string, contentHash: string | null, error: unknown) => {
+    if (!run || !grounding) throw error;
+    grounding.failed.push({ ...run.fail(slug, error), content_hash: contentHash, timelineAppend: false });
+  };
+  // G6: a managed brain publishes the run's grounded pages as one maintenance batch, after every page is grounded.
+  const batch: Array<{ slug: string; contentHash: string | null; content: string; expectedRevision: string | null; derived?: Derivation & { declaration: DerivationDeclaration } }> = [];
   for (const slug of slugs) {
     throwIfAborted(signal, '[dream] patterns quote verify');
     let contentHash: string | null = null;
     try {
       const derived = derivation && refs.some(r => r.slug === slug) ? derivation : undefined;
-      const snapshot = await engine.readPageSnapshot(slug, { sourceId });
+      const current = await engine.readPageSnapshot(slug, { sourceId });
+      // GBRA-60: a page the child staged is grounded from its staged markdown, at the page's current revision.
+      const staging = staged?.get(slug);
+      const snapshot = staging !== undefined ? stagedSnapshot(staging, slug, current) : current;
       if (!snapshot) continue;
-      contentHash = snapshot.page.content_hash ?? null;
+      contentHash = current?.page.content_hash ?? null;
       const ct = verifyBody(snapshot.page.compiled_truth, sources, { checks: 'quotes' });
       const tl = verifyBody(snapshot.page.timeline ?? '', sources, { checks: 'quotes' });
       const quarantined = [...ct.quarantined, ...tl.quarantined];
@@ -835,19 +1046,33 @@ export async function groundPatternPages(engine: BrainEngine, maintenance: Maint
       stats.quarantined += quarantined.length;
       stats.repaired += ct.normalized + ct.near + tl.normalized + tl.near;
       // #6236: the reflection list is stored once per page (lossless), not on every claim.
-      const { frontmatter } = withClaimSources({ ...snapshot.page.frontmatter, quote_verified_at: cycleDate },
+      // G6: a page this run wrote takes its provenance stamp in the grounded publication (managed only; stampProvenance skips it).
+      const stamped = maintenance && stamp && derived ? { ...maintenanceStampFrontmatter(snapshot.page.frontmatter, cycleDate, undefined, stamp.reason, stamp.seat), ...(stamp.private ? PRIVATE_MARK : {}) } : snapshot.page.frontmatter;
+      const { frontmatter } = withClaimSources({ ...stamped, quote_verified_at: cycleDate },
         quarantined.map(c => ({ ...c, detected_at: cycleDate })), sources.map(x => x.path));
       const page = { ...snapshot.page,
         compiled_truth: ct.body.trim() ? ct.body : (await import('./synthesize-verify.ts')).ALL_CLAIMS_QUARANTINED_BODY,
         timeline: tl.body, frontmatter };
-      await writeGroundedPage(engine, maintenance, snapshot, serializePageToMarkdown(page, snapshot.tags), sourceId, heldSlugs, derived);
+      const content = serializePageToMarkdown(page, snapshot.tags);
+      if (maintenance) { batch.push({ slug, contentHash, content, expectedRevision: snapshot.revision, derived }); continue; }
+      await writeGroundedPage(engine, maintenance, current!, content, sourceId, heldSlugs, derived);
       run?.succeed();
       grounding?.grounded.add(slug);
     } catch (error) {
-      if (!run || !grounding) throw error;
-      grounding.failed.push({ ...run.fail(slug, error), content_hash: contentHash, timelineAppend: false });
+      fail(slug, contentHash, error);
     }
   }
+  if (!maintenance || !batch.length) return stats;
+  const published = await publishMaintenancePages(engine, maintenance, batch.map(page => ({ slug: page.slug, content: page.content,
+    expectedRevision: page.expectedRevision, ...(page.derived ? { derivation: page.derived.declaration } : {}) })));
+  published.forEach((outcome, i) => {
+    const page = batch[i]!;
+    // A pending or contended publication is held for a later cycle (publicationHold); without `heldSlugs` every error propagates.
+    if ('error' in outcome && !(heldSlugs && publicationHold(outcome.error))) { fail(page.slug, page.contentHash, outcome.error); return; }
+    if ('error' in outcome) heldSlugs!.add(page.slug);
+    run?.succeed();
+    grounding?.grounded.add(page.slug);
+  });
   return stats;
 }
 
@@ -859,7 +1084,7 @@ export async function groundPatternPages(engine: BrainEngine, maintenance: Maint
 async function loadGroundingSources<T>(engine: BrainEngine, sourceId: string, reflections: Array<{ slug: string }>,
   groundSource: (path: string, content: string, opts: { tolerant: boolean }) => T): Promise<T[]> {
   const sourcePages = await engine.executeRaw<{ id: number; slug: string; body_storage: string | null; body_bytes: number | string | null; compiled_truth: string | null; timeline: string | null }>(
-    'SELECT id, slug, body_storage, body_bytes, compiled_truth, timeline FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL',
+    `SELECT id, slug, body_storage, body_bytes, compiled_truth, timeline FROM pages WHERE source_id = $1 AND slug = ANY($2::text[]) AND deleted_at IS NULL AND ${rederiveHiddenSql('pages', 'pages')}`,
     [sourceId, reflections.map(r => r.slug)]);
   const sources: T[] = [];
   for (const p of sourcePages) {
@@ -871,7 +1096,7 @@ async function loadGroundingSources<T>(engine: BrainEngine, sourceId: string, re
       }
       body = await (await import('../page-body/ingest.ts')).materializeSegmentedBody(engine, Number(p.id), sourceId);
     }
-    sources.push(groundSource(p.slug, `${body.compiled_truth}\n\n${body.timeline}`, { tolerant: true }));
+    sources.push(groundSource(p.slug, publicBody(`${body.compiled_truth}\n\n${body.timeline}`), { tolerant: true }));
   }
   return sources;
 }
@@ -889,10 +1114,10 @@ async function writeGroundedPage(engine: BrainEngine, maintenance: MaintenanceAu
     else if (await publishOrHold(publish)) heldSlugs.add(slug);
     return;
   }
-  const [{ importFromContent }, { isAvailable }] = await Promise.all([import('../import-file.ts'), import('../ai/gateway.ts')]);
+  const [{ rewriteStoredPage }, { isAvailable }] = await Promise.all([import('../page-rewrite.ts'), import('../ai/gateway.ts')]);
   // A managed publish projects timeline rows from the Markdown; an import does not, so a removed entry's row goes here.
   const write = async (tx: BrainEngine) => {
-    const result = await importFromContent(tx, slug, content, { noEmbed: !isAvailable('embedding'), sourceId, preserveGateMarkers: true });
+    const result = await rewriteStoredPage(tx, snapshot.page, content, { noEmbed: !isAvailable('embedding') });
     for (const e of removedEntries) {
       await tx.executeRaw('DELETE FROM timeline_entries WHERE page_id = $1 AND event_page_id IS NULL AND date = $2::date AND source = $3 AND summary = $4',
         [snapshot.page.id, e.date, e.source, e.summary]);
@@ -900,7 +1125,11 @@ async function writeGroundedPage(engine: BrainEngine, maintenance: MaintenanceAu
     return result;
   };
   if (!derived) await (removedEntries.length ? engine.transaction(write) : write(engine));
-  else await derivedMaintenanceTransaction(engine, derived, async tx => ({ result: await write(tx), rows: [{ table: 'pages' as const, id: snapshot.page.id, sourceId }] }));
+  else await derivedMaintenanceTransaction(engine, derived, async tx => {
+    const [row] = await tx.executeRaw<{ trust_tier: string | null }>('SELECT trust_tier FROM pages WHERE id = $1', [snapshot.page.id]);
+    const prior = row ? { slug, tier: storedTrustTier(row.trust_tier), revision: snapshot.revision } : undefined;
+    return { result: await write(tx), rows: [{ table: 'pages' as const, id: snapshot.page.id, sourceId, ...(prior ? { prior } : {}) }] };
+  });
 }
 
 /**
@@ -1025,10 +1254,16 @@ async function collectChildPutPageSlugs(
  */
 async function collectPatternOutputs(engine: BrainEngine, jobId: number, sourceId: string, outputSlugPrefix: string) {
   const putPageRefs = await collectChildPutPageSlugs(engine, [jobId], sourceId);
+  // GBRA-60: a staging child's pages, the last staged markdown per page (minions/tools/staged-put-page.ts).
+  const staged = new Map((await engine.executeRaw<{ slug: string; content: string }>(
+    `SELECT DISTINCT ON (output->>'slug') output->>'slug' AS slug, COALESCE(output->>'content', input->>'content') AS content
+       FROM subagent_tool_executions
+      WHERE job_id = $1 AND tool_name = 'brain_put_page' AND status = 'complete' AND output->>'status' = 'staged'
+      ORDER BY output->>'slug', id DESC`, [jobId])).map(row => [row.slug, row.content]));
   const appends = (await collectChildTimelineAppends(engine, [jobId], sourceId))
     .filter(a => a.slug.startsWith(`${outputSlugPrefix}/`) && !putPageRefs.some(ref => ref.slug === a.slug));
   const writtenRefs = [...putPageRefs, ...[...new Set(appends.map(a => a.slug))].map(slug => ({ slug, source_id: sourceId }))];
-  return { putPageRefs, appends, writtenRefs, appendedUnverified: await countChildTimelineAppends(engine, [jobId]) };
+  return { putPageRefs, staged, appends, writtenRefs, appendedUnverified: await countChildTimelineAppends(engine, [jobId]) };
 }
 
 /** #6302: one entry a patterns child newly published with add_timeline_entry. */
@@ -1080,48 +1315,13 @@ async function countChildTimelineAppends(engine: BrainEngine, childIds: number[]
 
 // ── Reverse-write ────────────────────────────────────────────────────
 
-import { validateSourceId } from '../utils.ts';
 import { renderTimelineEntry } from '../timeline-write-through.ts';
 import { materializedMarker } from '../timeline-marker.ts';
 
-async function reverseWriteRefs(
-  engine: BrainEngine,
-  brainDir: string,
-  refs: Array<{ slug: string; source_id: string }>,
-  nativeSourceId = 'default',
-  signal?: AbortSignal,
-): Promise<number> {
-  let count = 0;
-  for (const { slug, source_id } of refs) {
-    throwIfAborted(signal, '[dream] patterns reverse-write');
-    // v0.32.8 F6: guard against malformed source_id (would let join() break
-    // out of brainDir). validateSourceId throws on `..`, `/`, etc.
-    validateSourceId(source_id);
-    const page = await engine.getPage(slug, { sourceId: source_id });
-    if (!page) continue;
-    const tags = await engine.getTags(slug, { sourceId: source_id });
-    // #4077: re-check after the row reads — an abort that lands during
-    // getPage/getTags must not reach this ref's file write.
-    throwIfAborted(signal, '[dream] patterns reverse-write');
-    try {
-      const md = renderPageToMarkdown(page, tags);
-      // v0.32.8 F6: foreign-source pages land under brainDir/.sources/<id>/<slug>.md
-      // so same-slug-different-source pages don't collide on disk. Pages belonging
-      // to the cycle's own source (#1586: brainDir IS that source's checkout —
-      // legacy 'default' when unscoped) stay at brainDir/<slug>.md so single-source
-      // brains see no change. `.sources/` is a reserved prefix; walkBrainRepo skips dot-dirs.
-      const filePath = source_id === nativeSourceId
-        ? join(brainDir, `${slug}.md`)
-        : join(brainDir, '.sources', source_id, `${slug}.md`);
-      mkdirSync(dirname(filePath), { recursive: true });
-      writeFileSync(filePath, md, 'utf8');
-      count++;
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      process.stderr.write(`[dream] reverse-write ${slug}@${source_id} failed: ${msg}\n`);
-    }
-  }
-  return count;
+/** Reverse-render each pattern page to its markdown file (`reverseWriteDreamRefs`, #6982); holds go to `held`. */
+async function reverseWriteRefs(engine: BrainEngine, brainDir: string, refs: Array<{ slug: string; source_id: string }>,
+  nativeSourceId = 'default', signal?: AbortSignal, held?: string[]): Promise<number> {
+  return reverseWriteDreamRefs(engine, brainDir, refs, { phase: 'patterns', nativeSourceId, signal, held, render: renderPageToMarkdown });
 }
 
 function renderPageToMarkdown(page: Page, tags: string[]): string {

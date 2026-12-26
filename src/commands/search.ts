@@ -20,8 +20,11 @@
  *
  *   gbrain search tune [--apply] [--json]
  *     Recommendation engine. Reads stats + brain size + model tier and
- *     prints structured recommendations. --apply mutates config (each
- *     change logged loud + paste-ready revert command at the end).
+ *     prints structured recommendations. --apply mutates config in order
+ *     and reports each change as applied, unsupported, failed,
+ *     outcome_unknown or not_attempted; a failed write stops the batch,
+ *     the revert commands cover only the changes that landed, and the
+ *     command exits non-zero.
  *
  * The report builders live in core (src/core/search/modes-report.ts,
  * tune-recommendations.ts, telemetry.ts) and are shared with the
@@ -41,9 +44,11 @@ import {
   readGraphSignalsStats,
   telemetryCoverage,
   TELEMETRY_COVERAGE_CAVEAT,
+  SEARCH_STATS_METRIC_GLOSSARY,
   type GraphSignalsStatsSection,
   type RerankGateStats,
 } from '../core/search/telemetry.ts';
+import { SEARCH_OUTCOME_KINDS, type SearchOutcomeStats } from '../core/search/outcome-telemetry.ts';
 import {
   buildModesReport,
   formatKnobValue,
@@ -80,6 +85,10 @@ function formatModesText(report: SearchModesReport): string {
     } else {
       lines.push(`Reranker: ${rr.model} (enabled but NOT running) — ${rr.fix ?? 'see gbrain doctor'}`);
     }
+  }
+  if (report.synopsis_coverage) {
+    lines.push('');
+    lines.push(report.synopsis_coverage.line);
   }
   lines.push('');
   lines.push('Mode bundles (frozen — set via `gbrain config set search.mode <mode>`):');
@@ -149,8 +158,11 @@ async function runModesSubcommand(engine: BrainEngine, args: string[]): Promise<
       console.error(`Invalid --mode value: ${dryRunSource}. Expected one of: ${SEARCH_MODES.join(', ')}`);
       process.exit(1);
     }
+    const { CHUNK_FTS_NON_MODE_CONFIG_KEYS } = await import('../core/search/chunk-fts-config.ts');
+    const { VECTOR_BOUNDED_FALLBACK_KEY } = await import('../core/search/vector-fallback-admission.ts');
+    const { VECTOR_HALFVEC_NON_MODE_CONFIG_KEYS } = await import('../core/search/vector-halfvec-index.ts');
     const overrides = await engine.listConfigKeys('search.');
-    const toRemove = overrides.filter((k) => k !== SEARCH_MODE_KEY && k !== 'search.mode_upgrade_notice_shown' && k !== 'search.mode_source');
+    const toRemove = overrides.filter((k) => k !== SEARCH_MODE_KEY && k !== 'search.mode_upgrade_notice_shown' && k !== 'search.mode_source' && k !== VECTOR_BOUNDED_FALLBACK_KEY && !CHUNK_FTS_NON_MODE_CONFIG_KEYS.has(k) && !VECTOR_HALFVEC_NON_MODE_CONFIG_KEYS.has(k));
     if (toRemove.length === 0) {
       console.log('No search.* overrides set. Mode bundle is the only voice.');
       return;
@@ -198,17 +210,7 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
       ...stats,
       coverage: telemetryCoverage(),
       graph_signals: gsSection,
-      _meta: {
-        metric_glossary: {
-          cache_hit_rate: 'cache_hits / (cache_hits + cache_misses) — fraction of searches that reused a recent answer instead of running fresh',
-          avg_results: 'mean number of result rows returned per search call',
-          avg_tokens: 'mean estimated tokens in the returned chunk text (char/4 heuristic)',
-          total_budget_dropped: 'sum of results dropped because the call exceeded its tokenBudget',
-          graph_signals_enabled: 'whether graph_signals is on for the active mode (or via search.graph_signals override)',
-          graph_signals_failures_count: 'count of fail-open events in the JSONL audit over the window',
-          rerank_gate_would_skip_rate: 'rerank_gate.would_skip / rerank_gate.graded — fraction of graded searches whose pre-rerank grade was strong for a skip reason (search.reranker.gate shadow)',
-        },
-      },
+      _meta: { metric_glossary: { ...SEARCH_STATS_METRIC_GLOSSARY } },
     }, null, 2));
     return;
   }
@@ -225,6 +227,10 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
     console.log('an MCP session records most reliably (telemetry stays best-effort either way).');
     // Still print the graph-signals section since failures are tracked
     // independently of the search_telemetry table.
+    if (stats.outcomes.total_requests > 0) {
+      console.log('');
+      printOutcomesSection(stats.outcomes);
+    }
     if (gsSection.enabled || gsSection.failures_count > 0) {
       console.log('');
       printGraphSignalsSection(gsSection);
@@ -259,12 +265,34 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
     console.log('');
     console.log(`  Window: ${stats.oldest_seen ?? '?'} → ${stats.newest_seen ?? '?'}`);
   }
+  if (stats.outcomes.total_requests > 0) {
+    console.log('');
+    printOutcomesSection(stats.outcomes);
+  }
   if (stats.rerank_gate.graded > 0 || Object.keys(stats.rerank_gate.ineligible).length > 0) {
     console.log('');
     printRerankGateSection(stats.rerank_gate);
   }
   console.log('');
   printGraphSignalsSection(gsSection);
+}
+
+function printOutcomesSection(o: SearchOutcomeStats): void {
+  console.log('  Search outcomes:');
+  console.log(`    requests:       ${o.total_requests}${o.avg_latency_ms !== null ? ` (avg ${o.avg_latency_ms} ms)` : ''}`);
+  for (const kind of SEARCH_OUTCOME_KINDS) {
+    const count = o.by_outcome[kind];
+    if (count === 0) continue;
+    const pct = ((count / o.total_requests) * 100).toFixed(1);
+    console.log(`      ${kind.padEnd(18)} ${count} (${pct}%)`);
+  }
+  if (o.speculative_index_walk_timeouts > 0 || o.speculative_scope_scan_timeouts > 0) {
+    console.log(`    speculative 2s timeouts: index_walk=${o.speculative_index_walk_timeouts}, scope_scan=${o.speculative_scope_scan_timeouts}`);
+  }
+  const hardErrs = Object.entries(o.hard_errors_by_code).sort((a, b) => b[1] - a[1]);
+  if (hardErrs.length > 0) {
+    console.log(`    hard errors:    ${hardErrs.map(([c, n]) => `${c}=${n}`).join(', ')}`);
+  }
 }
 
 function printRerankGateSection(g: RerankGateStats): void {
@@ -328,6 +356,9 @@ async function runTuneSubcommand(engine: BrainEngine, args: string[]): Promise<v
   }
 
   if (json) {
+    const outcomes = apply ? await applyRecommendations(engine, recs) : [];
+    const landed = outcomes.filter(o => o.status === 'applied').map(o => o.rec);
+    const failure = outcomes.find(o => o.error !== undefined && o.status !== 'applied');
     console.log(JSON.stringify({
       schema_version: 2,
       status: report.status,
@@ -336,7 +367,18 @@ async function runTuneSubcommand(engine: BrainEngine, args: string[]): Promise<v
       active_mode: report.active_mode,
       coverage: report.coverage,
       recommendations: recs,
-      applied: apply ? recs.map(r => r.apply_command) : [],
+      applied: landed.map(r => r.apply_command),
+      ...(apply ? {
+        not_applied: outcomes.filter(o => o.status !== 'applied').map(o => o.rec.apply_command),
+        results: outcomes.map(o => ({
+          command: o.rec.apply_command,
+          status: o.status,
+          ...(o.status === 'applied' ? { revert_command: buildRevertCommand(o.rec) } : {}),
+          ...(o.error !== undefined && o.status !== 'applied' ? { message: errorMessage(o.error) } : {}),
+        })),
+        revert_commands: landed.map(buildRevertCommand),
+        ...(failure ? { apply_error: { command: failure.rec.apply_command, message: errorMessage(failure.error) } } : {}),
+      } : {}),
       _meta: {
         metric_glossary: {
           cache_hit_rate: 'cache_hits / (cache_hits + cache_misses)',
@@ -344,11 +386,7 @@ async function runTuneSubcommand(engine: BrainEngine, args: string[]): Promise<v
         },
       },
     }, null, 2));
-    if (apply) {
-      for (const r of recs) {
-        await maybeApplyRecommendation(engine, r);
-      }
-    }
+    if (failure) throw failure.error;
     return;
   }
 
@@ -371,31 +409,86 @@ async function runTuneSubcommand(engine: BrainEngine, args: string[]): Promise<v
 
   if (apply) {
     console.log('Applying recommendations:');
-    const reverts: string[] = [];
-    for (const r of recs) {
-      await maybeApplyRecommendation(engine, r);
-      console.log(`  ✓ ${r.apply_command}`);
-      reverts.push(buildRevertCommand(r));
+    const outcomes = await applyRecommendations(engine, recs);
+    for (const o of outcomes) {
+      if (o.status === 'applied') console.log(`  ✓ ${o.rec.apply_command}`);
+      else if (o.status === 'failed') console.log(`  ✗ ${o.rec.apply_command}  (failed, not written: ${errorMessage(o.error)})`);
+      else if (o.status === 'outcome_unknown') console.log(`  ? ${o.rec.apply_command}  (outcome unknown: the write failed and re-reading the key failed too; check it with gbrain config get)`);
+      else if (o.status === 'unsupported') console.log(`  ✗ ${o.rec.apply_command}  (not applied: unrecognized command shape)`);
+      else console.log(`  - ${o.rec.apply_command}  (not attempted: an earlier change failed)`);
     }
-    console.log('');
-    console.log('To revert these changes:');
-    for (const cmd of reverts) console.log(`  ${cmd}`);
+    const reverts = outcomes.filter(o => o.status === 'applied').map(o => buildRevertCommand(o.rec));
+    if (reverts.length > 0) {
+      console.log('');
+      console.log('To revert these changes:');
+      for (const cmd of reverts) console.log(`  ${cmd}`);
+    }
+    const failure = outcomes.find(o => o.error !== undefined && o.status !== 'applied');
+    if (failure) throw failure.error;
   } else {
     console.log('Run `gbrain search tune --apply` to apply these changes automatically.');
   }
 }
 
-async function maybeApplyRecommendation(engine: BrainEngine, r: TuneRecommendation): Promise<void> {
+interface ApplyOutcome {
+  rec: TuneRecommendation;
+  status: 'applied' | 'unsupported' | 'failed' | 'outcome_unknown' | 'not_attempted';
+  error?: unknown;
+}
+
+/**
+ * Applies in order and stops at the first write that did not land. A thrown
+ * write is reconciled by re-reading its key: the target value means it
+ * committed (applied), the old state means failed, and an unreadable key is
+ * outcome_unknown. Landed writes stay in place (no rollback).
+ */
+async function applyRecommendations(engine: BrainEngine, recs: TuneRecommendation[]): Promise<ApplyOutcome[]> {
+  const outcomes: ApplyOutcome[] = [];
+  let stopped = false;
+  for (const rec of recs) {
+    if (stopped) {
+      outcomes.push({ rec, status: 'not_attempted' });
+      continue;
+    }
+    try {
+      const wrote = await maybeApplyRecommendation(engine, rec);
+      outcomes.push({ rec, status: wrote ? 'applied' : 'unsupported' });
+    } catch (error) {
+      const parts = rec.apply_command.split(/\s+/);
+      const target = parts[2] === 'set' ? parts[4] : null;
+      let status: ApplyOutcome['status'];
+      try {
+        status = (await engine.getConfig(parts[3])) === target ? 'applied' : 'failed';
+      } catch {
+        status = 'outcome_unknown';
+      }
+      outcomes.push({ rec, status, error });
+      if (status !== 'applied') stopped = true;
+    }
+  }
+  return outcomes;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Returns true when a config write ran; false for an unrecognized command shape. */
+async function maybeApplyRecommendation(engine: BrainEngine, r: TuneRecommendation): Promise<boolean> {
   // The apply command is the canonical paste-ready string; here we
   // re-parse it to call setConfig / unsetConfig directly so the call
   // happens in-process.
   const parts = r.apply_command.split(/\s+/);
-  if (parts[0] !== 'gbrain' || parts[1] !== 'config') return;
+  if (parts[0] !== 'gbrain' || parts[1] !== 'config') return false;
   if (parts[2] === 'set' && parts.length === 5) {
     await engine.setConfig(parts[3], parts[4]);
-  } else if (parts[2] === 'unset' && parts.length === 4) {
-    await engine.unsetConfig(parts[3]);
+    return true;
   }
+  if (parts[2] === 'unset' && parts.length === 4) {
+    await engine.unsetConfig(parts[3]);
+    return true;
+  }
+  return false;
 }
 
 function buildRevertCommand(r: TuneRecommendation): string {
@@ -417,7 +510,10 @@ Subcommands:
   modes --reset --mode <mode> Dry-run: list what --reset would change
                               (--source <mode> is a deprecated alias).
   stats [--days N] [--json]   Cache hit rate, intent mix, budget pressure.
-  tune [--apply] [--json]     Print recommendations; --apply mutates config.
+  tune [--apply] [--json]     Print recommendations; --apply mutates config in order,
+                              stops at the first failed write, reports each change
+                              (applied / failed / outcome_unknown / not_attempted)
+                              and lists reverts only for changes that landed.
   diagnose "<query>" --target <slug> [--json] [--source <id>]
                               Trace where a target page surfaces across retrieval layers.
 

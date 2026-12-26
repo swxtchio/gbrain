@@ -28,17 +28,16 @@ import { materializeSegmentedBody, prepareSegmentedBody, segmentWriteScope, stri
 import { buildSegmentedProjection } from '../page-body/projection.ts';
 import { maintenanceAttribution } from './attribution.ts';
 import { readPageBodyPolicy, chooseBodyStorage, SEGMENTED_DEMOTE_AT_OR_BELOW_BYTES, type PageBodyPolicy } from '../page-body/limits.ts';
-import { SEGMENTED_CHUNKER_VERSION } from '../page-body/segment-chunks.ts';
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
-import { pageSearchVectorSql } from '../fts-language.ts';
-import { sanitizeRemoteBody } from '../remote-body.ts';
-import { overlayCanonicalBodies, readPageSnapshot } from '../page-state/snapshot.ts';
+import { overlayCanonicalBodies } from '../page-state/snapshot.ts';
 import { faultPoint } from './fault-points.ts';
 import { bodyStagingGoneError, LIVE_STAGING_STATES } from '../engine-sql/page-body.ts';
 import { segmentedPageSearchable } from './searchable.ts';
 import { stableJson } from './digest.ts';
 import { pageBodyOverCeilingError } from '../page-body/page-shape.ts';
 import { assertOriginUnclaimed } from './origin-guard.ts';
+import { OperationError } from '../ops/contract.ts';
+import { PAGE_CHANGED_DURING_PREPARATION_MESSAGE } from '../page-state/types.ts';
 
 const BODY_KEYS = new Set(['compiled_truth', 'timeline', 'content']);
 
@@ -69,18 +68,19 @@ export async function segmentedLivePage(engine: Pick<BrainEngine, 'executeRaw'>,
  * files within the ceiling) that compare against or merge into the stored
  * body. A body above the single-string ceiling is returned as is: any step
  * that reads it refuses with `page_body_segmented` (its throwing getters), so
- * such a page is rewritten only by a streamed import.
+ * such a page is rewritten only by a streamed import. `generation` reads that body generation (a snapshot's) instead
+ * of the live one.
  */
-export async function materializedPage<T extends Page>(engine: BrainEngine, page: T): Promise<T>;
-export async function materializedPage<T extends Page>(engine: BrainEngine, page: T | null): Promise<T | null>;
-export async function materializedPage<T extends Page>(engine: BrainEngine, page: T | null): Promise<T | null> {
+export async function materializedPage<T extends Page>(engine: BrainEngine, page: T, generation?: number): Promise<T>;
+export async function materializedPage<T extends Page>(engine: BrainEngine, page: T | null, generation?: number): Promise<T | null>;
+export async function materializedPage<T extends Page>(engine: BrainEngine, page: T | null, generation?: number): Promise<T | null> {
   if (!page || bodyStorageOf(page) !== 'segmented' || typeof Object.getOwnPropertyDescriptor(page, 'compiled_truth')?.value === 'string') return page;
   const bytes = (page as { body_bytes?: number | string | null }).body_bytes
     ?? (await engine.executeRaw<{ body_bytes: string }>('SELECT body_bytes::text AS body_bytes FROM pages WHERE id=$1', [page.id]))[0]?.body_bytes;
   if (Number(bytes ?? 0) > PAGE_MAX_BYTES) return page;
   const copy: Record<string, unknown> = { body_storage: 'segmented' };
   for (const key of Object.keys(page)) if (!BODY_KEYS.has(key)) copy[key] = (page as Record<string, unknown>)[key];
-  Object.assign(copy, await materializeSegmentedBody(engine, Number(page.id), page.source_id));
+  Object.assign(copy, await materializeSegmentedBody(engine, Number(page.id), page.source_id, generation === undefined ? {} : { generation, bodyBytes: Number(bytes ?? 0) }));
   return copy as T;
 }
 
@@ -93,13 +93,21 @@ export function segmentedOverCeiling(page: { body_storage?: string | null; body_
  * `materializedPage` over a snapshot (null passes through), with the read-back body under the snapshot's withdrawal
  * ledger, as readPageSnapshot gives an inline page's body: a facts row the ledger withdraws is struck (or, purged,
  * dropped), so the body a write merges into or the drift check compares a file with is the one an inline page has.
+ * The body is the snapshot's generation (#8492), never one published after it, checked against the snapshot's
+ * body_bytes. A generation the page has moved past that no longer reads whole refuses `revision_conflict` (prepare
+ * again on a fresh snapshot); an unreadable live generation refuses `page_body_rows_unreadable`.
  */
 export async function materializedSnapshot(engine: BrainEngine, snapshot: PageSnapshot | null): Promise<PageSnapshot | null> {
   if (!snapshot || bodyStorageOf(snapshot.page) !== 'segmented') return snapshot;
-  const page = await materializedPage(engine, snapshot.page);
+  const page = await materializedPage(engine, snapshot.page, snapshot.bodyGeneration).catch(async error => {
+    if (!(error instanceof OperationError) || error.code !== 'page_body_rows_unreadable' || snapshot.bodyGeneration === undefined) throw error;
+    const [live] = await engine.executeRaw<{ body_generation: unknown }>('SELECT body_generation FROM pages WHERE id=$1', [snapshot.page.id]);
+    if (live && Number(live.body_generation) === snapshot.bodyGeneration) throw error;
+    throw new OperationError('revision_conflict', PAGE_CHANGED_DURING_PREPARATION_MESSAGE, 'Read its current revision and submit the updated intent with a new request_id.');
+  });
   if (page === snapshot.page) return snapshot;
   Object.assign(page, await overlayCanonicalBodies(engine.executeRaw.bind(engine), page.compiled_truth, page.timeline ?? '', snapshot.withdrawals,
-    { sourceId: page.source_id, marker: snapshot.globalPurges }));
+    { sourceId: page.source_id, marker: snapshot.globalPurges, withdrawalMarker: snapshot.globalWithdrawals }));
   return { ...snapshot, page };
 }
 
@@ -139,22 +147,39 @@ export interface SegmentedApplyInput {
   requestId?: string | null;
 }
 
-/** `complete`: every occurrence has chunks and no retired occurrence's row is still stored, so the caller seals as its last step (`sealSegmentedPage`). */
-export interface SegmentedApplied { pageId: number; complete: boolean; retireDeferred: boolean }
+/** `complete`: every occurrence has chunks and no retired occurrence's row is still stored, so the caller seals as its last step (`sealAppliedPage`).
+ * `rebuildOwed` (#13556): a kept or staged occurrence can hold a facts row as it was before its state changed, so the seal queues a rebuild. */
+export interface SegmentedApplied { pageId: number; complete: boolean; retireDeferred: boolean; rebuildOwed: boolean }
 
 /**
- * Seal a segmented page's text projection at its current revision (chunks visible, title + timeline lead searchable).
- * The lead is indexed as the inline seal indexes a snapshot's timeline: after the page's withdrawal overlay, sanitized.
+ * Seal a segmented page's text projection at its current revision through the engine's `sealSegmentedPage` (chunks
+ * visible, title + timeline lead searchable; contract in `BrainEngine.sealSegmentedPage`). Kept as a function so the
+ * write paths read the same as the inline seal.
  */
-export async function sealSegmentedPage(tx: Pick<BrainEngine, 'executeRaw'>, pageId: number, timelineLead?: string): Promise<void> {
-  const [page] = await tx.executeRaw<{ slug: string; source_id: string; timeline_lead: string | null }>('SELECT slug, source_id, timeline_lead FROM pages WHERE id=$1', [pageId]);
-  if (!page) return;
-  const query = <T>(sql: string, params?: unknown[]) => tx.executeRaw<T>(sql, params);
-  const ledger = await readPageSnapshot(query, page.slug, { sourceId: page.source_id, includeDeleted: true });
-  const { timeline } = await overlayCanonicalBodies(query, '', timelineLead ?? page.timeline_lead ?? '', ledger?.withdrawals ?? [],
-    { sourceId: page.source_id, marker: ledger?.globalPurges });
-  await tx.executeRaw(`UPDATE pages SET text_projection_revision=knowledge_revision, chunker_version=$3,
-    search_vector=${pageSearchVectorSql('title', '$2')} WHERE id=$1`, [pageId, sanitizeRemoteBody(timeline), SEGMENTED_CHUNKER_VERSION]);
+export async function sealSegmentedPage(tx: Pick<BrainEngine, 'sealSegmentedPage'>, pageId: number, timelineLead?: string): Promise<void> {
+  await tx.sealSegmentedPage(pageId, timelineLead === undefined ? undefined : { timelineLead });
+}
+
+/** Seals the page a write applied, when it is complete, and queues the rebuild it owes: that keeps the page served and its job queued. */
+export async function sealAppliedPage(tx: BrainEngine, pageId: number, applied: { complete: boolean; rebuildOwed?: boolean }): Promise<void> {
+  if (!applied.complete) return;
+  await sealSegmentedPage(tx, pageId);
+  if (applied.rebuildOwed) await queueSegmentedRebuild(tx, pageId);
+}
+
+async function queueSegmentedRebuild(tx: BrainEngine, pageId: number): Promise<void> {
+  const [page] = await tx.executeRaw<{ source_id: string; slug: string }>('SELECT source_id, slug FROM pages WHERE id=$1', [pageId]);
+  if (page) await tx.queuePageProjectionJob(page.source_id, page.slug, 'facts_row_changed');
+}
+
+/**
+ * #13556: whether a write that keeps this segmented page's chunks owes it a rebuild, read under the page lock before the
+ * write's first change (a new revision clears the column). The page's queued rebuild has not happened, or the page is
+ * deleted, where a facts row changes without queueing one. A page without protected regions holds no facts fence.
+ */
+export async function segmentedRebuildOwed(tx: Pick<BrainEngine, 'executeRaw'>, pageId: number): Promise<boolean> {
+  return (await tx.executeRaw(`SELECT 1 FROM pages WHERE id=$1 AND body_storage='segmented' AND body_flags->>'has_protected' IS DISTINCT FROM 'false'
+    AND (deleted_at IS NOT NULL OR text_projection_revision IS DISTINCT FROM knowledge_revision)`, [pageId])).length > 0;
 }
 
 /** The segmented branch of a page write's apply, inside the publication transaction. */
@@ -171,9 +196,10 @@ export async function applySegmentedBody(tx: BrainEngine, input: SegmentedApplyI
     await tx.stageManifestRows(prepared.createRows.map(row => ({ ...row, pageId: pageId! })));
   }
   if (pageId === null) throw new Error(`Segmented replace of ${input.slug} has no page id.`);
+  const rebuildOwed = !prepared.createRows && (await segmentedRebuildOwed(tx, pageId) || await prepared.fencesChanged?.(tx) === true);
   const flip = await tx.flipBodyGeneration({ pageId, expectedGeneration: prepared.expectedGeneration, newGeneration: prepared.newGeneration,
     stagingId: prepared.stagingId, closeOccurrences: prepared.closeOccurrences, retireChunkOccurrences: prepared.retireChunkOccurrences,
-    retireInlineChunks: input.promotion, retireMaxRows: input.retireMaxRows, body: prepared.body, meta: input.meta });
+    retireInlineChunks: input.promotion, retireMaxRows: input.retireMaxRows, body: prepared.body, meta: input.meta, textUnchanged: prepared.textUnchanged });
   if (!prepared.createRows) await tx.executeRaw('DELETE FROM content_chunks WHERE page_id=$1 AND body_generation=$2 AND NOT (chunk_index = ANY($3::int[]))',
     [pageId, prepared.newGeneration, prepared.stagedChunkIndexes]);
   const createChunks = prepared.createChunks?.slug === input.slug ? prepared.createChunks.chunks : null;
@@ -185,15 +211,16 @@ export async function applySegmentedBody(tx: BrainEngine, input: SegmentedApplyI
   // unsealed. Preparation read them (`priorStale`); while the generation it read is live no stale row is added, since a
   // projection chunks only occurrences without rows and this flip retires every occurrence the preparation chunked again.
   const complete = chunked && !flip.retireDeferred && !prepared.priorStale;
-  return { pageId, complete, retireDeferred: flip.retireDeferred };
+  return { pageId, complete, retireDeferred: flip.retireDeferred, rebuildOwed };
 }
 
 /**
  * Demotion: turn a segmented page row into an inline row with an empty body
  * (the caller's inline write fills it in the same transaction). The live
  * manifest rows close at the next generation, so versions that pin earlier
- * generations keep theirs; the page's segmented chunk rows are deleted here,
- * before the inline write stages its chunks. The write holds the page row FOR
+ * generations keep theirs; the page's segmented chunk rows and every
+ * page_segment_derivations row (outputs of segments no body holds any more)
+ * are deleted here, before the inline write stages its chunks. The write holds the page row FOR
  * UPDATE (lockPageKeys), so a chunk batch in flight (FOR KEY SHARE) commits
  * before this delete, and a later batch of a racing preparation refuses
  * (stageSegmentChunks: an inline page at the generation it targets).
@@ -205,6 +232,7 @@ export async function demoteSegmentedPage(tx: Pick<BrainEngine, 'executeRaw'>, p
     body_bytes=NULL, truth_bytes=NULL, body_lines=NULL, segment_count=NULL, segmenter_version=NULL, body_flags=NULL,
     body_generation=body_generation+1 WHERE id=$1 AND body_storage='segmented'`, [pageId]);
   await tx.executeRaw('DELETE FROM content_chunks WHERE page_id=$1 AND occurrence_id IS NOT NULL', [pageId]);
+  await tx.executeRaw('DELETE FROM page_segment_derivations WHERE page_id=$1', [pageId]);
 }
 
 /** Abort a staging whose write will not publish (best effort: expiry collects it anyway). */
@@ -263,7 +291,7 @@ export async function stageSegmentedImport(engine: BrainEngine, input: { slug: s
     },
     afterCommit: async target => {
       if (!staged.applied) return undefined;
-      if (!staged.applied.complete) await buildSegmentedProjection(target, { sourceId: input.sourceId, slug: input.slug }).catch(() => undefined);
+      if (!staged.applied.complete || staged.applied.rebuildOwed) await buildSegmentedProjection(target, { sourceId: input.sourceId, slug: input.slug }).catch(() => undefined);
       const pageId = staged.applied.pageId;
       await segmentWriteScope(target, input.sourceId).then(writes => writes(exec => exec.sweepSegments({ pageId }))).catch(() => undefined);
       return input.chunking.quarantined ? false : segmentedPageSearchable(target, input.sourceId, input.slug);

@@ -8,6 +8,7 @@ import type { OperationContext } from '../ops/contract.ts';
 import { verbError } from '../ops/contract.ts';
 import { paramUse } from '../ops/op-fix.ts';
 import type { ReadEligibility } from '../eligibility/policy.ts';
+import { appliesRemoteReadPolicy } from '../search/private-visibility.ts';
 import { assembleBrief, briefView, BRIEF_INTENTS, resolvePullCounterparty } from './proactive-brief.ts';
 
 /**
@@ -28,14 +29,14 @@ export async function contextPackBrief(
       `Pass ${paramUse(ctx, 'intent', 'meeting')} or omit it.`,
     );
   }
-  const local = ctx.remote === false;
+  const local = !appliesRemoteReadPolicy(ctx.remote);
   const label = {
     delivery: 'pull' as const,
     intent: (p.intent as string | undefined) ?? null,
     ...(local ? {} : { withheld_arms: ['loops'] }),
   };
   const cp = await resolvePullCounterparty(ctx.engine, opts.sourceId, p.counterparty.slice(0, 200), {
-    excludePrivate: !opts.includePrivate, eligibility: opts.eligibility,
+    excludePrivate: !opts.includePrivate, forCaller: !local, eligibility: opts.eligibility,
   });
   if (!cp) return { text: '', view: { ...label, counterparty: null, items: [], reason: 'counterparty_unresolved' } };
   const now = Date.now();

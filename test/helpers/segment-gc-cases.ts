@@ -133,6 +133,32 @@ export function defineSegmentGcCases(opts: { getEngine: () => BrainEngine; concu
     expect(await textExists(engine, sourceId, t)).toBe(false);
   });
 
+  test('#10644: a sweep over several sources collects each listed source and leaves an unlisted one', async () => {
+    const engine = opts.getEngine();
+    const sources = [await freshSource(engine), await freshSource(engine), await freshSource(engine)];
+    const cases: Array<{ sourceId: string; pageId: number; stagingId: string; orphan: { sha256: Uint8Array } }> = [];
+    for (const sourceId of sources) {
+      const slug = `notes/gc-sources-${sourceId}`;
+      const page = await publishSegmentedPage(engine, slug, [segmentText(`# Base\nbody of ${sourceId}\n`)], { sourceId });
+      const staged = await stageGeneration(engine, { pageId: page.pageId, slug, genFrom: 2, sourceId,
+        texts: [segmentText(`# Base\nabandoned edit of ${sourceId}\n`)], chunkTexts: true });
+      const orphan = segmentText(`# Orphan\nnever referenced in ${sourceId}\n`);
+      await engine.stageSegmentTexts(sourceId, [orphan]);
+      await ageTexts(engine, sourceId);
+      cases.push({ sourceId, pageId: page.pageId, stagingId: staged.stagingId, orphan });
+    }
+    await engine.executeRaw("UPDATE page_body_stagings SET idle_expires_at = now() - interval '1 minute' WHERE id = ANY($1::uuid[])", [cases.map(c => c.stagingId)]);
+
+    const result = await engine.sweepSegments({ sourceIds: sources.slice(0, 2), expireStagings: true });
+    expect(result.stagingsExpired).toBe(2);
+    const states = await engine.executeRaw<{ id: string; state: string }>('SELECT id::text AS id, state FROM page_body_stagings WHERE id = ANY($1::uuid[])', [cases.map(c => c.stagingId)]);
+    expect(new Map(states.map(s => [s.id, s.state]))).toEqual(new Map(cases.map((c, i) => [c.stagingId, i < 2 ? 'expired' : 'open'])));
+    for (const [i, c] of cases.entries()) {
+      expect((await engine.readManifest(c.pageId, { stagingId: c.stagingId })).length).toBe(i < 2 ? 0 : 1);
+      expect(await textExists(engine, c.sourceId, c.orphan)).toBe(i >= 2);
+    }
+  });
+
   test('staging expiry deletes the staged rows and parts; a request-held staging stays', async () => {
     const engine = opts.getEngine();
     const sourceId = await freshSource(engine);
@@ -178,12 +204,12 @@ export function defineSegmentGcCases(opts: { getEngine: () => BrainEngine; concu
       VALUES ($1, NULL, NULL, '{}'::jsonb, 'segmented', 1, 10, 'h1')`, [page.pageId]);
     const v2 = [segmentText('# Two\nsecond, edited\n')];
     const s2 = await stageGeneration(engine, { pageId: page.pageId, slug: `notes/gc-versions-${sourceId}`, genFrom: 2, texts: v2, sourceId, chunkTexts: true });
-    await engine.executeRaw('UPDATE page_body_manifest SET seq = 1 WHERE staging_id = $1::uuid', [s2.stagingId]);
-    await engine.flipBodyGeneration(flipInput(page.pageId, 1, s2.stagingId, v2, { closeOccurrences: [page.occurrences[1]!], retireChunkOccurrences: [page.occurrences[1]!] }));
+    await engine.executeRaw('UPDATE page_body_manifest SET seq = 1, byte_start = $2 WHERE staging_id = $1::uuid', [s2.stagingId, v1[0]!.body.byteLength]);
+    await engine.flipBodyGeneration(flipInput(page.pageId, 1, s2.stagingId, [v1[0]!, ...v2], { closeOccurrences: [page.occurrences[1]!], retireChunkOccurrences: [page.occurrences[1]!] }));
     const v3 = [segmentText('# Two\nsecond, edited again\n')];
     const s3 = await stageGeneration(engine, { pageId: page.pageId, slug: `notes/gc-versions-${sourceId}`, genFrom: 3, texts: v3, sourceId, chunkTexts: true });
-    await engine.executeRaw('UPDATE page_body_manifest SET seq = 1 WHERE staging_id = $1::uuid', [s3.stagingId]);
-    await engine.flipBodyGeneration(flipInput(page.pageId, 2, s3.stagingId, v3, { closeOccurrences: s2.occurrences, retireChunkOccurrences: s2.occurrences }));
+    await engine.executeRaw('UPDATE page_body_manifest SET seq = 1, byte_start = $2 WHERE staging_id = $1::uuid', [s3.stagingId, v1[0]!.body.byteLength]);
+    await engine.flipBodyGeneration(flipInput(page.pageId, 2, s3.stagingId, [v1[0]!, ...v3], { closeOccurrences: s2.occurrences, retireChunkOccurrences: s2.occurrences }));
     await ageTexts(engine, sourceId);
     const chunkOccurrences = async () => (await engine.executeRaw<{ occurrence_id: number }>(
       'SELECT DISTINCT occurrence_id::int AS occurrence_id FROM content_chunks WHERE page_id = $1 ORDER BY 1', [page.pageId])).map(r => r.occurrence_id);

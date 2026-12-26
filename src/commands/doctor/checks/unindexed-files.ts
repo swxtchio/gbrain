@@ -22,7 +22,7 @@ import type { Action } from '../../../core/agent-output.ts';
 import { agentFix, checkError, doctorVerify, infoCheck } from '../check-fix.ts';
 import { connectedEngine, doctorSourceIds, type DoctorContext, type DoctorEntry } from '../context.ts';
 import { managedPersistenceEnabled } from '../../../core/persistence/ownership.ts';
-import { judgeUnindexedFiles, type UnindexedState } from '../../../core/persistence/unindexed-files.ts';
+import { judgeUnindexedFiles, plainUnindexedSource, type UnindexedState } from '../../../core/persistence/unindexed-files.ts';
 import { gitFollowUpSync } from '../../sources-retry-held.ts';
 
 const DOCS = 'docs/guides/repair.md#unindexed-files';
@@ -75,10 +75,11 @@ async function runUnindexedFiles(ctx: DoctorContext): Promise<Check[]> {
       checks.push(infoCheck('unindexed_files', 'Not applicable: managed persistence is off, so no managed Git source is checked for unindexed files.', 'not_applicable', undefined, { docs: DOCS }));
       return checks;
     }
-    const sources = await engine.executeRaw<{ id: string; incarnation: string }>(`SELECT s.id, s.incarnation::text AS incarnation FROM sources s
+    const candidates = await engine.executeRaw<{ id: string; incarnation: string; local_path: string | null; last_commit: string | null }>(`SELECT s.id, s.incarnation::text AS incarnation, s.local_path, s.last_commit FROM sources s
       WHERE s.archived IS NOT TRUE AND (s.config->>'kind') IS NULL AND s.config->'company_brain' IS NULL
         AND EXISTS (SELECT 1 FROM persistence_source_bindings b WHERE b.source_id=s.id AND b.source_incarnation=s.incarnation)
         AND ($1::text[] IS NULL OR s.id=ANY($1::text[])) ORDER BY s.id`, [doctorSourceIds(ctx) ?? null]);
+    const sources = candidates.filter(source => !plainUnindexedSource(source));
     if (!sources.length) {
       checks.push(infoCheck('unindexed_files', 'Not applicable: no managed Git source is bound to a checkout.', 'not_applicable', undefined, { docs: DOCS }));
       return checks;
@@ -86,7 +87,8 @@ async function runUnindexedFiles(ctx: DoctorContext): Promise<Check[]> {
     const states = await judgeUnindexedFiles(engine, sources);
     const details = { docs: DOCS, sources: states.map(({ source_id, state, record, ...rest }) => !record || state === 'missing' ? { source_id, state }
       : { source_id, state, unscheduled: rest.unscheduled, waiting: rest.waiting, still_unindexed: rest.still_unindexed, age_hours: hours(rest.age_ms), complete: record.complete,
-        scanned: record.scanned, unindexed: record.unindexed, slug_taken: record.slug_taken, deleted_page: record.deleted_page ?? 0, by_code: record.by_code, samples: record.samples, target: record.target, computed_at: record.computed_at,
+        scanned: record.scanned, unindexed: record.unindexed, slug_taken: record.slug_taken, deleted_page: record.deleted_page ?? 0, by_code: record.by_code, samples: record.samples, target: record.target, started_at: record.started_at, computed_at: record.computed_at,
+        scheduled_now: record.scheduled_now, pending_truncated: record.pending_truncated,
         metafile_skipped: record.metafile_skipped ?? 0, metafile_samples: record.metafile_samples ?? [] }) };
     const scaffolding = [blockedNote(states), metafileNote(states)].filter(Boolean).join(' ');
     const unindexed = states.filter(state => state.state === 'unindexed');

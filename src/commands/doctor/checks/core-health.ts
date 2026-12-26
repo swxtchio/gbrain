@@ -6,11 +6,12 @@
  */
 import { dirname, isAbsolute, join, resolve as resolvePath } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import type { BrainEngine } from '../../../core/engine.ts';
 import { REPAIR_SOURCE_CONFIG_SQL } from '../../../core/source-config-sql.ts';
 import { checkLinkSourceCheck } from '../../../core/link-source-check-repair.ts';
-import { loadConfig } from '../../../core/config.ts';
+import { gbrainPath, loadConfig } from '../../../core/config.ts';
+import { readFixture } from '../../whoknows-fixture.ts';
 import type { ProgressReporter } from '../../../core/progress.ts';
 import type { Check } from '../../doctor.ts';
 import { PAGE_CHILD_FK_TARGETS, orphanPredicate } from '../../../core/repair/orphan-children.ts';
@@ -52,6 +53,11 @@ export function resolveWhoknowsFixturePath(
   if (override) {
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- override is the operator-set GBRAIN_WHOKNOWS_FIXTURE_PATH doctor test-fixture path (the check only READS that jsonl, never loads or executes it); absolutizing the operator's own relative path against the process cwd is the intent, unchanged from the pre-hoist form
     return isAbsolute(override) ? override : resolvePath(process.cwd(), override);
+  }
+
+  if (env === process.env) {
+    const operatorFixture = gbrainPath('eval', 'whoknows.jsonl');
+    if (existsSync(operatorFixture)) return operatorFixture;
   }
 
   try {
@@ -105,13 +111,10 @@ export async function whoknowsHealthCheck(_engine: BrainEngine): Promise<Check> 
         message: 'whoknows eval fixture exists but is empty. The eval cannot pass without queries.',
       };
     }
-    const raw = readFileSync(fixturePath, 'utf-8');
-    const rows = raw
-      .split('\n')
-      .filter((l) => {
-        const t = l.trim();
-        return t && !t.startsWith('#') && !t.startsWith('//');
-      });
+    const fixture = readFixture(fixturePath);
+    const rows = [...new Set(fixture.filter(row =>
+      row.query.trim() && (row.expected_top_3_slugs.length > 0 || row.expect_no_match),
+    ).map(row => row.query.trim().normalize('NFKC').toLowerCase()))];
     if (rows.length < 5) {
       return {
         name: 'whoknows_health',
@@ -119,10 +122,13 @@ export async function whoknowsHealthCheck(_engine: BrainEngine): Promise<Check> 
         message: `whoknows eval fixture has only ${rows.length} row(s); ENG-D2 recommends 10. Fix: add more hand-labeled queries.`,
       };
     }
+    const gradeHint = fixturePath.endsWith(WHOKNOWS_FIXTURE_RELATIVE_PATH)
+      ? 'Run `gbrain eval whoknows test/fixtures/whoknows-eval.jsonl` to grade.'
+      : 'Run the whoknows eval on this fixture to grade.';
     return {
       name: 'whoknows_health',
       status: 'ok',
-      message: `whoknows eval fixture present (${rows.length} queries). Run \`gbrain eval whoknows test/fixtures/whoknows-eval.jsonl\` to grade.`,
+      message: `whoknows eval fixture present (${rows.length} queries). ${gradeHint}`,
     };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -273,7 +279,7 @@ export async function jsonbIntegrityCheck(
       );
       if (!existsRows[0]?.exists) continue;
       const damage = jsonPayloadOnly
-        ? `jsonb_typeof(${col}) = 'string' AND (${col} #>> '{}') ~ '^[[:space:]]*[\\[{]' AND pg_input_is_valid(${col} #>> '{}', 'jsonb')`
+        ? `jsonb_typeof(${col}) = 'string' AND (${col} #>> '{}') ~ '^[[:space:]]*[\\[{]' AND gbrain_try_jsonb(${col} #>> '{}') IS NOT NULL`
         : `jsonb_typeof(${col}) = 'string'`;
       const rows = await engine.executeRaw<{ n: number }>(
         `SELECT count(*)::int AS n FROM ${table} WHERE ${damage}`,
@@ -549,7 +555,8 @@ export async function rawProvenanceCheck(engine: BrainEngine): Promise<Check> {
   const where = `
         p.deleted_at IS NULL
     AND (COALESCE(p.frontmatter->>'dream_generated', '') = 'true' OR p.type = 'synthesis')
-    AND NOT (COALESCE(p.frontmatter, '{}'::jsonb) ?| ARRAY['raw_trace', 'raw_source', 'source_uri', 'raw_trace_exempt'])
+    AND NOT (COALESCE(p.frontmatter, '{}'::jsonb) ?| ARRAY['raw_trace', 'raw_source', 'source_uri'])
+    AND COALESCE(p.frontmatter->>'raw_trace_exempt', '') <> 'true'
     AND NOT (p.type = 'atom'
       AND COALESCE(p.frontmatter->>'extracted_by', '') LIKE 'extract\\_atoms%'
       AND COALESCE(p.frontmatter, '{}'::jsonb) ?| ARRAY['source_slug', 'source_path'])
@@ -693,7 +700,7 @@ export async function checkPgliteScratchProbe(opts: {
             `so the runtime is healthy and YOUR STORE is damaged — not the WASM runtime. ` +
             `Your markdown is unaffected: the DB holds derived data (chunks, embeddings, links, facts) that a re-sync rebuilds. ` +
             `Recover: \`gbrain pglite-repair --dry-run\` diagnoses it and prints the plan-bound in-place WAL repair command (data preserved) to run once the user approves; ` +
-            `if that can't fix it, restore a backup of the store directory or run \`gbrain reinit-pglite\` (wipes + re-inits + re-syncs; ` +
+            `if that can't fix it, restore a backup of the store directory or run \`gbrain reinit-pglite\` (moves the store aside and starts an empty brain; you then add your note folders again and sync; ` +
             `defaults embedding flags from your config file).`,
           details: { scratch_ok: true, duration_ms: r.duration_ms },
         };

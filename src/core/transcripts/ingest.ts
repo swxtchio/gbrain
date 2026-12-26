@@ -10,7 +10,13 @@
  *   detect → adapter.parse (AsyncGenerator, per-session) → since/limit
  *   filters → redactSession (fail-closed) → renderSessionParts →
  *   importFromContent per part (embed OFF unless opted in) →
- *   putRawData(baseSlug) → stale-part reconciliation (delete part > of).
+ *   putRawData(baseSlug) → stale-part reconciliation (delete parts past the
+ *   rendered count).
+ *
+ * Layout (Wave B): the stored pages decide how a session renders
+ * (`storedTranscriptLayout`). A session with no split pages is one page
+ * under the page ceiling; a session already split keeps its parts and their
+ * grouping. Nothing merges a split session implicitly.
  *
  * Error taxonomy:
  *   - per-FILE: unreadable / unknown format / symlink → counted, run continues.
@@ -33,6 +39,7 @@
  * must never skip work permanently.
  */
 
+import { IMPORTER_INGESTED_VIA, importerWroteLiveTextSql } from './importer-provenance.ts';
 import type { BrainEngine } from '../engine.ts';
 import { randomUUID } from 'node:crypto';
 import { importFromContent } from '../import-file.ts';
@@ -44,19 +51,37 @@ import { isTerminal, type WriteRequest } from '../persistence/model.ts';
 import { clientRequestUuid } from '../persistence/preconditions.ts';
 import { digest } from '../persistence/digest.ts';
 import { classifyItemFailure, ItemRun } from '../item-failure.ts';
+import { mayHaveLibrary } from '../engine-sql/libraries.ts';
+import { TOOL_RESULTS_MISSING } from '../libraries/session-mark.ts';
 import { unchangedPutPage } from '../persistence/put-page-screen.ts';
+import { strictest } from '../connectors/owner-labels.ts';
+import { keepLeftOutLabels } from '../persistence/label-edit.ts';
+import { parseMarkdown } from '../markdown.ts';
+import { SPEAKER_OWNER_KEY, sourceSpeakerOwnerStamp, type SpeakerOwnerStamp } from '../identity/speaker-owner.ts';
 import { canonicalJson } from '../remediation-step.ts';
-import type { FileDiagnostics, ParsedSession, TranscriptAdapter, TranscriptFormat } from './types.ts';
-import { detectAdapter } from './detect.ts';
+import { fileHasTimes, TRANSCRIPT_PROVIDER_ERROR, TRANSCRIPT_PROVIDER_RE, transcriptFullId, type FileDiagnostics, type ParsedSession, type TranscriptAdapter, type TranscriptFormat } from './types.ts';
+import { isCodexGuardianIncluded } from './codex.ts';
+import { detectAdapter, type DetectResult } from './detect.ts';
 import {
   loadImportRedactionPatterns,
+  PAGE_CEILING_FILL,
+  PART_TARGET_BYTES,
   redactSession,
   renderPartContent,
   renderSessionParts,
+  transcriptPartId,
+  TRANSCRIPT_TITLE_MAX_CHARS,
   type RedactedSession,
   type RenderedPart,
   type RenderSessionResult,
+  type TranscriptLayout,
 } from './render.ts';
+import { redactAgain } from './known-secrets.ts';
+import { keepAddedText } from './saved-page.ts';
+import { keepSavedTurns, readSavedTurns } from './saved-turns.ts';
+import { readPageBodyPolicy } from '../page-body/limits.ts';
+import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
+import { effectiveBytesBlock } from '../import-screen.ts';
 import { RECONCILE_SAFETY_KEYS } from '../persistence/reconcile-safety.ts';
 import { ATOMS_SCAN_HASH_KEY } from '../utils.ts';
 
@@ -69,6 +94,9 @@ export interface TranscriptsIngestOpts {
   paths: string[];
   /** Explicit format wins over detection. */
   format?: TranscriptFormat;
+  provider?: string;
+  /** Per-file format harness discovery already established; used when no explicit format is set. */
+  discoveredFormats?: ReadonlyMap<string, TranscriptFormat>;
   /** Parse + redact + render + report; ZERO engine writes. */
   dryRun?: boolean;
   /** Max sessions imported this run (session granularity; truncation ⇒ not a clean scan). */
@@ -93,6 +121,8 @@ export interface TranscriptsIngestOpts {
    * direct importer is refused there. Without it the direct importer runs.
    */
   context?: OperationContext;
+  /** #12830: opt in to importing Codex guardian_review approval rollouts (skipped by default). */
+  includeGuardian?: boolean;
   /** Test seam for the redaction user-pattern file. */
   userPatternsPath?: string;
   /** Adapter registry override (tests). */
@@ -108,13 +138,15 @@ export interface TranscriptsIngestOpts {
 
 export interface IngestSessionOutcome {
   sessionId: string;
-  harness: TranscriptFormat;
+  harness: string;
   baseSlug: string;
   parts: number;
   /** Per-part import statuses (dry-run: 'planned'; 'pending': accepted, not yet published). */
   statuses: Array<'imported' | 'skipped' | 'error' | 'planned' | 'pending'>;
   redactions: number;
   imperatives: number;
+  /** Turns the saved page has and the chat file no longer does; the page keeps them (saved-turns.ts). */
+  keptTurns?: number;
   error?: string;
   /** The typed code of `error` (classifyItemFailure). */
   code?: string;
@@ -134,9 +166,24 @@ export interface IngestFileOutcome {
   userTurnsMissing?: boolean;
   /** #6741: a Codex sub-agent rollout with no user turn by design (counted in subagentRollouts, not drift). */
   subagentRollout?: boolean;
+  /** #12830: a Codex guardian_review approval rollout skipped by default (not drift; watermark advances cleanly). */
+  guardianReviewSkipped?: boolean;
   /** Adapter degraded to a bounded read (e.g. codex head+tail) — part of the file was never scanned. */
   truncated: boolean;
   error?: string;
+  /** The filesystem error code when the file could not be read (ENOENT, EACCES, ...). */
+  errno?: string;
+}
+
+/** The per-file refusal: what was refused and the next step. Nothing of a refused file is imported; other files in the run are unaffected. */
+function detectRefusal(detected: Extract<DetectResult, { ok: false }>): string {
+  if (detected.reason === 'unknown_format') return `unknown format (tried: ${detected.tried.join(', ')}); pass an explicit format flag`;
+  if (detected.reason === 'symlink') return 'symlink: transcript import never follows a symlink; pass the real file path instead. This file was not imported.';
+  const errno = detected.errno ?? 'unknown error';
+  const step = errno === 'ENOENT' ? 'the path does not exist; check it and retry'
+    : errno === 'EACCES' || errno === 'EPERM' ? 'ask the file owner to grant read access, then retry this file with the same format'
+    : 'retry this file once the filesystem error clears';
+  return `unreadable (${errno}): ${step}. This file was not imported.`;
 }
 
 export interface TranscriptsIngestResult {
@@ -152,10 +199,16 @@ export interface TranscriptsIngestResult {
   sessionsSkippedNoTimestamp: number;
   redactions: number;
   imperatives: number;
+  /** Turns kept on saved pages whose chat file no longer holds them (#13414). */
+  keptTurns?: number;
   partsDeleted: number;
   driftFiles: number;
+  /** Sessions whose log dropped turns without showing whether the user did; the turns are imported (#13408). */
+  unclearRemovals?: number;
   /** #6741: Codex sub-agent rollouts with no user turns by design; understood, so they keep the scan clean. */
   subagentRollouts: number;
+  /** #12830: Codex guardian_review approval rollouts skipped by default (cleanScan stays true). */
+  guardianReviewSkipped?: number;
   /** Files whose adapter reported a truncated (partially-unscanned) read. */
   truncatedFiles: number;
   erroredFiles: number;
@@ -191,6 +244,9 @@ export async function runTranscriptsIngest(
   engine: BrainEngine,
   opts: TranscriptsIngestOpts,
 ): Promise<TranscriptsIngestResult> {
+  if (opts.provider !== undefined && !TRANSCRIPT_PROVIDER_RE.test(opts.provider)) {
+    throw new Error(TRANSCRIPT_PROVIDER_ERROR);
+  }
   const result: TranscriptsIngestResult = {
     files: [],
     pages: { imported: 0, skipped: 0, errored: 0, planned: 0, pending: 0 },
@@ -205,6 +261,7 @@ export async function runTranscriptsIngest(
     partsDeleted: 0,
     driftFiles: 0,
     subagentRollouts: 0,
+    guardianReviewSkipped: 0,
     truncatedFiles: 0,
     erroredFiles: 0,
     slugsTouched: [],
@@ -219,7 +276,12 @@ export async function runTranscriptsIngest(
   const redactionPatterns = loadImportRedactionPatterns(opts.userPatternsPath);
   const coordinator = !opts.dryRun && opts.context && await managedPersistenceEnabled(engine) ? opts.context : null;
   const items = new ItemRun('transcripts.ingest_session');
+  // Read with the first session that renders. A dry run doesn't look at stored pages: it plans every session as a
+  // new one-page session at the default ceiling.
+  let pageCeiling: number | undefined;
+  let ownerStamp: SpeakerOwnerStamp | null | undefined;
 
+  const includeGuardian = opts.includeGuardian ?? await isCodexGuardianIncluded(engine);
   const total = opts.paths.length;
   let done = 0;
   let newWorkSessions = 0;
@@ -236,14 +298,12 @@ export async function runTranscriptsIngest(
     result.files.push(fileOutcome);
 
     const detected = detectAdapter(path, {
-      explicitFormat: opts.format,
+      explicitFormat: opts.format ?? opts.discoveredFormats?.get(path),
       adapters: opts.adapters,
     });
     if (!detected.ok) {
-      fileOutcome.error =
-        detected.reason === 'unknown_format'
-          ? `unknown format (tried: ${detected.tried.join(', ')}); pass an explicit format flag`
-          : detected.reason;
+      fileOutcome.error = detectRefusal(detected);
+      if (detected.errno) fileOutcome.errno = detected.errno;
       result.erroredFiles++;
       result.cleanScan = false;
       done++;
@@ -252,11 +312,12 @@ export async function runTranscriptsIngest(
     }
     fileOutcome.format = detected.adapter.format;
 
-    // gbrain#4149: thread the explicit cap override; omit the opts object
-    // entirely when unset so adapters keep their native defaults.
-    const gen = opts.maxBytes != null
-      ? detected.adapter.parse(path, { maxBytes: opts.maxBytes })
-      : detected.adapter.parse(path);
+    // gbrain#4149 / #12830: thread explicit parse overrides; omit opts when unset
+    // so adapters keep their native defaults.
+    const parseOpts = opts.maxBytes != null || includeGuardian
+      ? { ...(opts.maxBytes != null ? { maxBytes: opts.maxBytes } : {}), ...(includeGuardian ? { includeGuardian: true } : {}) }
+      : undefined;
+    const gen = parseOpts ? detected.adapter.parse(path, parseOpts) : detected.adapter.parse(path);
     try {
       let step = await gen.next();
       while (!step.done) {
@@ -266,8 +327,11 @@ export async function runTranscriptsIngest(
           break;
         }
         const session = step.value;
+        // #12714: a page belongs to one file of a session, so from here on a resumed file goes by its own id.
+        if (session.meta.segmentId) session.meta = { ...session.meta, sessionId: session.meta.segmentId };
         result.sessionsSeen++;
-        opts.onSession?.(session.meta.sessionId);
+        opts.onSession?.(session.unchecked?.safeId ?? session.meta.sessionId);
+        if ((session.meta.raw as { unclear_removals?: number } | undefined)?.unclear_removals) result.unclearRemovals = (result.unclearRemovals ?? 0) + 1;
         const lastTs = lastMessageTs(session.messages);
         if (lastTs && lastTs > result.maxSessionTs) result.maxSessionTs = lastTs;
 
@@ -288,8 +352,8 @@ export async function runTranscriptsIngest(
         }
 
         const outcome: IngestSessionOutcome = {
-          sessionId: session.meta.sessionId,
-          harness: session.meta.harness,
+          sessionId: session.unchecked?.safeId ?? session.meta.sessionId,
+          harness: opts.provider ?? session.meta.harness,
           baseSlug: '',
           parts: 0,
           statuses: [],
@@ -308,14 +372,37 @@ export async function runTranscriptsIngest(
           continue;
         }
 
+        // Asked again each time: a library can be attached while a long import runs.
+        if (session.unchecked && (session.unchecked.always || await mayHaveLibrary(engine))) {
+          outcome.error = "not saved: the file doesn't show clearly what a gbrain tool returned, so gbrain can't check the conversation for text from a reference library";
+          outcome.code = TOOL_RESULTS_MISSING;
+          result.sessionsErrored++;
+          result.cleanScan = false;
+          step = await gen.next();
+          continue;
+        }
+
         try {
-          const redacted = redactSession(session, {
-            userPatternsPath: opts.userPatternsPath,
-            patterns: redactionPatterns,
-          });
+          const redact = (s: ParsedSession) => redactSession(s, { userPatternsPath: opts.userPatternsPath, patterns: redactionPatterns });
+          pageCeiling ??= opts.dryRun ? Math.floor(PAGE_MAX_BYTES * PAGE_CEILING_FILL) : await transcriptPageCeiling(engine);
+          const stored = opts.dryRun
+            ? { layout: 'single' as const, partTargetBytes: pageCeiling, existingSlug: null, savedSlug: null, titleOverCap: false, unmarked: false }
+            : await storedTranscriptLayout(engine, opts.sourceId ?? 'default', session.meta, pageCeiling, opts.provider);
+          const secrets = opts.dryRun ? null : await redactAgain(engine, { lane: 'import', sourceId: opts.sourceId ?? 'default', harness: opts.provider ?? session.meta.harness, id: transcriptFullId(session.meta.sessionId, opts.provider) },
+            session, redact, { write: true });
+          let redacted = secrets?.redacted ?? redact(session);
+          const saved = stored.savedSlug ? await readSavedTurns(engine, opts.sourceId ?? 'default', stored.savedSlug, transcriptPartId(session.meta, 1, opts.provider).slice(0, -1), redacted.session.messages, session.messages, { undated: !fileHasTimes(session) }) : null;
           outcome.redactions = redacted.redactionCount;
+          const kept = saved && secrets && keepSavedTurns(saved, session, redacted, redact, { explains: secrets.explains });
+          if (kept) {
+            redacted = kept.redacted;
+            if (kept.kept) outcome.keptTurns = kept.kept;
+          }
           outcome.imperatives = redacted.imperativesFlagged;
-          const rendered = renderSessionParts(redacted, { sourcePath: path });
+          if (ownerStamp === undefined) ownerStamp = opts.dryRun ? { member: null } : await sourceSpeakerOwnerStamp(engine, opts.sourceId ?? 'default');
+          const rendered = renderSessionParts(redacted, { sourcePath: session.meta.sourcePath ?? path, layout: stored.layout, partTargetBytes: stored.partTargetBytes, existing: stored.titleOverCap, provider: opts.provider,
+            ...(stored.unmarked || !ownerStamp ? {} : { owner: ownerStamp }) });
+          if (stored.existingSlug) adoptExistingBaseSlug(rendered, stored.existingSlug);
           outcome.baseSlug = rendered.baseSlug;
           outcome.parts = rendered.parts.length;
 
@@ -324,11 +411,11 @@ export async function runTranscriptsIngest(
             result.pages.planned += rendered.parts.length;
             // #4762: a planned session is new work too, so the --limit gate
             // above truncates the preview like the real run. A dry run cannot
-            // see hash-skips (no engine reads), so `--dry-run --limit N` shows
+            // see hash-skips or a stored split layout (no engine reads), so `--dry-run --limit N` shows
             // the first N eligible sessions — an upper bound on what the write
             // path would import.
             newWorkSessions++;
-          } else if (await importSession(engine, opts, { coordinator, items, path, session, redacted, rendered, outcome, result })) {
+          } else if (await importSession(engine, opts, { coordinator, items, path, session, redacted, rendered, savedSlug: stored.savedSlug, outcome, result })) {
             newWorkSessions++;
           }
           if (outcome.pending) {
@@ -339,6 +426,7 @@ export async function runTranscriptsIngest(
             result.sessionsImported++;
             result.redactions += outcome.redactions;
             result.imperatives += outcome.imperatives;
+            if (outcome.keptTurns) result.keptTurns = (result.keptTurns ?? 0) + outcome.keptTurns;
           }
         } catch (err) {
           // Run-scoped failures and a tripped breaker leave through here unchanged.
@@ -382,22 +470,24 @@ export async function runTranscriptsIngest(
  */
 async function importSession(engine: BrainEngine, opts: TranscriptsIngestOpts, run: {
   coordinator: OperationContext | null; items: ItemRun; path: string; session: ParsedSession; redacted: RedactedSession;
-  rendered: RenderSessionResult; outcome: IngestSessionOutcome; result: TranscriptsIngestResult;
+  rendered: RenderSessionResult; savedSlug: string | null; outcome: IngestSessionOutcome; result: TranscriptsIngestResult;
 }): Promise<boolean> {
-  const { coordinator, items, path, session, redacted, rendered, outcome, result } = run;
+  const { coordinator, items, path, session, redacted, rendered, savedSlug, outcome, result } = run;
+  const sourceKind = `transcript:${outcome.harness}`;
   // The RESOLVED base slug: identity dedup can resolve part 1 to an
   // EXISTING page under a different slug (same session id, changed
   // title or corrected start date) — raw-data writes and stale-part
   // reconciliation must follow the page that actually exists, or
-  // every re-run aborts on a nonexistent slug.
-  await adoptExistingBaseSlug(engine, opts.sourceId ?? 'default', rendered);
-  outcome.baseSlug = rendered.baseSlug;
+  // every re-run aborts on a nonexistent slug. The caller adopted the
+  // stored slug (storedTranscriptLayout read it).
   let resolvedBaseSlug = rendered.baseSlug;
+  await keepAddedText(engine, opts.sourceId ?? 'default', savedSlug ?? rendered.baseSlug, rendered.parts, { undated: !fileHasTimes(session) });
+  await keepPartSettings(engine, opts.sourceId, rendered.parts, await staleParts(engine, opts.sourceId, resolvedBaseSlug, rendered.parts.length));
   for (const part of rendered.parts) {
     let r: { slug: string; status: 'imported' | 'skipped' | 'error' };
     try {
       await preserveForeignFrontmatter(engine, opts.sourceId ?? 'default', part);
-      const provenance = { source_kind: `transcript:${session.meta.harness}`, source_uri: path, ingested_via: 'cli:transcripts-ingest' };
+      const provenance = { source_kind: sourceKind, source_uri: session.meta.sourcePath ?? path, ingested_via: 'cli:transcripts-ingest' };
       r = coordinator
         ? await submitTranscriptPart(coordinator, engine, opts.sourceId, part, provenance)
         : await importFromContent(engine, part.slug, part.content, {
@@ -443,7 +533,6 @@ async function importSession(engine: BrainEngine, opts: TranscriptsIngestOpts, r
   // the pages and then died before putRawData, and hash-skips
   // would otherwise make that hole permanent.
   if (redacted.session.meta.raw) {
-    const rawSource = `transcript:${session.meta.harness}`;
     // Skipped re-runs COMPARE, never assume: existence alone is
     // not freshness — a private pattern added AFTER the first
     // import must refresh the stored copy, and a prior run can
@@ -458,7 +547,7 @@ async function importSession(engine: BrainEngine, opts: TranscriptsIngestOpts, r
       // re-imported, see the "resurrects the page" e2e). No
       // includeDeleted flag: the probe must never read through a
       // soft-delete the hash check did not.
-      const existing = await engine.getRawData(resolvedBaseSlug, rawSource, {
+      const existing = await engine.getRawData(resolvedBaseSlug, sourceKind, {
         sourceId: opts.sourceId,
       });
       // Key-order-insensitive compare: JSONB hands keys back in
@@ -471,35 +560,27 @@ async function importSession(engine: BrainEngine, opts: TranscriptsIngestOpts, r
           canonicalJson(JSON.parse(JSON.stringify(redacted.session.meta.raw)));
     }
     if (needsRaw) {
-      await engine.putRawData(resolvedBaseSlug, rawSource, redacted.session.meta.raw, {
+      await engine.putRawData(resolvedBaseSlug, sourceKind, redacted.session.meta.raw, {
         sourceId: opts.sourceId,
       });
     }
   }
 
-  // Stale-part reconciliation: a session that shrank or re-split
-  // leaves higher-numbered part pages behind — delete them, or a
-  // stale part stays searchable forever. ENUMERATED via one SQL
+  // Stale-part reconciliation: a session whose content shrank leaves
+  // higher-numbered part pages behind — delete them, or a stale part
+  // stays searchable forever. It never merges a split session: the
+  // layout came from the stored pages, so a split session renders as
+  // parts at its stored part size and growth never lowers their count. ENUMERATED via one SQL
   // query (never a sequential probe: a crash mid-delete leaves
   // holes that a first-miss or bounded-miss probe walks past) and
   // run on EVERY pass including all-skipped re-runs, because a
   // prior run can have died between the page writes and this step.
-  const partRows = await engine.executeRaw<{ slug: string }>(
-    `SELECT slug FROM pages
-     WHERE source_id = $1 AND deleted_at IS NULL AND slug LIKE $2`,
-    [opts.sourceId, `${resolvedBaseSlug}-p%`],
-  );
-  for (const row of partRows) {
-    const suffix = row.slug.slice(resolvedBaseSlug.length);
-    const m = /^-p(\d+)$/.exec(suffix);
-    const num = m ? Number(m[1]) : NaN;
-    if (Number.isFinite(num) && num > rendered.parts.length) {
-      // #5235: on a managed brain the stale part goes through the coordinator like the parts
-      // themselves, bound to its revision; the direct delete is refused there.
-      if (coordinator) await deleteStaleTranscriptPart(coordinator, engine, opts.sourceId, row.slug);
-      else await engine.deletePage(row.slug, { sourceId: opts.sourceId });
-      result.partsDeleted++;
-    }
+  for (const slug of await staleParts(engine, opts.sourceId, resolvedBaseSlug, rendered.parts.length)) {
+    // #5235: on a managed brain the stale part goes through the coordinator like the parts
+    // themselves, bound to its revision; the direct delete is refused there.
+    if (coordinator) await deleteStaleTranscriptPart(coordinator, engine, opts.sourceId, slug);
+    else await engine.deletePages([slug], { sourceId: opts.sourceId });
+    result.partsDeleted++;
   }
   return !allSkipped;
 }
@@ -515,7 +596,7 @@ async function importSession(engine: BrainEngine, opts: TranscriptsIngestOpts, r
  * still publishing waits on that write (transcriptPartRequest) instead of
  * admitting a second one.
  */
-async function submitTranscriptPart(
+export async function submitTranscriptPart(
   ctx: OperationContext,
   engine: BrainEngine,
   sourceId: string,
@@ -524,7 +605,7 @@ async function submitTranscriptPart(
 ): Promise<{ slug: string; status: 'imported' | 'skipped' | 'error' }> {
   const snapshot = await engine.readPageSnapshot(part.slug, { sourceId, includeDeleted: true });
   const params = { slug: part.slug, content: part.content, source_id: sourceId, ...provenance,
-    ...(snapshot?.revision ? { expected_revision: snapshot.revision } : {}) };
+    ...(part.revision ?? snapshot?.revision ? { expected_revision: part.revision ?? snapshot!.revision } : {}) };
   if (await unchangedPutPage(ctx, params, snapshot)) return { slug: part.slug, status: 'skipped' };
   const { requestId, prior } = await transcriptPartRequest(ctx, sourceId, part.slug, params);
   const receipt = prior
@@ -577,7 +658,7 @@ async function transcriptPartRequest(ctx: OperationContext, sourceId: string, sl
  * That refusal (owner_unavailable) pauses background work only, so it is this session's error, never the run's:
  * foreground parts of every other session are still admitted.
  */
-async function deleteStaleTranscriptPart(ctx: OperationContext, engine: BrainEngine, sourceId: string, slug: string): Promise<void> {
+export async function deleteStaleTranscriptPart(ctx: OperationContext, engine: BrainEngine, sourceId: string, slug: string): Promise<void> {
   const snapshot = await engine.readPageSnapshot(slug, { sourceId });
   if (!snapshot) return;
   const receipt = await submitPageMutation({ ...ctx, admissionOrigin: 'background' }, { operation: 'delete_page', params: { slug, source_id: sourceId, expected_revision: snapshot.revision, request_id: randomUUID() } })
@@ -611,16 +692,120 @@ async function preserveForeignFrontmatter(engine: BrainEngine, sourceId: string,
   part.content = renderPartContent({ ...part.frontmatter, ...Object.fromEntries(foreign) }, part.body);
 }
 
-const RE_DERIVED_KEYS = new Set([...RECONCILE_SAFETY_KEYS, ATOMS_SCAN_HASH_KEY]);
+/**
+ * The parts take over the settings of the pages they replace that their render leaves out (`keepLeftOutLabels`). While a
+ * chat keeps its pages, each keeps its own, and a chat under a new name with as many parts takes them part by part.
+ * Else text moves between the pages, so a part gets what all of them say together, and one that comes back also what
+ * its deleted page says. `stale`: the pages that go away. `onDisk`: a page's file in a checkout, which somebody may have
+ * edited since the last sync.
+ */
+export async function keepPartSettings(engine: BrainEngine, sourceId: string, parts: readonly RenderedPart[], stale: readonly string[], onDisk?: (slug: string) => string | null): Promise<void> {
+  const read = async (slug: string) => {
+    const file = onDisk?.(slug);
+    let header: Record<string, unknown> | null = null;
+    // A header nobody can read says nothing; the page in the brain still does.
+    try { header = file ? parseMarkdown(file).frontmatter : null; } catch { /* as above */ }
+    const page = await engine.getPage(slug, { sourceId, includeDeleted: true });
+    const labels = { type: 'conversation', frontmatter: {} as Record<string, unknown> };
+    for (const stored of [header, page?.frontmatter]) keepLeftOutLabels(labels, stored);
+    return { live: !!file || !!page && !page.deleted_at, labels: labels.frontmatter };
+  };
+  const own = await Promise.all(parts.map(part => read(part.slug)));
+  const old = await Promise.all(stale.map(read));
+  const live = [...own, ...old].filter(page => page.live);
+  // After a stopped rename `stale` can hold pages of two names, and after a shorter render only the last numbers of one.
+  const renamed = stale.length === parts.length && stale.every((slug, i) => slug === (i ? `${stale[0]}-p${i + 1}` : stale[0]));
+  for (const [i, part] of parts.entries()) {
+    const replaced = own[i]!.live && !old.length ? [own[i]!]
+      : !own[i]!.live && renamed && old[i]!.live ? [old[i]!, own[i]!]
+      : [...live, own[i]!, ...old, ...(live.length ? [] : own)];
+    const labels = strictest(replaced.map(page => ({ labels: page.labels, readers: [] })));
+    if (keepLeftOutLabels({ type: 'conversation', frontmatter: part.frontmatter }, labels).length) part.content = renderPartContent(part.frontmatter, part.body);
+  }
+}
 
-async function adoptExistingBaseSlug(engine: BrainEngine, sourceId: string, rendered: RenderSessionResult): Promise<void> {
-  const [existing] = await engine.executeRaw<{ slug: string }>(
-    `SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND frontmatter->>'id' = $2 ORDER BY id LIMIT 1`,
-    [sourceId, rendered.parts[0].frontmatterId],
+/** The live pages of a chat with a higher part number than its last. */
+async function staleParts(engine: BrainEngine, sourceId: string, baseSlug: string, parts: number): Promise<string[]> {
+  const rows = await engine.executeRaw<{ slug: string }>('SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND slug LIKE $2', [sourceId, `${baseSlug}-p%`]);
+  return rows.map(row => row.slug).filter(slug => Number(/^-p(\d+)$/.exec(slug.slice(baseSlug.length))?.[1] ?? 0) > parts);
+}
+
+const RE_DERIVED_KEYS = new Set([...RECONCILE_SAFETY_KEYS, ATOMS_SCAN_HASH_KEY, SPEAKER_OWNER_KEY]);
+
+function adoptExistingBaseSlug(rendered: RenderSessionResult, existingSlug: string): void {
+  if (existingSlug === rendered.baseSlug) return;
+  rendered.baseSlug = existingSlug;
+  for (const part of rendered.parts) part.slug = part.part === 1 ? existingSlug : `${existingSlug}-p${part.part}`;
+}
+
+/**
+ * The body bytes a single-layout session may fill: the page ceiling
+ * (`pages.max_bytes`, or the inline ceiling while segmented storage is off)
+ * or the content-sanity block line, whichever is lower (a page over the block
+ * line would land with embedding skipped), times PAGE_CEILING_FILL for the
+ * frontmatter. Read once per run.
+ */
+export async function transcriptPageCeiling(engine: BrainEngine): Promise<number> {
+  const [policy, block] = await Promise.all([readPageBodyPolicy(engine), effectiveBytesBlock(engine)]);
+  return Math.floor(Math.min(policy.maxBytes, block) * PAGE_CEILING_FILL);
+}
+
+/**
+ * How a session renders, from what is stored (one query by the part 1 and
+ * part 2 identities, which also finds part 1's slug for adoption). The
+ * session is split when part 2 is live, or part 1 is live without
+ * `of <= 1` (a legacy `of > 1`, or a split part 1 that no longer carries
+ * `of`); it then keeps the part size its parts carry (`part_bytes`, else
+ * the pre-Wave-B PART_TARGET_BYTES). Otherwise it is one page under the page
+ * ceiling. A split session is never re-rendered as one page.
+ *
+ * `transcript_import` is ordinary frontmatter that any writer can set, so its
+ * `of` and `part_bytes` are read only from a part whose LIVE text the importer
+ * wrote (importerWroteLiveTextSql, GST-4056). `pages.ingested_via` can't say
+ * that: every later write keeps the first write's stamp, so a remote edit of
+ * an imported page still reads `cli:transcripts-ingest`; and the revision's
+ * attribution moves with tag changes and maintenance. The page's content
+ * author changes only with its text, and a remote write names its own
+ * operation. So a remote edit can't choose the layout or the part size, and a
+ * re-embed or tag change of a genuine part never makes it untrusted. A part 2 is
+ * split evidence only under the same rule: its id is derivable from part 1's,
+ * so any writer can put a page carrying it anywhere. A split session the
+ * importer rewrote still reads as split from part 1 (no `of`), or from a
+ * part 2 the importer wrote. One exception keeps a remote edit from merging a
+ * split session (deleting its parts): when part 1's own fields are not
+ * trusted, a part 2 at part 1's slug plus `-p2` counts whoever wrote it. A `part_bytes` is accepted only between PART_TARGET_BYTES
+ * (or the ceiling, when that is lower) and the current ceiling.
+ */
+async function storedTranscriptLayout(engine: BrainEngine, sourceId: string, meta: ParsedSession['meta'], pageCeiling: number, provider?: string):
+  Promise<{ layout: TranscriptLayout; partTargetBytes: number; existingSlug: string | null; savedSlug: string | null; titleOverCap: boolean; unmarked: boolean }> {
+  const [first, second] = [transcriptPartId(meta, 1, provider), transcriptPartId(meta, 2, provider)];
+  const rows = await engine.executeRaw<{ slug: string; title: string; fid: string; ti: unknown; trusted: boolean; marked: boolean }>(
+    `SELECT p.slug, p.title, p.frontmatter->>'id' AS fid, p.frontmatter->'transcript_import' AS ti,
+            (p.frontmatter->'${SPEAKER_OWNER_KEY}') IS NOT NULL AS marked,
+            ${importerWroteLiveTextSql('p', '$4', { legacy: true })} AS trusted
+       FROM pages p
+      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.frontmatter->>'id' IN ($2, $3) ORDER BY p.id`,
+    [sourceId, first, second, IMPORTER_INGESTED_VIA],
   );
-  if (!existing || existing.slug === rendered.baseSlug) return;
-  rendered.baseSlug = existing.slug;
-  for (const part of rendered.parts) part.slug = part.part === 1 ? existing.slug : `${existing.slug}-p${part.part}`;
+  const importMeta = (row: { ti: unknown; trusted: boolean } | undefined) => {
+    if (!row || row.trusted !== true) return null;
+    const ti = typeof row.ti === 'string' ? JSON.parse(row.ti) : row.ti;
+    return ti && typeof ti === 'object' ? ti as { of?: unknown; part_bytes?: unknown } : null;
+  };
+  const partOne = rows.find(row => row.fid === first);
+  const partTwo = rows.find(row => row.fid === second && (row.trusted === true
+    || (partOne !== undefined && partOne.trusted !== true && row.slug === `${partOne.slug}-p2`)));
+  const one = importMeta(partOne);
+  const split = partTwo !== undefined || (one !== null && !(Number(one.of) <= 1));
+  const titleOverCap = [...(partOne?.title ?? '')].length > TRANSCRIPT_TITLE_MAX_CHARS;
+  // With part 1 deleted, the other parts still hold turns.
+  const savedSlug = partOne?.slug ?? rows.find(row => row.fid === second && row.slug.endsWith('-p2'))?.slug.slice(0, -'-p2'.length) ?? null;
+  const unmarked = partOne !== undefined && partOne.marked !== true;
+  if (!split) return { layout: 'single', partTargetBytes: pageCeiling, existingSlug: partOne?.slug ?? null, savedSlug, titleOverCap, unmarked };
+  const floor = Math.min(PART_TARGET_BYTES, pageCeiling);
+  const pinned = [one?.part_bytes, importMeta(partTwo)?.part_bytes]
+    .find(v => Number.isSafeInteger(v) && (v as number) >= floor && (v as number) <= pageCeiling) as number | undefined;
+  return { layout: 'split', partTargetBytes: pinned ?? floor, existingSlug: partOne?.slug ?? null, savedSlug, titleOverCap, unmarked };
 }
 
 /** Fold one file's adapter diagnostics into its outcome and the run result (drift, skipped lines, truncation). */
@@ -648,6 +833,10 @@ function applyFileDiagnostics(diag: FileDiagnostics, fileOutcome: IngestFileOutc
   if (diag.subagentRollout) {
     fileOutcome.subagentRollout = true;
     result.subagentRollouts++;
+  }
+  if (diag.guardianReviewSkipped) {
+    fileOutcome.guardianReviewSkipped = true;
+    result.guardianReviewSkipped = (result.guardianReviewSkipped ?? 0) + 1;
   }
   if (diag.skippedLines > 0) {
     // Malformed lines can be DROPPED RECORDS (an actively-appended

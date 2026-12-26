@@ -49,7 +49,6 @@ tools:
   - send_job_message
   - get_job_progress
 mutating: true
-upstream: long-ops@fc834ee, subagent-deadman@fc834ee, pipeline-stage-cache@fc834ee
 ---
 
 # Minion Orchestrator
@@ -135,9 +134,10 @@ tasks where no LLM reasoning loop is needed.
 - **MCP boundary:** shell-job submission is CLI-only. `submit_job name="shell"`
   over MCP throws an `OperationError` with code `permission_denied`; generic
   remote submission accepts only `sync`, `import`, `lint`, and `lint-fix`.
-  Agents CAN observe shell jobs via `get_job` / `list_jobs` / `get_job_progress`
-  (not protected), but cannot submit them. Operator or autopilot submits;
-  agent observes.
+  A remote agent sees only the jobs it submitted, so an operator's shell job
+  shows in `get_job` / `list_jobs` / `get_job_progress` only for a credential
+  bound to the brain owner (`access.owner_member`); anyone else asks the
+  operator, who runs `gbrain jobs get <id>`.
 - **Verify setup:** after configuration, run `gbrain jobs stats` (CLI) to
   confirm the worker is registered and consuming the queue.
 
@@ -205,7 +205,7 @@ slug binding; generic `submit_job` does not accept these job names.
 ## Phase 1: Submit
 
 ```
-gbrain agent run "Research Acme Corp revenue" --tools "search,query"
+gbrain agent run --tools "search,query" "Research Acme Corp revenue"
 ```
 
 `--tools` accepts a comma-separated subset of `BRAIN_TOOL_ALLOWLIST` (see
@@ -315,9 +315,10 @@ convention the agent follows, not a mechanical guarantee — nothing stops a
 bare background shell except this skill saying don't.
 
 **Paid work gets consent before it is submitted.** A job runs without a
-terminal, so a paid command (`embed --stale`, or anything else that calls a
-model provider) stops with exit 3 and a consent payload unless it already
-carries the user's approval. Get that approval first, in the conversation:
+terminal, so a paid command (anything that calls a model provider) stops with
+exit 3 and a consent payload unless it already carries the user's approval.
+Only embedding (`embed --stale`) at or below `sync.cost_gate_min_usd` starts
+without one. Get that approval first, in the conversation:
 run the command's preview (for example `gbrain embed --stale --dry-run`),
 relay the estimate, and only after the user agrees put the approval in the
 submitted command (`gbrain embed --stale --yes --max-usd <cap>` with the cap
@@ -531,7 +532,7 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
 - Don't spawn > 5 concurrent agents without checking `gbrain jobs stats` first
 - Don't resubmit when a submit reports `coalesced` — the work is already queued; monitor the matched job id instead
 - For subagent work, don't use `sessions_spawn` with `runtime: "subagent"` when Minions is available (use `gbrain agent run` instead)
-- Don't poll `get_job` in a tight loop (use `get_job_progress` for lightweight checks)
+- Don't poll `get_job` in a tight loop: after a long submit, offer `watch_job` when it's listed so gbrain reports back when the job finishes (else `get_job_progress`); on OpenClaw offer `gbrain setup openclaw --wakeshift`, never run it unasked
 - Don't run an operation expected to exceed ~2 minutes as a bare background shell — it dies with the session; route through the Durable execution ladder
 - Don't say "I'll report back when it finishes" without an armed deadman or a scheduled check that will actually fire
 - Don't let a deadman post noise when the completion arrived normally — check reported-state first, stay silent, self-delete

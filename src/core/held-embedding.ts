@@ -24,17 +24,21 @@
  * local provider has no consent Authorization to derive it from). It is refused
  * before any hold is released when embeddings are unavailable, or when a paid
  * model has no price (the run cap could not be enforced), so no per-page cap
- * is saved without a run. `--yes` never approves a hold.
+ * is saved without a run. `--held --yes` approves the listed pages for the
+ * amount it prints; `--slugs ... --yes` never releases a hold.
  */
 import type { BrainEngine } from './engine.ts';
 import { cliRenderContext, renderAction, type Action, type RenderContext, type RenderedAction } from './agent-output.ts';
-import { parseConsentFlags } from './consent.ts';
+import { parseConsentFlags, unreadableCapError } from './consent.ts';
 import { opError } from './ops/contract.ts';
 import { chunkGenerationFilter } from './search/safe-chunks.ts';
 import { quoteIdentifier } from './search/embedding-column.ts';
 import { embeddingWriteTarget } from './page-state/projections.ts';
 import { budgetRowAppliesFilter } from './page-size-policy.ts';
-import { reservationCostUsd } from './budget/reservation-cost.ts';
+import { readOversizedStaleFacts, oversizedFactLine, OVERSIZED_FACT_FIX, type OversizedFact } from './facts/embedding-identity.ts';
+import { resolveMaxChunkTokens } from './embedding-input-limit.ts';
+import { effectiveEmbeddingRatePerMTok } from './budget/reservation-cost.ts';
+import { loadPricingOverrides } from './budget/budget-tracker.ts';
 import { estimatePageEmbedUsd, listBudgetLimitedPages } from './page-embedding-budget.ts';
 import {
   approvalAmount, approvalBasis, budgetLimitedPhrase, heldApproveAction, heldPreviewCommand, renderedCommand,
@@ -139,34 +143,65 @@ export async function budgetLimitedField(engine: BrainEngine, sourceId: string, 
 export async function budgetLimitedFinding(engine: BrainEngine, signature: string | null): Promise<{ message: string; fix: Action; details: Record<string, unknown> } | null> {
   const found = await budgetLimitedReport(engine, { signature });
   if (!found) return null;
-  return { message: found.line, fix: found.fix, details: { ...found.report } };
+  // #7174: a hold nobody decided on stays put by design, so its age is what tells the operator it is waiting on them.
+  const [age] = await engine.executeRaw<{ stale: number; oldest: Date | string | null }>(
+    `SELECT count(*) FILTER (WHERE b.updated_at < now() - interval '1 day')::int AS stale, min(b.updated_at) AS oldest
+       FROM page_embedding_budget b JOIN pages p ON p.id = b.page_id
+      WHERE ${budgetRowAppliesFilter('b', 'p')} AND p.deleted_at IS NULL AND NOT (COALESCE(p.frontmatter, '{}'::jsonb) ? 'embed_skip')`);
+  const stale = Number(age?.stale ?? 0);
+  const oldest = age?.oldest ? new Date(age.oldest).toISOString() : null;
+  const waited = stale ? ` ${stale} of them have waited more than a day (oldest unchanged since ${oldest}); nothing embeds them until the user approves or declines.` : '';
+  return { message: `${found.line}${waited}`, fix: found.fix, details: { ...found.report, waiting_over_day: stale, oldest_updated_at: oldest } };
 }
 
 type HeldListing = {
   embedded: 0; skipped: 0; would_embed: number; total_chunks: number; pages_processed: 0; failures: 0; failure_samples: []; dryRun: boolean; chunkless_pages_healed: 0;
   held?: number; capped?: number; pages?: Array<{ slug: string; source_id: string; state: string; reason: string | null; pending_chunks: number; spent_usd: number; est_usd: number }>;
   sources?: BudgetLimitedReportSource[];
+  oversized_facts?: OversizedFact[];
 };
 const emptyListing = (dryRun: boolean): HeldListing => ({ embedded: 0, skipped: 0, would_embed: 0, total_chunks: 0, pages_processed: 0, failures: 0, failure_samples: [], dryRun, chunkless_pages_healed: 0,
   ...(dryRun ? { held: 0, capped: 0, pages: [], sources: [] } : {}) });
 
 /**
+ * #7211: stale facts over the embedding input limit, which `gbrain embed --facts` skips. No
+ * approval releases them (only an edit that makes the text fit does), so --held lists them and moves on.
+ */
+async function oversizedFacts(engine: BrainEngine, sourceId: string | undefined, say: (line: string) => void): Promise<OversizedFact[]> {
+  const { getEmbeddingModel, getEmbeddingDimensions } = await import('./ai/gateway.ts');
+  let model: string, dims: number;
+  try { model = getEmbeddingModel(); dims = getEmbeddingDimensions(); } catch { return []; }
+  const maxTokens = resolveMaxChunkTokens();
+  const rows = await readOversizedStaleFacts(engine, { ...(sourceId ? { sourceId } : {}), model, dims, maxTokens });
+  if (!rows.length) return rows;
+  say(`[embed] ${rows.length} fact(s) are longer than the embedding input limit and are skipped by gbrain embed --facts:`);
+  for (const row of rows.slice(0, 20)) say(`[embed]   ${oversizedFactLine(row, maxTokens)}`);
+  if (rows.length > 20) say(`[embed]   … and ${rows.length - 20} more (gbrain embed --held --dry-run --json lists every one)`);
+  say(`[embed] ${OVERSIZED_FACT_FIX}`);
+  return rows;
+}
+
+/**
  * `gbrain embed --held`: list the held and capped large pages with what each
  * would cost to finish. A dry run returns the listing (every source unless
  * `--source`); otherwise the `--source S --slugs ...` argv that embeds them
- * under the user's `--max-usd`, one source per approval.
+ * under the user's `--max-usd`, one source per approval. `approvedUsd` is what
+ * the user agreed to when they said yes without an amount (`auto`: the listing's
+ * own amount, for a provider that bills nothing and so asked nothing).
  */
-export async function heldEmbedArgv(engine: BrainEngine, args: readonly string[], signature: string | null, say: (line: string) => void): Promise<{ argv: string[] } | HeldListing> {
+export async function heldEmbedArgv(engine: BrainEngine, args: readonly string[], signature: string | null, say: (line: string) => void, approvedUsd?: number | 'auto'): Promise<{ argv: string[] } | HeldListing> {
   if (args.includes('--background')) {
     throw opError('invalid_params', '[embed] --held runs in the foreground: the per-page approval is not carried into background jobs.', 'Run it again without --background.');
   }
   const at = args.indexOf('--source');
   const sourceId = at >= 0 ? args[at + 1] : undefined;
   const dryRun = args.includes('--dry-run');
+  const oversized = await oversizedFacts(engine, sourceId, say);
+  const withFacts = (listing: HeldListing): HeldListing => oversized.length ? { ...listing, oversized_facts: oversized } : listing;
   const limited = await listBudgetLimitedPages(engine, { ...(sourceId ? { sourceId } : {}), limit: null });
   if (limited.length === 0) {
     say('[embed] No large pages are held or capped by embed.max_usd_per_page.');
-    return emptyListing(dryRun);
+    return withFacts(emptyListing(dryRun));
   }
   const pages = limited.map(row => ({ slug: row.slug, source_id: row.source_id, state: row.state, reason: row.reason, pending_chunks: row.pending_chunks,
     spent_usd: row.spent_usd, est_usd: estimatePageEmbedUsd(row.pending_chars, signature) }));
@@ -178,8 +213,8 @@ export async function heldEmbedArgv(engine: BrainEngine, args: readonly string[]
   if (dryRun) {
     const found = await budgetLimitedReport(engine, { ...(sourceId ? { sourceId } : {}), signature });
     if (found) say(`[embed] ${found.line}`);
-    return { ...emptyListing(true), would_embed: found?.report.pending_chunks ?? 0, total_chunks: found?.report.pending_chunks ?? 0,
-      held: found?.report.held ?? 0, capped: found?.report.capped ?? 0, pages, sources: found?.report.by_source ?? [] };
+    return withFacts({ ...emptyListing(true), would_embed: found?.report.pending_chunks ?? 0, total_chunks: found?.report.pending_chunks ?? 0,
+      held: found?.report.held ?? 0, capped: found?.report.capped ?? 0, pages, sources: found?.report.by_source ?? [] });
   }
   if (sources.length > 1) {
     const found = await budgetLimitedReport(engine, { signature });
@@ -188,7 +223,14 @@ export async function heldEmbedArgv(engine: BrainEngine, args: readonly string[]
       `[embed] Held pages span ${sources.length} sources and one approval covers one source, so --held needs --source. Run per source, each with the user's agreement: ${each}`,
       `Preview every source with ${heldPreviewCommand()}, then approve one source at a time.`);
   }
-  const rest = args.filter((a, i) => a !== '--held' && a !== '--source' && args[i - 1] !== '--source');
+  let rest = args.filter((a, i) => a !== '--held' && a !== '--source' && args[i - 1] !== '--source');
+  const { maxUsd, unreadableCap } = parseConsentFlags(args);
+  if (approvedUsd !== undefined && maxUsd === null && !unreadableCap) {
+    const approval = approvalAmount(limited.reduce((sum, row) => sum + row.pending_chars, 0), await approvalBasis());
+    const usd = approvedUsd === 'auto' ? approval.max_usd : approvedUsd;
+    say(`[embed] Approved without an amount: releasing ${limited.length} page(s) for about $${approval.est_usd.toFixed(2)}. Each page keeps a limit of its own.`);
+    rest = [...rest.filter((a, i) => !/^--max-(usd|cost)(=|$)/.test(a) && !/^--max-(usd|cost)$/.test(rest[i - 1] ?? '')), '--max-usd', String(usd)];
+  }
   return { argv: [...rest, '--source', sources[0]!, '--slugs', ...limited.map(row => row.slug)] };
 }
 
@@ -199,21 +241,20 @@ export async function heldEmbedArgv(engine: BrainEngine, args: readonly string[]
  * paid model has no price.
  */
 export async function heldApprovalUsd(engine: BrainEngine, args: readonly string[]): Promise<number | undefined> {
-  const { maxUsd } = parseConsentFlags(args);
+  const { maxUsd, unreadableCap } = parseConsentFlags(args);
+  if (unreadableCap) throw unreadableCapError(unreadableCap);
   if (maxUsd === null || args.includes('--dry-run')) return undefined;
-  const { embedWouldSpend, embeddingProviderIsFree } = await import('./embed-consent.ts');
   const { embeddingsDisabled } = await import('./embedding-disabled.ts');
   const { getEmbeddingModel, isAvailable } = await import('./ai/gateway.ts');
   const unchanged = 'nothing ran: every hold and per-page cap is unchanged';
-  if (await embedWouldSpend(engine)) {
+  if (!(await embeddingsDisabled(engine)) && isAvailable('embedding')) {
     const model = getEmbeddingModel();
-    if (reservationCostUsd(model, 'embed', 1, 0) !== null) return maxUsd;
+    if (effectiveEmbeddingRatePerMTok(engine, model, await loadPricingOverrides(engine)) !== null) return maxUsd;
     const { noPricingFix, noPricingGuidance, noPricingMessage } = await import('./budget/no-pricing.ts');
     const guidance = noPricingGuidance(model, 'embed');
     throw opError('no_pricing', `[embed] ${noPricingMessage(guidance, { capUsd: maxUsd })} (${unchanged}.)`, 'Register the model\'s price, then re-run the approval.',
       { why: 'A paid run under a user cap refuses an unpriced model at its first provider call, after the hold would already be released.', fix: noPricingFix(guidance) });
   }
-  if (!(await embeddingsDisabled(engine)) && isAvailable('embedding') && await embeddingProviderIsFree()) return maxUsd;
   throw opError('embedding_unavailable', `[embed] Embeddings are unavailable on this brain (disabled, or the provider has no credentials), so --max-usd ${maxUsd} approves nothing; ${unchanged}.`,
     'Check the provider with gbrain doctor --only embedding_provider --json, fix it, then re-run the approval.',
     { why: 'Releasing a hold without a run that can embed would save the approval with nothing embedded.' });

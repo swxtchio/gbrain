@@ -36,14 +36,27 @@ import type { BrainEngine } from './engine.ts';
 import { JUNK_SAMPLE_CHARS, assessJunkWindows, assessSampledJunk } from './content-sanity.ts';
 import type { BodyStorage, ManifestRow } from './page-body/types.ts';
 import { isSegmentedPage, pageBodyBytes } from './page-body/page-shape.ts';
+import { derivationSweepCoversPage } from './page-body/segment-derive.ts';
 import { estimateCostFromChars } from './embedding-pricing.ts';
-import { PAGE_INLINE_MAX_BYTES, budgetRowAppliesFilter, isLargePageBytes } from './page-size-policy.ts';
+import { reservationCostUsd, usageCostUsd } from './budget/reservation-cost.ts';
+import { BudgetTracker, type PricingOverrides } from './budget/budget-tracker.ts';
+import { getCurrentBudgetTracker, withBudgetTracker } from './ai/gateway.ts';
+import { isAIInvocationPolicyError } from './ai/invocation-guard.ts';
+import { keptEmbedVectors, paidEmbedInputs, type PartialEmbedProgress } from './ai/embed-batch-plan.ts';
+import { recordOnTracker } from './ai/budget-record.ts';
+import { RESERVATION_WINDOW_SQL, RESERVED_AT_SQL, reserveDerivationSpend, settleLedgerReservation, type PageSpendDecision, type PageSpendGrant,
+  type PageSpendKind, type PageSpendSignature } from './page-spend.ts';
+import { PAGE_INLINE_MAX_BYTES, budgetRowAppliesFilter, isLargePageBytes, largePageBodyFilter } from './page-size-policy.ts';
 import { isEmbedSkipped } from './embed-skip.ts';
+import { PAID_CALLS_OFF_HOLD } from './paid-calls-off.ts';
 import { parseUsdLimit, resolveSpendPosture } from './spend-posture.ts';
 import { chunkGenerationFilter } from './search/safe-chunks.ts';
 import { quoteIdentifier } from './search/embedding-column.ts';
 import { embeddingWriteTarget } from './page-state/projections.ts';
 import { approvalAmount, approvalBasis, heldApproveAction, heldPreviewCommand, ledgerPricePerMTok, renderedCommand } from './held-embedding-action.ts';
+
+export type { PageSpendDecision, PageSpendGrant, PageSpendKind, PageSpendSignature } from './page-spend.ts';
+export { PAGE_DERIVATION_CAP_KEY } from './page-spend.ts';
 
 export const PAGE_EMBED_CAP_KEY = 'embed.max_usd_per_page';
 export const DEFAULT_PAGE_EMBED_CAP_USD = 2;
@@ -66,8 +79,8 @@ export interface PageEmbedGrant {
   /** Stale chunks left without a vector because the cap was reached. */
   deferred: number;
   capUsd: number;
-  /** Book the reservation as spent (`ok`) or release it (the provider call failed before billing). */
-  settle(outcome: { ok: boolean }): Promise<void>;
+  /** Book the reservation as spent (`ok`, optionally with a per-chunk `completed` mask) or release it (failed before billing). */
+  settle(outcome: { ok: boolean; completed?: ReadonlyArray<boolean> }): Promise<void>;
 }
 
 export type PageEmbedDecision =
@@ -106,10 +119,49 @@ async function segmentedSampleWindows(engine: BrainEngine, pageId: number): Prom
   return [await forward(0), await forward(Math.max(0, middle)), tail.slice(-JUNK_SAMPLE_CHARS)];
 }
 
+/**
+ * GST-2768: holds that apply to a page of any size. A small page is otherwise unmetered, so the conversation archive's
+ * backfill (archive_backfill: waits for the owner's approval of the previewed cost) and its open day (archive_open_day:
+ * waits until the day closes or goes quiet) name the page here and the embed paths skip it until then. GST-2731: an
+ * imported call transcript (call_import: gbrain import --calls) is held the same way until the owner approves it. A page
+ * written by a client whose paid model calls are off (paid_calls_off) waits for the owner, or for a later write by someone
+ * who may use them (`liftPaidCallsOff`).
+ */
+export const ANY_SIZE_HOLD_REASONS: readonly string[] = ['archive_backfill', 'archive_open_day', 'call_import', PAID_CALLS_OFF_HOLD];
+
+/**
+ * One point read per plan: the archive's frontmatter hold marker (transcript_archive.embedding_hold) and the page's
+ * budget row. An archive page names its hold in frontmatter from its first write; the first plan for it, before any
+ * budget row exists, records that hold, so a page published ahead of its hold row is never embedded without the
+ * owner's approval. An approved page keeps its row (open), so the marker holds once.
+ */
+async function readHolds(engine: BrainEngine, pageId: number): Promise<{ marker: string | null; state: string | null; reason: string | null }> {
+  const [row] = await engine.executeRaw<{ marker: string | null; state: string | null; reason: string | null }>(
+    `SELECT COALESCE(p.frontmatter->'transcript_archive'->>'embedding_hold', p.frontmatter->'transcript_archive_index'->>'embedding_hold', p.frontmatter->'call_import'->>'embedding_hold') AS marker, b.state, b.reason
+     FROM pages p LEFT JOIN page_embedding_budget b ON b.page_id = p.id WHERE p.id = $1`, [pageId]);
+  return row ?? { marker: null, state: null, reason: null };
+}
+
 /** Hold a large page's embedding until the user approves it (`reason` names why). Idempotent; never touches open spend. */
 export async function holdPageEmbedding(engine: Pick<BrainEngine, 'executeRaw'>, pageId: number, reason: string): Promise<void> {
   await engine.executeRaw(`INSERT INTO page_embedding_budget (page_id, state, reason) VALUES ($1, 'held', $2)
     ON CONFLICT (page_id) DO UPDATE SET state = 'held', reason = EXCLUDED.reason, updated_at = now()`, [pageId, reason]);
+}
+
+/** Hold a page a client with paid model calls off just wrote. A hold that already waits for the owner whatever the page's new size keeps its reason. */
+export async function holdPaidCallsOffPage(engine: Pick<BrainEngine, 'executeRaw'>, pageIds: readonly number[]): Promise<void> {
+  for (const id of pageIds) await engine.executeRaw(`INSERT INTO page_embedding_budget (page_id, state, reason) VALUES ($1, 'held', $2)
+    ON CONFLICT (page_id) DO UPDATE SET state = 'held', reason = EXCLUDED.reason, updated_at = now()
+    WHERE NOT (page_embedding_budget.state = 'held' AND (page_embedding_budget.reason IN ('archive_backfill', 'call_import')
+      OR EXISTS (SELECT 1 FROM pages p WHERE p.id = page_embedding_budget.page_id AND ${largePageBodyFilter('p')})))`, [id, PAID_CALLS_OFF_HOLD]);
+}
+
+/** Whether `page` waits for the owner's approval or used up its own cap, so nothing of it is sent. A hold for a page of any size counts before its row exists. */
+export async function pageEmbeddingOnHold(engine: Pick<BrainEngine, 'readPageEmbeddingBudget'>, page: BudgetPage): Promise<boolean> {
+  const { marker, state, reason } = await engine.readPageEmbeddingBudget(page.id);
+  if (state !== null && state !== 'open' && (isSegmentedPage(page) || isLargePageBytes(pageBodyBytes(page)))) return true;
+  const hold = state === null ? marker : state === 'held' ? reason : null;
+  return hold !== null && ANY_SIZE_HOLD_REASONS.includes(hold);
 }
 
 /**
@@ -120,61 +172,214 @@ export async function holdPageEmbedding(engine: Pick<BrainEngine, 'executeRaw'>,
  */
 export async function planPageEmbedding(engine: BrainEngine, page: BudgetPage,
   stale: ReadonlyArray<{ chunk_index: number; chunk_text: string }>,
-  opts: { signature?: string | null; approvedCapUsd?: number; maxMarkupRatio?: number } = {}): Promise<PageEmbedDecision> {
-  if (!isLargePageBytes(pageBodyBytes(page)) || stale.length === 0) return { kind: 'unmetered' };
+  opts: { signature?: string | null; approvedCapUsd?: number; maxMarkupRatio?: number; /** This embedding follows an allowed writer's own save. */ liftPaidCallsOff?: boolean } = {}): Promise<PageEmbedDecision> {
+  if (stale.length === 0) return { kind: 'unmetered' };
   const approved = opts.approvedCapUsd !== undefined;
+  // One point read per plan: the archive's frontmatter hold marker (transcript_archive.embedding_hold) and the page's
+  // budget row. An archive page names its hold in frontmatter from its first write; the first plan for it, before any
+  // budget row exists, records that hold, so a page published ahead of its hold row is never embedded without the
+  // owner's approval. An approved page keeps its row (open), so the marker holds once.
+  const holds = await engine.readPageEmbeddingBudget(page.id);
+  if (opts.liftPaidCallsOff && holds.state === 'held' && holds.reason === PAID_CALLS_OFF_HOLD) {
+    await engine.openPageEmbeddingHold(page.id);
+    holds.state = 'open';
+    holds.reason = null;
+  }
+  if (!approved && holds.state === null && holds.marker && ANY_SIZE_HOLD_REASONS.includes(holds.marker)) {
+    await engine.recordPageEmbeddingHold(page.id, holds.marker);
+    return { kind: 'held', reason: holds.marker };
+  }
+  if (!isLargePageBytes(pageBodyBytes(page))) {
+    if (holds.state !== 'held' || !holds.reason || !ANY_SIZE_HOLD_REASONS.includes(holds.reason)) return { kind: 'unmetered' };
+    if (!approved) return { kind: 'held', reason: holds.reason };
+    await engine.openPageEmbeddingHold(page.id);
+    return { kind: 'unmetered' };
+  }
   const configured = await resolvePageEmbedCapUsd(engine);
   const { rate, priced } = ledgerPricePerMTok(opts.signature);
+  // The sampled junk check holds an open page before any spend; the grant asks for it when the row turned open since.
+  const assessJunk = async (): Promise<{ reason: string | null }> => {
+    const junk = isSegmentedPage(page)
+      ? assessJunkWindows(await segmentedSampleWindows(engine, page.id), { max_markup_ratio: opts.maxMarkupRatio })
+      : assessSampledJunk(`${page.compiled_truth}\n${page.timeline ?? ''}`, { max_markup_ratio: opts.maxMarkupRatio });
+    return { reason: junk.junk ? junk.reasons.join(',') : null };
+  };
+  const input = {
+    approved, approvedCapUsd: opts.approvedCapUsd ?? null, configuredCapUsd: configured, signature: opts.signature ?? null,
+    chunks: stale.map(chunk => ({ chunkIndex: chunk.chunk_index, costUsd: estimateCostFromChars(chunk.chunk_text.length, rate) })),
+    junk: !approved && (holds.state === null || holds.state === 'open') ? await assessJunk() : null,
+  };
+  let reservation = await engine.reservePageEmbedding(page.id, input);
+  if (reservation.kind === 'needs_junk') reservation = await engine.reservePageEmbedding(page.id, { ...input, junk: await assessJunk() });
+  if (reservation.kind === 'needs_junk') throw new Error(`page ${page.id}: the embedding grant asked twice for a junk verdict`);
+  if (reservation.kind !== 'grant') return reservation;
+  const { chunkIndexes, reservedUsd, deferred, capUsd, window } = reservation;
+  const grantedSet = new Set(chunkIndexes);
+  const grantedCosts = input.chunks.filter(c => grantedSet.has(c.chunkIndex)).map(c => c.costUsd);
+  const grant: PageEmbedGrant = {
+    chunkIndexes: grantedSet, reservedUsd, deferred, capUsd,
+    settle: ({ ok, completed }) => {
+      let bookedUsd = 0;
+      if (ok) {
+        if (!completed) bookedUsd = reservedUsd;
+        else if (completed.length === grantedCosts.length) {
+          bookedUsd = Math.min(reservedUsd, grantedCosts.reduce((sum, cost, i) => sum + (completed[i] ? cost : 0), 0));
+        } else {
+          bookedUsd = reservedUsd * (completed.filter(Boolean).length / Math.max(1, completed.length));
+        }
+      }
+      return engine.settlePageEmbeddingReservation(page.id, { window, reservedUsd, bookedUsd, unpricedCalls: ok && !priced ? 1 : 0 });
+    },
+  };
+  return { kind: 'grant', grant };
+}
+
+/**
+ * Reserve `estimateUsd` of one paid step on `page` against its per-page cap (wave-b spec 8.3), before the provider call.
+ * An embedding reserves on page_embedding_budget under `embed.max_usd_per_page` (a new embedding model starts a new
+ * ledger, as planPageEmbedding does); a derivation (facts, synopsis) on its own family's ledger (page-spend.ts).
+ * Metered: segmented pages and pages over `pages.inline_max_bytes`; any other page is unmetered. A refusal reserves
+ * nothing, so the caller skips the call. A derivation runs its call through meterPaidCall, which books the actual cost.
+ */
+export async function reservePageSpend(engine: BrainEngine, page: BudgetPage, signature: PageSpendSignature, estimateUsd: number): Promise<PageSpendDecision> {
+  if (!isSegmentedPage(page) && !isLargePageBytes(pageBodyBytes(page))) return { kind: 'unmetered' };
+  const split = signature.indexOf(':');
+  const kind = signature.slice(0, split) as PageSpendKind;
+  if (kind !== 'embedding') return reserveDerivationSpend(engine, page.id, kind, estimateUsd);
+  const embeddingSignature = signature.slice(split + 1);
+  const configured = await resolvePageEmbedCapUsd(engine);
+  const estimate = Math.max(0, estimateUsd);
   return engine.transaction(async tx => {
     await tx.executeRaw('INSERT INTO page_embedding_budget (page_id) VALUES ($1) ON CONFLICT (page_id) DO NOTHING', [page.id]);
     const [row] = await tx.executeRaw<BudgetRow>(`SELECT state, reason, embedding_signature, spent_usd, reserved_usd, cap_usd,
-        (reserved_usd > 0 AND reserved_at < now() - interval '1 hour') AS stale_reservation
+        (reserved_usd > 0 AND updated_at < now() - interval '1 hour') AS stale_reservation
       FROM page_embedding_budget WHERE page_id = $1 FOR UPDATE`, [page.id]);
     if (!row) return { kind: 'unmetered' } as const;
-    if (row.state === 'held' && !approved) return { kind: 'held', reason: row.reason ?? 'awaiting_approval' } as const;
-    if (!approved && row.state === 'open') {
-      const junk = isSegmentedPage(page)
-        ? assessJunkWindows(await segmentedSampleWindows(tx, page.id), { max_markup_ratio: opts.maxMarkupRatio })
-        : assessSampledJunk(`${page.compiled_truth}\n${page.timeline ?? ''}`, { max_markup_ratio: opts.maxMarkupRatio });
-      if (junk.junk) {
-        const reason = junk.reasons.join(',');
-        await tx.executeRaw(`UPDATE page_embedding_budget SET state = 'held', reason = $2, updated_at = now() WHERE page_id = $1`, [page.id, reason]);
-        return { kind: 'held', reason } as const;
-      }
-    }
-    const sameLedger = !row.embedding_signature || !opts.signature || row.embedding_signature === opts.signature;
+    const sameLedger = !row.embedding_signature || row.embedding_signature === embeddingSignature;
     const spent = sameLedger ? Number(row.spent_usd) + (row.stale_reservation ? Number(row.reserved_usd) : 0) : 0;
-    let reserved = sameLedger && !row.stale_reservation ? Number(row.reserved_usd) : 0;
-    const stored = row.cap_usd === null ? configured : Number(row.cap_usd);
-    const capUsd = approved ? Math.max(stored, spent + reserved + opts.approvedCapUsd!) : stored;
-    const remaining = Math.max(0, capUsd - spent - reserved);
-    const chunkIndexes = new Set<number>();
-    let reservedUsd = 0;
-    for (const chunk of [...stale].sort((a, b) => b.chunk_index - a.chunk_index)) {
-      const cost = estimateCostFromChars(chunk.chunk_text.length, rate);
-      if (reservedUsd + cost > remaining) break;
-      reservedUsd += cost;
-      chunkIndexes.add(chunk.chunk_index);
-    }
-    const deferred = stale.length - chunkIndexes.size;
-    reserved += reservedUsd;
-    const state: PageBudgetState = deferred > 0 ? 'capped' : 'open';
-    await tx.executeRaw(`UPDATE page_embedding_budget SET state = $2, reason = $3, embedding_signature = COALESCE($4, embedding_signature),
-        spent_usd = $5::float8, reserved_usd = $6::float8, reserved_at = CASE WHEN $6::float8 > 0 THEN now() ELSE NULL END,
-        cap_usd = $7::float8, updated_at = now() WHERE page_id = $1`,
-    [page.id, state, deferred > 0 ? 'cap_reached' : null, opts.signature ?? null, spent, reserved,
-      approved && Number.isFinite(capUsd) ? capUsd : row.cap_usd]);
-    const grant: PageEmbedGrant = {
-      chunkIndexes, reservedUsd, deferred, capUsd,
-      settle: async ({ ok }) => {
-        if (reservedUsd === 0) return;
-        await engine.executeRaw(`UPDATE page_embedding_budget SET reserved_usd = GREATEST(0, reserved_usd - $2::float8),
-            spent_usd = spent_usd + $3::float8, unpriced_calls = unpriced_calls + $4::int, updated_at = now() WHERE page_id = $1`,
-        [page.id, reservedUsd, ok ? reservedUsd : 0, ok && !priced ? 1 : 0]);
-      },
+    const reserved = sameLedger && !row.stale_reservation ? Number(row.reserved_usd) : 0;
+    const capUsd = row.cap_usd === null ? configured : Number(row.cap_usd);
+    const refused = (reason: 'cap_reached' | 'held') => ({ kind: 'refused', reason, capUsd, spentUsd: spent, reservedUsd: reserved, estimateUsd: estimate } as const);
+    if (row.state === 'held') return refused('held');
+    if (spent + reserved + estimate > capUsd) return refused('cap_reached');
+    const [written] = await tx.executeRaw<{ reservation_window: string | null }>(`UPDATE page_embedding_budget SET embedding_signature = COALESCE($2, embedding_signature),
+        spent_usd = $3::float8, reserved_usd = $4::float8, ${RESERVED_AT_SQL('$4::float8', '$5::boolean')}, updated_at = now()
+      WHERE page_id = $1 RETURNING ${RESERVATION_WINDOW_SQL} AS reservation_window`,
+    [page.id, embeddingSignature, spent, reserved + estimate, reserved > 0]);
+    const grant: PageSpendGrant = {
+      reservedUsd: estimate, capUsd,
+      settle: ({ ok, usd }) => settleLedgerReservation(engine, { table: 'page_embedding_budget', pageId: page.id }, written?.reservation_window ?? null,
+        estimate, ok ? usd ?? estimate : 0),
     };
     return { kind: 'grant', grant } as const;
   });
+}
+
+/** Rough characters per token and the system prompt overhead of one chat call, for a reservation estimate. */
+const CHARS_PER_TOKEN = 4;
+const PROMPT_OVERHEAD_TOKENS = 1500;
+/** Per-1M-token rates for a chat model without a price: the reservation still bounds the spend. */
+const UNPRICED_CHAT_RATE = { input: 15, output: 75 };
+
+/**
+ * What one chat call over `chars` of input may cost at most (the prompt estimate plus the full output ceiling), at the
+ * operator's `pricing.overrides` rate when one is set: the estimate a paid derivation reserves.
+ */
+export function estimateChatCallUsd(model: string, chars: number, maxOutputTokens: number, pricingOverrides?: PricingOverrides): number {
+  const input = Math.ceil(chars / CHARS_PER_TOKEN) + PROMPT_OVERHEAD_TOKENS;
+  return reservationCostUsd(model, 'chat', input, maxOutputTokens, pricingOverrides)
+    ?? (input * UNPRICED_CHAT_RATE.input + maxOutputTokens * UNPRICED_CHAT_RATE.output) / 1_000_000;
+}
+
+/** The worst case of one facts extraction (extract.ts): the call, a truncation retry at twice the output cap, and a malformed-output retry at that cap. */
+export function estimateFactsExtractionUsd(model: string, chars: number, maxOutputTokens: number, pricingOverrides?: PricingOverrides): number {
+  return estimateChatCallUsd(model, chars, maxOutputTokens, pricingOverrides) + 2 * estimateChatCallUsd(model, chars, 2 * maxOutputTokens, pricingOverrides);
+}
+
+/**
+ * A metered step's tracker, which also sums what the provider may have billed: every answered attempt at its reported
+ * usage (a success without reported usage at its estimate), and every failed call at what failedCallUsage says its
+ * attempts may have billed (`billed`): each attempt, a retry wrapper's every entry included, at its reported usage
+ * topped up with the attempt's worst case, unless the provider definitively refused it before generating (a 4xx other
+ * than 408 or 499, with no usage). A 5xx, a 529, a proxy's 499 or 504, a timeout, an abort or a reset connection is
+ * booked. An embedding that failed without reported usage is booked as nothing (the embedding ledger's own rule).
+ * The step runs with the SDK's hidden retries off (providerRetries 0), so each attempt is a call it reserved for.
+ *
+ * Each attempt is also reserved and recorded on the caller's tracker (`parent`) as it happens, so the caller's cap
+ * (`--max-usd`) counts every in-flight attempt of every worker, its own outstanding reservations included.
+ */
+class MeteredStepTracker extends BudgetTracker {
+  billedUsd = 0;
+  billedAttempts = 0;
+  unpricedAttempts = 0;
+  constructor(opts: ConstructorParameters<typeof BudgetTracker>[0], private readonly parent: BudgetTracker | null, private readonly pricing?: PricingOverrides) { super(opts); }
+
+  override reserve(estimate: Parameters<BudgetTracker['reserve']>[0]): ReturnType<BudgetTracker['reserve']> {
+    super.reserve(estimate);
+    return this.parent?.reserve(estimate);
+  }
+
+  /** A step tracker carries no cap of its own, so the caller's cap is the one its calls run under. */
+  override get cap(): number | undefined { return super.cap ?? this.parent?.cap; }
+  override get capSource(): BudgetTracker['capSource'] { return super.capSource ?? this.parent?.capSource; }
+
+  override async admitReservation(estimate: Parameters<BudgetTracker['admitReservation']>[0], opts?: Parameters<BudgetTracker['admitReservation']>[1]): ReturnType<BudgetTracker['admitReservation']> {
+    if (!this.parent) return super.admitReservation(estimate, opts);
+    const decision = await this.parent.admitReservation(estimate, opts);
+    if (decision.kind === 'split') return decision;
+    try { super.reserve(estimate); } catch (error) { this.parent.release(decision.reservation); throw error; }
+    return decision;
+  }
+
+  override release(reservation: ReturnType<BudgetTracker['reserve']>): void {
+    this.parent?.release(reservation);
+  }
+
+  override record(actual: Parameters<BudgetTracker['record']>[0]): void {
+    const failed = actual.failed === true || (actual.label?.endsWith('.failed') ?? false);
+    const tokens = failed && actual.billed ? actual.billed : { inputTokens: actual.inputTokens, outputTokens: actual.outputTokens ?? 0 };
+    const unbilled = failed && (((actual.kind ?? 'chat') === 'embed' && actual.estimated === true) || (tokens.inputTokens === 0 && tokens.outputTokens === 0));
+    if (!unbilled) {
+      const cost = usageCostUsd(actual.modelId, tokens.inputTokens, tokens.outputTokens, actual.kind ?? 'chat', this.pricing);
+      this.billedAttempts++;
+      if (cost === null) this.unpricedAttempts++;
+      else this.billedUsd += cost;
+    }
+    recordOnTracker(this.parent, actual);
+    super.record({ ...actual, reservation: undefined });
+  }
+}
+
+/**
+ * Run one paid derivation step on `page` under its family's cap (wave-b spec 8.3): reserve `estimateUsd` (every attempt the
+ * step may make), run `call`, and book what its provider calls actually cost, read from a budget tracker scoped to the call.
+ * Every attempt the provider answered is booked whatever the step's outcome (a truncated, malformed or refused answer, a
+ * throw after the provider answered), and so is every failed attempt it may have billed (MeteredStepTracker); one it
+ * definitively refused before generating (a rate limit, an auth error) and a failed embedding are not; an unpriced
+ * model books the reservation; a step with no billed attempt books nothing. The attempts are reserved and recorded on
+ * the caller's tracker too, so the caller's cap bounds them. `unpricedModel` names the model when the step was refused
+ * under an unpriced model's ceiling estimate or booked its reservation because the model has no price: the caller's
+ * receipt then says `unpriced_model` (unpricedModelReceipt) and doctor derivation_unpriced_model names the fix. While a fact
+ * purge's derivation sweep covers the page (segment-derive.ts derivationSweepCoversPage) the step is refused with
+ * `purge_sweep_pending` before anything is reserved or called.
+ */
+export async function meterPaidCall<T>(engine: BrainEngine, page: BudgetPage, signature: PageSpendSignature, estimateUsd: number,
+  call: () => Promise<T>, opts: { pricingOverrides?: PricingOverrides } = {}): Promise<({ refused: Extract<PageSpendDecision, { kind: 'refused' }> } | { value: T }) & { unpricedModel?: string }> {
+  // A purge sweep covering the page would drop the step's checkpoint, so the step is not paid for until the sweep ends.
+  if (await derivationSweepCoversPage(engine, page.id)) return { refused: { kind: 'refused', reason: 'purge_sweep_pending', capUsd: 0, spentUsd: 0, reservedUsd: 0, estimateUsd } };
+  const decision = await reservePageSpend(engine, page, signature, estimateUsd);
+  // PR 4 (Wave B incremental derivation, transcripts): an unpriced model reserves the ceiling estimate, so a refusal under it is the missing price's.
+  const model = signature.slice(signature.indexOf(':') + 1);
+  const unpriced = reservationCostUsd(model, 'chat', 1, 1, opts.pricingOverrides) === null ? { unpricedModel: model } : {};
+  if (decision.kind === 'refused') return { refused: decision, ...unpriced };
+  if (decision.kind === 'unmetered') return { value: await call() };
+  const tracker = new MeteredStepTracker({ label: `page-spend:${signature}`, pricingOverrides: opts.pricingOverrides, providerRetries: 0 }, getCurrentBudgetTracker(), opts.pricingOverrides);
+  try {
+    const value = await withBudgetTracker(tracker, call);
+    return { value, ...(tracker.unpricedAttempts > 0 ? { unpricedModel: model } : {}) };
+  } finally {
+    await decision.grant.settle({ ok: tracker.billedAttempts > 0, usd: tracker.unpricedAttempts > 0 ? decision.grant.reservedUsd : tracker.billedUsd });
+  }
 }
 
 export interface PageBudgetReport { slug: string; source_id: string; state: Exclude<PageBudgetState, 'open'>; reason: string | null;
@@ -186,9 +391,10 @@ export function estimatePageEmbedUsd(chars: number, signature: string | null | u
 }
 
 /** Held and capped pages with their stale chunk counts (`gbrain embed --held`); `limit: null` lists every one. */
-export async function listBudgetLimitedPages(engine: Pick<BrainEngine, 'executeRaw'>, opts: { state?: 'held' | 'capped'; sourceId?: string; limit?: number | null } = {}): Promise<PageBudgetReport[]> {
+export async function listBudgetLimitedPages(engine: Pick<BrainEngine, 'executeRaw' | 'getConfigValues'>, opts: { state?: 'held' | 'capped'; sourceId?: string; limit?: number | null } = {}): Promise<PageBudgetReport[]> {
   const params: unknown[] = [opts.limit === undefined ? 1000 : opts.limit];
-  const filters = [budgetRowAppliesFilter('b', 'p'), 'p.deleted_at IS NULL'];
+  // #7185: an embed_skip page is never embedded, so a hold on one (a backfill rewrite that did not land) is not approvable work.
+  const filters = [budgetRowAppliesFilter('b', 'p'), 'p.deleted_at IS NULL', `NOT (COALESCE(p.frontmatter, '{}'::jsonb) ? 'embed_skip')`];
   if (opts.state) filters.push(`b.state = $${params.push(opts.state)}`);
   if (opts.sourceId) filters.push(`p.source_id = $${params.push(opts.sourceId)}`);
   const pending = `(CASE WHEN p.body_storage = 'segmented' THEN cc.${quoteIdentifier((await embeddingWriteTarget(engine)).column.name)} IS NULL ELSE cc.embedded_at IS NULL END)`;
@@ -200,16 +406,33 @@ export async function listBudgetLimitedPages(engine: Pick<BrainEngine, 'executeR
   return rows.map(row => ({ ...row, spent_usd: Number(row.spent_usd), cap_usd: row.cap_usd === null ? null : Number(row.cap_usd), pending_chunks: Number(row.pending_chunks), pending_chars: Number(row.pending_chars) }));
 }
 
-/** Run the provider call under a grant: booked as spent once it returns, released if it throws. */
-export async function spendGrant<T>(grant: PageEmbedGrant | undefined, call: () => Promise<T>): Promise<T> {
+/** Run the provider call under a grant: booked as spent once it returns, in proportion to the vectors a stopped or failed call still paid for, released if there are none. */
+export async function spendGrant<T>(grant: Pick<PageEmbedGrant, 'settle'> | undefined, call: () => Promise<T>): Promise<T> {
   if (!grant) return call();
   try {
     const out = await call();
-    await grant.settle({ ok: true });
+    const partial = out && typeof out === 'object' && 'partial' in out ? (out as { partial?: PartialEmbedProgress }).partial : undefined;
+    await grant.settle(partial && partial.completed > 0 ? { ok: true, completed: partial.vectors.map(v => v !== null) } : { ok: true });
     return out;
   } catch (error) {
-    await grant.settle({ ok: false }).catch(() => {});
+    const paid = paidEmbedInputs(error);
+    await grant.settle(paid ? { ok: true, completed: paid } : { ok: false }).catch(() => {});
     throw error;
+  }
+}
+
+/**
+ * spendGrant for a page's chunk texts that keeps what a failed call already paid for (#12110): the vectors, null where one
+ * is missing, and the error to act on once they are installed. A call that paid for no vector throws.
+ */
+export async function spendGrantKeepingPaid(grant: Parameters<typeof spendGrant>[0], inputs: number,
+  call: () => Promise<Float32Array[]>): Promise<{ vectors: (Float32Array | null)[]; stopped?: unknown }> {
+  try {
+    return { vectors: await spendGrant(grant, call) };
+  } catch (error) {
+    const vectors = keptEmbedVectors(error, inputs);
+    if (!vectors || isAIInvocationPolicyError(error)) throw error;
+    return { vectors, stopped: error };
   }
 }
 
@@ -227,7 +450,7 @@ async function pageApproveCommand(page: { slug: string; source_id?: string }, wa
  * otherwise `chunks` is the batch to embed, every candidate on an unmetered page.
  */
 export async function meterPageBatch<C extends { chunk_index: number; chunk_text: string }>(engine: BrainEngine, page: BudgetPage & { slug: string; source_id?: string },
-  candidates: readonly C[], opts: { signature?: string | null; approvedCapUsd?: number; announceHeld?: boolean }): Promise<{ grant?: PageEmbedGrant; chunks: C[] } | null> {
+  candidates: readonly C[], opts: { signature?: string | null; approvedCapUsd?: number; announceHeld?: boolean; liftPaidCallsOff?: boolean }): Promise<{ grant?: PageEmbedGrant; chunks: C[] } | null> {
   const decision = await planPageEmbedding(engine, page, candidates, opts);
   if (decision.kind === 'unmetered') return { chunks: [...candidates] };
   if (decision.kind === 'held') {
@@ -316,4 +539,16 @@ export function sizeStateLines(tally: SyncSizeStates | undefined): string[] {
   const lines = tally.pages.slice(0, 20).map(p => `  Size ${p.path ?? p.slug} (${p.bytes} bytes): ${what(p)}.`);
   if (tally.total > lines.length) lines.push(`  ... and ${tally.total - lines.length} more large or embed_skip page(s) (--json lists the first ${tally.pages.length}).`);
   return lines;
+}
+
+/**
+ * The receipt a segmented derivation occurrence carries when its model has no price (PR 4, Wave B incremental
+ * derivation): an unread_windows receipt the cap stopped under the model's ceiling estimate says reason `unpriced_model`
+ * and the model; a finished one that booked a reservation for an unpriced call is `{ kind: 'unpriced_model', model }`.
+ * Doctor derivation_unpriced_model reads both. `stop` is the run's stop reason; `unread` the windows left, if any.
+ */
+export function unpricedModelReceipt(pipeline: string, model: string | null, stop: string | null,
+  unread: { windows_read: number; windows_total: number } | null): Record<string, unknown> | null {
+  if (unread) return { kind: 'unread_windows', pipeline, reason: model && stop === 'cap_reached' ? 'unpriced_model' : stop, ...unread, ...(model ? { model } : {}) };
+  return model ? { kind: 'unpriced_model', pipeline, model } : null;
 }

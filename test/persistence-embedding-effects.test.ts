@@ -16,6 +16,7 @@ import { publishMutation } from '../src/core/persistence/coordinator.ts';
 import { installPageEmbeddings, installPageProjection, readProjectionSnapshot } from '../src/core/page-state/projections.ts';
 import { MAX_RATE_LIMIT_RETRIES } from '../src/core/embed-retry.ts';
 import { AIConfigError } from '../src/core/ai/errors.ts';
+import { __setEmbedTransportForTests, configureGateway, resetGateway } from '../src/core/ai/gateway.ts';
 import { invokeAI, isAIInvocationPolicyError, withAIInvocationGuard } from '../src/core/ai/invocation-guard.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { testBackends } from './helpers/test-backends.ts';
@@ -156,6 +157,34 @@ for (const kind of testBackends()) {
       expect((await engine.executeRaw<{ embedded_at: string }>('SELECT embedded_at::text FROM content_chunks WHERE page_id=$1 AND chunk_index=0', [f.snapshot.page.id]))[0].embedded_at).toBe(before.embedded_at);
     });
 
+    check('#12110: an attempt that fails after a hundred paid chunks keeps them, and its retry sends only the rest', async () => {
+      const f = await fixture();
+      const prepared = (await readProjectionSnapshot(engine, 'page', f.sourceId))!;
+      const texts = Array.from({ length: 130 }, (_, i) => `Part ${i}`);
+      await installPageProjection(engine, prepared, texts.map((chunk_text, chunk_index) => ({ chunk_index, chunk_source: 'compiled_truth' as const, chunk_text })), { seal: true });
+      const answered: string[] = [];
+      let requests = 0;
+      configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: { OPENAI_API_KEY: 'sk-test-fake' } });
+      __setEmbedTransportForTests((async ({ values }: { values: string[] }) => {
+        if (++requests === 2) throw Object.assign(new Error('Service unavailable'), { statusCode: 503 });
+        answered.push(...values);
+        return { embeddings: values.map(() => Array.from({ length: 1536 }, () => 0.5)), usage: { tokens: values.length } };
+      }) as never);
+      const embedded = async () => (await engine.executeRaw<{ n: number }>('SELECT count(embedding)::int AS n FROM content_chunks WHERE page_id=$1', [f.snapshot.page.id]))[0]!.n;
+      const attempt = () => runPersistenceEffects(engine, { engine: engine.kind }, { hostId: localHostId(), limit: 1 });
+      try {
+        await attempt();
+        expect(await embedded()).toBe(100);
+        expect((await state(f.effectId)).state).not.toBe('committed');
+        expect((await engine.executeRaw<{ s: string | null }>('SELECT embedding_signature AS s FROM pages WHERE id=$1', [f.snapshot.page.id]))[0]!.s).toBeNull();
+        await due(f.effectId);
+        await attempt();
+      } finally { __setEmbedTransportForTests(null); resetGateway(); }
+      expect((await state(f.effectId)).state).toBe('committed');
+      expect(await embedded()).toBe(130);
+      expect(answered.sort()).toEqual([...texts].sort());
+    });
+
     check('a partial synopsis projection rebuilds every chunk before demoting the page to title context', async () => {
       const f = await fixture();
       await engine.updatePageContextualRetrievalState('page', f.sourceId, 'per_chunk_synopsis', 'old-synopsis');
@@ -262,6 +291,36 @@ for (const kind of testBackends()) {
       expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
     });
 
+    check('#7772 a stop signal that fires in the invocation preflight retries as embedding_aborted, not budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      let failure: unknown;
+      await run(async () => {
+        controller.abort(new Error('consumer stopped'));
+        try { return await invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null); }
+        catch (error) { failure = error; throw error; }
+      }, controller.signal);
+      expect(calls).toBe(0);
+      expect(isAIInvocationPolicyError(failure)).toBe(true);
+      expect(await state(f.effectId)).toMatchObject({ state: 'queued', attempts: 1, error_code: 'embedding_aborted' });
+      await due(f.effectId);
+      await run(async () => { calls++; return vectors(); });
+      expect(calls).toBe(1);
+      expect(await state(f.effectId)).toMatchObject({ state: 'committed', attempts: 2 });
+    });
+
+    check('#7772 a real admission refusal while the stop signal is live still fails as budget-refused', async () => {
+      const f = await fixture();
+      const controller = new AbortController();
+      let calls = 0;
+      await withAIInvocationGuard(async () => { throw new Error('budget refused'); }, () => run(async () =>
+        invokeAI({ operation: 'embed', kind: 'embedding', model }, async () => { calls++; return vectors(); }, () => null), controller.signal));
+      expect(controller.signal.aborted).toBe(false);
+      expect(calls).toBe(0);
+      expect(await state(f.effectId)).toMatchObject({ state: 'failed', attempts: 1, error_code: 'embedding_budget_refused' });
+    });
+
     check('rate-limit failures retain the existing provider-hint backoff', async () => {
       const f = await fixture();
       await run(async () => { throw Object.assign(new Error('Please try again in 120s'), { status: 429 }); });
@@ -317,9 +376,9 @@ for (const kind of testBackends()) {
       const successor = randomUUID();
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;
@@ -414,9 +473,9 @@ for (const kind of testBackends()) {
             if (boundary === 'policy' && inject && name === 'embedding_disabled') storageFailure();
             return target.getConfig(name);
           };
-          if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-            if (boundary === 'renewal' && inject && args[0].includes('UPDATE persistence_effects SET claim_expires_at')) storageFailure();
-            return target.executeRawDirect(...args);
+          if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+            if (boundary === 'renewal' && inject) storageFailure();
+            return target.renewEffectClaim(...args);
           };
           const value = Reflect.get(target, key, target);
           return typeof value === 'function' ? value.bind(target) : value;
@@ -528,9 +587,9 @@ for (const kind of testBackends()) {
     if (kind === 'postgres') check('success, provider failure, cancellation and invalid vectors all stop the heartbeat', async () => {
       let renewals = 0;
       const observed = new Proxy(engine, { get(target, key) {
-        if (key === 'executeRawDirect') return async (...args: Parameters<BrainEngine['executeRawDirect']>) => {
-          if (args[0].includes('UPDATE persistence_effects SET claim_expires_at')) renewals++;
-          return target.executeRawDirect(...args);
+        if (key === 'renewEffectClaim') return async (...args: Parameters<BrainEngine['renewEffectClaim']>) => {
+          renewals++;
+          return target.renewEffectClaim(...args);
         };
         const value = Reflect.get(target, key, target);
         return typeof value === 'function' ? value.bind(target) : value;

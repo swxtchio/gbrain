@@ -71,7 +71,12 @@ the generated shell script could not carry safely (`skipped, source path
 contains a line terminator; refusing to install hook`), or `.githooks/` /
 `.githooks/pre-commit` is a symlink (`Refusing to write through a symlink: …`
 — the installer never writes or removes through the link; the other sources
-still install).
+still install). A clone whose own (`--local`) config sets `core.hooksPath` to
+`/dev/null` (a URL source a remote caller added: hooks off on purpose) is also
+skipped (`skipped — hooks are off in this clone's own config …`) with nothing
+written, `--force` included; a global or system `/dev/null` value does not
+count, and neither do inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_CONFIG*`
+variables.
 
 ## Bypass
 
@@ -138,7 +143,8 @@ agent writes a page         git commit                 doctor scan
                                                              ↓
                                                   `gbrain frontmatter validate
                                                    <source-path> --fix`
-                                                   (writes .bak backups)
+                                                   (shows the changes; --yes writes
+                                                   them, with backups)
 ```
 
 The hook is the write-time gate; doctor is the audit gate; the CLI is the

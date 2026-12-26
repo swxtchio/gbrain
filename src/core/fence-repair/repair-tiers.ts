@@ -18,7 +18,8 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { resolveStrictEntityReference } from '../entities/resolve.ts';
-import { chatCallUsd, estimateChatCallUsd, type DailyLedger } from '../budget/daily-ledger.ts';
+import { measuredInputTokens } from '../budget/chat-usage.ts';
+import { estimateChatCallUsd, settleChatAnswerUsd, type DailyLedger } from '../budget/daily-ledger.ts';
 import type { PricingOverrides } from '../budget/reservation-cost.ts';
 import type { NoPricingGuidance } from '../budget/no-pricing.ts';
 import type { CapSource } from '../consent.ts';
@@ -29,8 +30,9 @@ import { extractRawRows } from './raw-rows.ts';
 import { scanCanonicalFences } from './refusal.ts';
 import { GATE_REASONS, renderFenceFix, type FenceMessageLocation } from './reasons.ts';
 import { residualLocation } from './tier1.ts';
+import { quoteMarkerStep } from './quote-markers.ts';
 import { validateFenceRepair } from './validate.ts';
-import { callTier3, FENCE_REPAIR_PROMPT_VERSION, spliceTier3, tier3Requests, tier3TokenBudget, TIER3_REASONS, type Tier3Request, type Tier3Table } from './llm.ts';
+import { callTier3, correctionMessage, FENCE_REPAIR_PROMPT_VERSION, spliceTier3, tier3Requests, tier3TokenBudget, TIER3_REASONS, type Tier3Request, type Tier3Table } from './llm.ts';
 import { callTailClassifier, TAIL_PROMPT_VERSION, tailRequest, tailTokenBudget, type TailRequest } from './llm-tail.ts';
 import type { FenceCtx, FenceFix, FenceIssue, FencePage, FenceReason, GateLetter } from './types.ts';
 import type { FenceTarget } from './repair-io.ts';
@@ -92,7 +94,20 @@ export interface AnalyzeOpts {
 }
 
 export async function analyzeFences(engine: BrainEngine, target: FenceTarget, opts: AnalyzeOpts): Promise<FenceAnalysis> {
-  const page = target.page;
+  const plain = await analyzePage(engine, target, target.page, opts);
+  if (plain.status === 'clean' || plain.status === 'proposal') return plain;
+  // #8059: a page held for a marker quoted in prose is analyzed again with the mentions wrapped in backticks. The quote edit
+  // carries its own row and privacy proof (quote-markers.ts), the rest is validated against the quoted page, and only a
+  // free proposal replaces the plain verdict: a page that would still need a person or the model keeps it.
+  const quoted = quoteMarkerStep(target.page);
+  if (!quoted.fixes.length) return plain;
+  const rest = await analyzePage(engine, target, quoted.page, opts);
+  if (rest.status === 'proposal') return { ...rest, fixes: [...quoted.fixes, ...rest.fixes] };
+  const ctx = { ...target.ctx, ...(opts.approveTailExposure ? { approveTailExposure: true } : {}) };
+  return rest.status === 'clean' && settled(quoted.page, ctx) ? { status: 'proposal', tier: 'deterministic', after: quoted.page, fixes: quoted.fixes, ctx } : plain;
+}
+
+async function analyzePage(engine: BrainEngine, target: FenceTarget, page: FencePage, opts: AnalyzeOpts): Promise<FenceAnalysis> {
   if (!scanCanonicalFences(page).defects.length) return { status: 'clean' };
   let ctx: FenceCtx = { ...target.ctx, ...(opts.approveTailExposure ? { approveTailExposure: true } : {}), ...(opts.tailProse ? { tailProse: opts.tailProse } : {}) };
   let base = safeNormalizeFences(page, ctx);
@@ -242,8 +257,8 @@ export async function runTier3(target: FenceTarget, initial: Extract<FenceAnalys
         await deps.store.settled(claim).then(r => { if (r.ok) claim = r.claim; });
         return transient('ledger_unavailable', 'The spend ledger refused to dispatch the reservation, so no model call was made.');
       }
-      const answer = await callTailClassifier(req, { model: deps.model, timeoutMs: deps.timeoutMs });
-      const actual = answer.result ? chatCallUsd(deps.model, { inputTokens: answer.result.usage.input_tokens, outputTokens: answer.result.usage.output_tokens }, deps.overrides).usd : estimate;
+      const answer = await callTailClassifier(req, { model: deps.model, timeoutMs: deps.timeoutMs, maxRetries: 0 });
+      const actual = settleChatAnswerUsd(deps.model, answer, reserved.reservation.estimateUsd, deps.overrides, budget);
       const settle = await deps.ledger.settle(reserved.reservation.id, actual);
       spent += settle.settled ? settle.actualUsd : actual;
       const done = await deps.store.settled(claim);
@@ -263,12 +278,22 @@ export async function runTier3(target: FenceTarget, initial: Extract<FenceAnalys
     analysis = { ...next, requests: next.requests };
   }
   let correction: { index: number; gate: GateLetter; rows: number[] } | null = null;
+  const measuredInputByRequest = new Map<number, number>();
   for (let round = 0; round < 2; round++) {
     const indexes = correction ? [correction.index] : analysis.requests.map((_, i) => i);
     for (const index of indexes) {
       const req = analysis.requests[index]!;
       const prior = correction ? tables.get(index)!.text : undefined;
-      const budget = tier3TokenBudget(req, deps.model, prior !== undefined ? { answer: prior } : undefined);
+      const baseBudget = tier3TokenBudget(req, deps.model);
+      const rawBudget = prior !== undefined ? tier3TokenBudget(req, deps.model, { answer: prior }) : baseBudget;
+      const measuredBase = correction ? (measuredInputByRequest.get(index) ?? 0) : 0;
+      const corrSuffix = correction
+        ? Math.max(1, rawBudget.inputTokens - baseBudget.inputTokens,
+            Math.ceil((prior!.length + correctionMessage(correction.gate, correction.rows).length) / 3) + 16)
+        : 0;
+      const budget = measuredBase > 0
+        ? { ...rawBudget, inputTokens: Math.max(rawBudget.inputTokens, measuredBase + corrSuffix) }
+        : rawBudget;
       const quote = estimateChatCallUsd({ model: deps.model, inputTokens: budget.inputTokens, maxOutputTokens: budget.maxOutputTokens, overrides: deps.overrides, capSource: deps.capSource });
       if (!quote.ok) return transient('no_pricing', `A spend cap is set but gbrain has no price for ${deps.model}; no call was made.`, { guidance: quote.guidance });
       const estimate = quote.quote.usd;
@@ -298,8 +323,10 @@ export async function runTier3(target: FenceTarget, initial: Extract<FenceAnalys
         await deps.store.settled(claim).then(r => { if (r.ok) claim = r.claim; });
         return transient('ledger_unavailable', 'The spend ledger refused to dispatch the reservation, so no model call was made.');
       }
-      const answer = await callTier3(req, { model: deps.model, timeoutMs: deps.timeoutMs, ...(correction ? { correction: { answer: prior!, gate: correction.gate, rows: correction.rows } } : {}) });
-      const actual = answer.result ? chatCallUsd(deps.model, { inputTokens: answer.result.usage.input_tokens, outputTokens: answer.result.usage.output_tokens }, deps.overrides).usd : estimate;
+      const answer = await callTier3(req, { model: deps.model, timeoutMs: deps.timeoutMs, maxRetries: 0, ...(correction ? { correction: { answer: prior!, gate: correction.gate, rows: correction.rows } } : {}) });
+      const measuredIn = measuredInputTokens(answer.result?.usage);
+      if (!correction && measuredIn > 0) measuredInputByRequest.set(index, Math.max(measuredInputByRequest.get(index) ?? 0, measuredIn));
+      const actual = settleChatAnswerUsd(deps.model, answer, reserved.reservation.estimateUsd, deps.overrides, budget);
       const settle = await deps.ledger.settle(reserved.reservation.id, actual);
       spent += settle.settled ? settle.actualUsd : actual;
       const done = await deps.store.settled(claim);

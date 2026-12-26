@@ -58,7 +58,7 @@ export function resolvePacedEmbedAdmission(
     try {
       const pool = engine.getPoolDiagnostics?.()?.poolMax;
       if (typeof pool === 'number' && Number.isInteger(pool) && pool > 0) poolCapacity = pool;
-    } catch { /* optional diagnostics must never stop embedding */ }
+    } catch { /* silent-read-ok: diagnostics are advisory; the configured pool cap still applies */ }
   }
   const requested = Math.max(1, Math.floor(pace.maxConcurrency));
   const workerCeiling = opts.workerConcurrency ?? resolveEmbedConcurrency('pglite', requested, env);

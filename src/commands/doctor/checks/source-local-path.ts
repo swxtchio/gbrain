@@ -33,7 +33,7 @@ export async function sourceLocalPathCheck(
     sources = await engine.executeRaw<SourcePathRow>(
       `SELECT id, local_path FROM sources WHERE archived = false ORDER BY id`,
     );
-  } catch {
+  } catch { // capability-refusal-ok: an unavailable inventory is reported as an explicit doctor warning.
     return {
       name: 'source_local_path_resolvable',
       status: 'warn',

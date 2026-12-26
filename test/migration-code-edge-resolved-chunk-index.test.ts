@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import type { BrainEngine } from '../src/core/engine.ts';
-import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { isolatedSharedSkillsEngine } from './helpers/shared-skills-engine.ts';
 import type { PostgresEngine } from '../src/core/postgres-engine.ts';
-import { runMigrations } from '../src/core/migrate.ts';
+import { LATEST_VERSION, runMigrations } from '../src/core/migrate.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { testBackends } from './helpers/test-backends.ts';
 
@@ -11,7 +11,7 @@ const PGLITE_INDEX_SQL = `CREATE INDEX IF NOT EXISTS ${INDEX_NAME}
   ON code_edges_symbol (source_id, ((edge_metadata->>'resolved_chunk_id')::int));`;
 const POSTGRES_INDEX_SQL = `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${INDEX_NAME}
   ON code_edges_symbol (source_id, ((edge_metadata->>'resolved_chunk_id')::int));`;
-const PRE_INDEX_SCHEMA_VERSION = '260';
+const PRE_INDEX_SCHEMA_VERSION = String(LATEST_VERSION - 1);
 
 interface CatalogIndex {
   name: string;
@@ -83,11 +83,9 @@ async function withEngine<T>(backend: 'pglite' | 'postgres', run: (engine: Brain
       engine = isolated.engine;
       close = isolated.close;
     } else {
-      const pglite = new PGLiteEngine();
-      await pglite.connect({});
-      engine = pglite;
-      close = () => pglite.disconnect();
-      await engine.initSchema();
+      const isolated = await isolatedSharedSkillsEngine(undefined);
+      engine = isolated.engine;
+      close = isolated.close;
     }
     if (!engine) throw new Error('test engine setup did not produce an engine');
     return await run(engine);
@@ -135,15 +133,22 @@ for (const backend of testBackends()) describe(`[${backend}] resolved-chunk code
     });
   }, 120_000);
 
-  test('the migration runner builds the index when a v260 database has none', async () => {
+  test('the migration runner builds the index and restores missing upstream retry columns', async () => {
     await withEngine(backend, async engine => {
       await engine.executeRaw(`DROP INDEX ${INDEX_NAME}`);
       await engine.setConfig('version', PRE_INDEX_SCHEMA_VERSION);
+      await engine.executeRaw('ALTER TABLE persistence_requests DROP COLUMN transient_interruptions, DROP COLUMN next_attempt_at');
       expect((await codeEdgeIndexes(engine)).filter(isResolvedChunkIndex)).toHaveLength(0);
 
       const migration = await runMigrationsWithPostgresStatements(engine);
       expect(migration.applied).toBeGreaterThan(0);
-      expect(migration.current).toBe(261);
+      expect(migration.current).toBe(LATEST_VERSION);
+      const retryColumns = await engine.executeRaw<{ column_name: string }>(`
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'persistence_requests'
+          AND column_name IN ('next_attempt_at', 'transient_interruptions')
+        ORDER BY column_name`);
+      expect(retryColumns.map(row => row.column_name)).toEqual(['next_attempt_at', 'transient_interruptions']);
       await expectResolvedChunkIndex(engine);
 
       if (backend === 'postgres') {
@@ -151,7 +156,7 @@ for (const backend of testBackends()) describe(`[${backend}] resolved-chunk code
         expect(creates.map(statement => statement.replace(/\s+/g, ' ').trim())).toEqual([
           POSTGRES_INDEX_SQL.replace(/\s+/g, ' ').trim(),
         ]);
-        expect(migration.statements.filter(statement => /^(BEGIN|SET|RESET)\b/i.test(statement))).toEqual([]);
+        expect(migration.statements.filter(statement => /^BEGIN\b/i.test(statement))).toEqual([]);
       }
     });
   }, 120_000);

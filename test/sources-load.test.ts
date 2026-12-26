@@ -5,6 +5,7 @@
  * defensive fallback when legacy brains lack the `archived` column.
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { gbrainPath } from '../src/core/config.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import {
@@ -212,6 +213,12 @@ describe('sourceLocalPathSkipWarning', () => {
     expect(asked).toEqual([]);
     expect(warn).toContain("source 'legacy'");
     expect(warn).toContain('relative local_path');
+    // /ship coverage audit (GBRA-207, #7630).
+    // Value: protects=the skip names the fix that works (sources set-path <id> <absolute-directory>), never "run gbrain sync once to self-heal";
+    //   fails_when=the advice reverts to the pre-#7630 sync self-heal, which now refuses sync_anchor_relative; why_new=no test read the advice
+    //   (only "relative local_path" and "cannot be resolved from a daemon"); seam=none; no_claim=none beyond protects
+    expect(warn).toContain("gbrain sources set-path legacy <absolute-directory>");
+    expect(warn).not.toContain('self-heal');
   });
 
   test('skips absolute paths missing from this machine', () => {
@@ -221,15 +228,26 @@ describe('sourceLocalPathSkipWarning', () => {
     expect(warn).toContain('does not exist on this machine');
   });
 
-  test('allows missing managed remote clones to reach sync recovery', () => {
+  test('allows missing managed remote clones inside $GBRAIN_HOME/.gbrain/clones/ to reach sync recovery', () => {
     expect(
       sourceLocalPathSkipWarning(
         'managed',
-        '/missing/managed',
+        gbrainPath('clones', 'managed'),
         () => false,
         { remote_url: 'https://github.com/example/repo', managed_clone: true },
       ),
     ).toBeNull();
+  });
+
+  test('skips missing external paths even when stale managed_clone:true is set (#13013)', () => {
+    const warn = sourceLocalPathSkipWarning(
+      'stale-external',
+      '/missing/user-dir',
+      () => false,
+      { remote_url: 'https://github.com/example/repo', managed_clone: true },
+    );
+    expect(warn).toContain("source 'stale-external'");
+    expect(warn).toContain('does not exist on this machine');
   });
 
   test('still skips missing unowned remote-url paths', () => {

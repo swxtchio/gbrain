@@ -1,4 +1,9 @@
-import type { AuthInfo } from '../ops/contract.ts';
+import type { AuthInfo, Operation, OperationMeta } from '../ops/contract.ts';
+import { isCallable, publishGatesFromDisabled } from '../ops/callable.ts';
+import { opAllowedForBoundClient } from '../ops/context.ts';
+import { attestableOp } from '../access/actor.ts';
+import { currentCallerAccess } from '../search/private-visibility.ts';
+import { grantedCompatOpsForAuth, isMcpSurface, surfaceWiderThan, type McpSurface, type ToolPackName } from '../../mcp/surface.ts';
 import { hasScope, operationScopesAllowed } from '../scope.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
@@ -6,9 +11,11 @@ import { TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_MIN_SECONDS, normalizeGrantBrain, vali
 import { shellQuote } from '../mcp-registration.ts';
 import type { CatalogProvenance } from '../grants/profiles.ts';
 import type { Action, Notice } from '../agent-output.ts';
-import { EXECUTION_PREREQUISITES, requiresExplicitApproval } from '../ops/execution-prerequisites.ts';
+import { EXECUTION_PREREQUISITES, addedOnlyByName, requiresExplicitApproval } from '../ops/execution-prerequisites.ts';
+import { NO_SOURCES } from '../source-id.ts';
+import { EPISODE_QUERY_OP_NAME, episodesCallerEligible } from '../episodes/caller-policy.ts';
 
-type GrantSurface = 'verbs' | 'starter' | 'full';
+type GrantSurface = 'verbs' | 'core' | 'starter' | 'full';
 
 /** Keep valid bindings implicit so a repair preview cannot replace unrelated
  * restrictions. Missing authority is an operator choice, never a default. */
@@ -66,8 +73,14 @@ export interface GrantGapInput {
   grantProjectionDegraded?: boolean;
   /** The client's own stored surface (`oauth_clients.surface`); null = none. */
   clientSurface: GrantSurface | null;
+  /** Who pinned `clientSurface` ('operator', 'install', 'self', etc.); null = none. */
+  clientSurfaceSetBy?: string | null;
+  /** Stored grant profile name (e.g. 'delegating-agent'); null = none. */
+  grantProfile?: string | null;
   /** The narrowest surface the server proves it applies to this grant; null = none proven. */
   serverSurface: GrantSurface | null;
+  /** Real transport ceiling (distinct from `serverSurface`, which can hold a DCR default); null = unspecified. */
+  surfaceCeiling?: GrantSurface | null;
   /** Operations a server publish gate disables; never counted as eligible. */
   disabled: ReadonlySet<string>;
 }
@@ -99,15 +112,27 @@ export interface GrantGaps {
 export interface GrantPrerequisite { operation: string; prerequisite: string; fix: string }
 
 export async function grantOperationGaps(input: GrantGapInput): Promise<GrantGaps> {
-  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface }] = await Promise.all([
+  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface, grantedCompatOpsForAuth }] = await Promise.all([
     import('../operations.ts'), import('../../mcp/surface.ts'),
   ]);
   const fence = { boundSlugPrefixes: input.boundSlugPrefixes, fenceProjectionDegraded: input.fenceProjectionDegraded, grantProjectionDegraded: input.grantProjectionDegraded };
-  const eligible = operations.filter(op => !op.localOnly && !input.disabled.has(op.name)
+  const named = new Set(input.allowedOperations ?? []);
+  const eligible = operations.filter(op => !op.localOnly && !input.disabled.has(op.name) && (!addedOnlyByName(op.name) || named.has(op.name))
     && operationScopesAllowed([...input.scopes], op) && opAllowedForBoundClient(fence, op));
+  const compatCeiling = input.surfaceCeiling !== undefined
+    ? (input.surfaceCeiling ?? undefined)
+    : (input.serverSurface ?? undefined);
+  const compatAuth = {
+    scopes: input.scopes,
+    allowedOperations: input.allowedOperations,
+    surface: input.clientSurface,
+    surfaceSetBy: input.clientSurfaceSetBy ?? null,
+    grantProfile: input.grantProfile ?? null,
+  };
   const outside = (surface: GrantSurface | null): string[] => {
     if (!surface || surface === 'full') return [];
-    const listed = new Set(filterOpsForSurface(eligible, surface).map(op => op.name));
+    const extraOps = grantedCompatOpsForAuth(compatAuth, surface, compatCeiling);
+    const listed = new Set(filterOpsForSurface(eligible, surface, undefined, extraOps).map(op => op.name));
     return eligible.filter(op => !listed.has(op.name)).map(op => op.name);
   };
   const snapshot = input.allowedOperations ? new Set(input.allowedOperations) : null;
@@ -168,18 +193,21 @@ export type RescopeTarget = { kind: 'oauth_client'; id: string } | { kind: 'lega
 
 /**
  * The host commands that lift snapshot and client-pin blockers. They differ by
- * credential type: tokens refresh their snapshot (`--refresh-operations`
- * previews, `--add` widens by exactly the named operations); clients have no
- * refresh, so they take an explicit `--operations` list plus `--surface full`
- * when their stored surface blocks too. `operations` fills the list; null
- * leaves the `<OPERATIONS>` placeholder for the owner to choose. `all` is the
+ * credential type: tokens refresh their snapshot (`--add` widens by exactly
+ * the named operations); clients have no refresh, so they take an explicit
+ * `--operations` list plus `--surface full` when their stored surface blocks
+ * too. Each preview is the apply command with `--dry-run`, so it prints the
+ * grant before and after. `operations` fills the list; null leaves the
+ * `<OPERATIONS>` placeholder for the owner to choose, and a token's preview is
+ * then a bare `--refresh-operations` listing the candidates. `all` is the
  * disclosed no-snapshot choice, never the default repair.
  */
 export function grantRescopeArgvs(target: RescopeTarget, gaps: Pick<GrantGaps, 'snapshotExcluded' | 'pinExcluded'> & Partial<Pick<GrantGaps, 'approvalExcluded'>>, operations: string | null) {
   const value = operations ?? '<OPERATIONS>';
   if (target.kind === 'legacy_token') {
     const base = ['gbrain', 'auth', 'rescope', ...target.flag];
-    return { preview: [...base, '--refresh-operations'], apply: [...base, '--refresh-operations', '--add', value],
+    const apply = [...base, '--refresh-operations', '--add', value];
+    return { preview: operations === null ? [...base, '--refresh-operations'] : [...apply, '--dry-run'], apply,
       all_operations: [...base, '--reset-default', 'operations', '--dry-run'] };
   }
   const base = ['gbrain', 'auth', 'rescope', '--client', target.id];
@@ -280,7 +308,10 @@ export function grantBlockedNotice(d: GrantDiagnosis, opts: { refused: boolean }
   const reachable = d.blockers.filter(b => b.blocker !== 'scope');
   const scope = d.blockers.find(b => b.blocker === 'scope') as { missing_scopes: string[] } | undefined;
   const parts: string[] = [];
-  if (reachable.length && d.unreachable_count > 0) {
+  // GBRA-585: a snapshot whose left-out operations all existed when it was written is the owner's narrowing (a guest
+  // broker's --operations), so a call it can make carries no widen nudge; a refused call still says why.
+  const deliberate = d.grant_age.state === 'provenance_recorded' && d.grant_age.predates_count === 0 && reachable.every(b => b.blocker === 'operation_snapshot');
+  if (reachable.length && d.unreachable_count > 0 && (opts.refused || !deliberate)) {
     const n = d.unreachable_count;
     const age = 'statement' in d.grant_age ? ` ${d.grant_age.statement}` : '';
     parts.push(`This connection's grant cannot call ${n} operation${n === 1 ? '' : 's'} its scopes allow, blocked by ${reachable.map(blockerPhrase).join(' and by ')} (counted per blocker; an operation can sit behind more than one).${age}`
@@ -313,29 +344,94 @@ export async function resolveGrantDiagnosis(auth: AuthInfo, engine: BrainEngine,
   const gaps = await grantOperationGaps({
     scopes: auth.scopes, allowedOperations, boundSlugPrefixes: auth.boundSlugPrefixes,
     fenceProjectionDegraded: auth.fenceProjectionDegraded, grantProjectionDegraded: auth.grantProjectionDegraded,
-    clientSurface, serverSurface, disabled: opts.disabled ?? await disabledOpsForPublishGates(engine, config),
+    clientSurface, clientSurfaceSetBy: auth.surfaceSetBy ?? null, grantProfile: auth.grantProfile ?? null,
+    serverSurface, surfaceCeiling: opts.surfaceCeiling ?? null,
+    disabled: opts.disabled ?? await disabledOpsForPublishGates(engine, config),
   });
   const principal = auth.principal;
   const provenance = principal?.kind === 'oauth_client' && allowedOperations && gaps.snapshotExcluded.length
     ? await readClientCatalogProvenance(engine, principal.id, allowedOperations) : null;
   const target: RescopeTarget | null = !principal ? null
     : principal.kind === 'oauth_client' ? { kind: 'oauth_client', id: principal.id } : { kind: 'legacy_token', flag: ['--id', principal.id] };
-  return describeGrantDiagnosis(gaps, { hasSnapshot: allowedOperations !== null, provenance, clientSurface,
-    clientSurfaceSetBy: auth.surfaceSetBy ?? null, serverSurface, target });
+  // GBRA-218: the member identity the credential reads as (member, groups, may_act_for).
+  const { credentialAccessView } = await import('../access/caller.ts');
+  const { member, groups, may_act_for } = await credentialAccessView(engine, auth);
+  return { ...describeGrantDiagnosis(gaps, { hasSnapshot: allowedOperations !== null, provenance, clientSurface,
+    clientSurfaceSetBy: auth.surfaceSetBy ?? null, serverSurface, target }), member, groups, may_act_for };
 }
 
-/** Same filters as dispatch/tool advertisement, evaluated once per discovery
- * request. Imports stay lazy because whoami lives in the operation registry. */
-export async function resolveAuthCapabilities(auth: AuthInfo, engine: BrainEngine, config: GBrainConfig, opts: { surfaceCeiling?: GrantSurface } = {}) {
-  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface, isMcpSurface }, { disabledOpsForPublishGates }, { grantCatalog }] = await Promise.all([
-    import('../operations.ts'), import('../../mcp/surface.ts'), import('../../mcp/publish-gates.ts'), import('../grants/profiles.ts'),
+export interface CallableOpsFilterOptions {
+  transport?: 'http' | 'stdio';
+  surface: McpSurface;
+  surfaceCeiling?: McpSurface;
+  scopes: readonly string[];
+  publishGates: Record<string, boolean>;
+  auth?: AuthInfo;
+  allowedOps?: ReadonlySet<string>;
+  extraOps?: ReadonlySet<string>;
+  enabledPacks?: Iterable<ToolPackName>;
+  attest?: AuthInfo['attest'] | null;
+}
+
+/**
+ * Single pre-advertisement callable-operations filter shared by HTTP
+ * `tools/list` (`serve-http-mcp.ts`), `resolveAuthCapabilities` (`whoami` &
+ * `gbrain://capabilities`), and `sharedSkillToolAccess`. Keeps `advertisedOps`
+ * list narrowing separate so hidden-but-callable ops stay in `available_operations`.
+ */
+export function filterCallableOperations<T extends OperationMeta & Pick<Operation, 'name' | 'scope' | 'mutating'>>(
+  ops: readonly T[],
+  opts: CallableOpsFilterOptions,
+): T[] {
+  if (opts.auth?.sourceId === NO_SOURCES) return [];
+  const transport = opts.transport ?? 'http';
+  const extraOps = opts.extraOps ?? (opts.auth ? grantedCompatOpsForAuth(opts.auth, opts.surface, opts.surfaceCeiling) : undefined);
+  const attest = opts.attest ?? null;
+  return ops.filter(op =>
+    isCallable(op, {
+      transport,
+      surface: opts.surface,
+      scopes: opts.scopes,
+      publishGates: opts.publishGates,
+      allowedOps: opts.allowedOps,
+      enabledPacks: opts.enabledPacks,
+      extraOps,
+    })
+    && (!opts.auth || opAllowedForBoundClient(opts.auth, op))
+    && (!requiresExplicitApproval(op.name) || (opts.auth ? Boolean(opts.auth.allowedOperations?.includes(op.name)) : Boolean(opts.allowedOps?.has(op.name))))
+    && (op.name !== EPISODE_QUERY_OP_NAME || episodesCallerEligible(opts.auth, { transport, attest }))
+    && (!attest || (attest.ops.includes(op.name) && attestableOp(op.name, op))),
+  );
+}
+
+/** Same pre-advertisement callable filter as HTTP dispatch, evaluated once per
+ * discovery request. Imports stay lazy because whoami lives in the operation registry. */
+export async function resolveAuthCapabilities(
+  auth: AuthInfo,
+  engine: BrainEngine,
+  config: GBrainConfig,
+  opts: { surfaceCeiling?: GrantSurface; allowedOps?: ReadonlySet<string>; attest?: AuthInfo['attest'] | null } = {},
+) {
+  const [{ operations }, { disabledOpsForPublishGates }, { grantCatalog }] = await Promise.all([
+    import('../operations.ts'), import('../../mcp/publish-gates.ts'), import('../grants/profiles.ts'),
   ]);
+  const ceiling = isMcpSurface(opts.surfaceCeiling) ? opts.surfaceCeiling : undefined;
   const selected = auth.effectiveSurface ?? auth.surface;
-  const surface = isMcpSurface(selected) ? selected : 'full';
-  const disabled = await disabledOpsForPublishGates(engine, config);
-  const visibleOperations = filterOpsForSurface(operations.filter(op => !op.localOnly), surface).filter(op =>
-    operationScopesAllowed(auth.scopes, op)
-    && opAllowedForBoundClient(auth, op) && !disabled.has(op.name)).map(op => op.name);
+  const rawSurface = isMcpSurface(selected) ? selected : (ceiling ?? 'full');
+  const surface = ceiling && surfaceWiderThan(rawSurface, ceiling) ? ceiling : rawSurface;
+  const disabled = await disabledOpsForPublishGates(engine, config, { transport: 'http', auth });
+  const publishGates = publishGatesFromDisabled(operations, disabled);
+  const attest = opts.attest !== undefined ? opts.attest : (currentCallerAccess().actor ? (auth.attest ?? null) : null);
+  const visibleOperations = filterCallableOperations(operations, {
+    transport: 'http',
+    surface,
+    surfaceCeiling: ceiling,
+    scopes: auth.scopes,
+    publishGates,
+    auth,
+    allowedOps: opts.allowedOps,
+    attest,
+  }).map(op => op.name);
   // F2: config-plane readiness in the HTTP view (probed entries are host posture, never sent over HTTP).
   const { configReadiness, readinessHttpView } = await import('../readiness.ts');
   return {
@@ -379,6 +475,7 @@ export function describeAuthCapabilities(auth: AuthInfo, options: { surface?: st
     surface: options.surface ?? auth.surface ?? 'full',
     source_id: auth.sourceId ?? null,
     federated_read: auth.allowedSources ?? [],
+    private_pages: auth.privatePages ?? { mode: 'none', sources: [] },
     allowed_operations: auth.allowedOperations ?? null,
     ...(options.visibleOperations ? { available_operations: options.visibleOperations } : {}),
     shared_skills: {

@@ -4,7 +4,7 @@
  * coverage lives in test/e2e/sources-remote-mcp.test.ts.
  */
 
-import { test, expect, describe, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { test, expect, describe, beforeAll, afterAll, beforeEach, spyOn } from 'bun:test';
 import {
   mkdirSync,
   writeFileSync,
@@ -150,6 +150,9 @@ describe('addSource — Q4 pre-flight collision', () => {
       } catch (e) {
         expect(e).toBeInstanceOf(SourceOpError);
         expect((e as SourceOpError).code).toBe('source_id_taken');
+        expect((e as SourceOpError).message).toContain("'gbrain sources set-…'");
+        expect((e as SourceOpError).message).toContain('permanently deletes every page');
+        expect((e as SourceOpError).message).not.toContain('sources remove');
       }
     });
   });
@@ -554,18 +557,31 @@ describe('recloneIfMissing — T4 restore + autopurge recovery', () => {
 });
 
 // ---------------------------------------------------------------------------
-// #1881 — ownership guard: recloneIfMissing must NEVER delete a user working
-// tree. Ownership (config.managed_clone OR default-location equality), not
-// path-containment.
+// #1881 / #13013 — ownership guard: recloneIfMissing must NEVER delete a user
+// working tree. Ownership requires BOTH strict canonicalized containment inside
+// GBrain's managed clones directory AND (config.managed_clone:true OR default
+// clone location equality).
 // ---------------------------------------------------------------------------
 
 describe('isOwnedClone — ownership predicate', () => {
-  test('marker config.managed_clone:true → owned (even at an external path)', async () => {
+  test('marker config.managed_clone:true at an external path → NOT owned (#13013)', async () => {
     await withEnv2(async () => {
       expect(
         isOwnedClone({
           id: 'x',
           local_path: '/some/external/path',
+          config: { remote_url: 'https://github.com/example/repo', managed_clone: true },
+        }),
+      ).toBe(false);
+    });
+  });
+
+  test('marker config.managed_clone:true inside managed clones dir → owned', async () => {
+    await withEnv2(async () => {
+      expect(
+        isOwnedClone({
+          id: 'x',
+          local_path: join(CLONE_ROOT, 'custom-x'),
           config: { remote_url: 'https://github.com/example/repo', managed_clone: true },
         }),
       ).toBe(true);
@@ -607,7 +623,7 @@ describe('isOwnedClone — ownership predicate', () => {
       expect(
         isOwnedClone({
           id: 'x',
-          local_path: '/external',
+          local_path: join(CLONE_ROOT, 'json-config-clone'),
           config: JSON.stringify({ managed_clone: true }),
         }),
       ).toBe(true);
@@ -801,21 +817,45 @@ describe('addSource --url — writes ownership marker', () => {
     });
   });
 
-  test('--clone-dir clone (external path) is owned via marker and reclones', async () => {
+  test('--clone-dir inside managed clones dir is owned via marker and reclones', async () => {
     await withEnv2(async () => {
-      const externalClone = join(FAKE_GIT_DIR, 'custom-clone-dir');
-      rmSync(externalClone, { recursive: true, force: true });
+      const managedCustomClone = join(CLONE_ROOT, 'custom-clone-dir');
+      rmSync(managedCustomClone, { recursive: true, force: true });
       const row = await addSource(engine, {
         id: 'cdir',
+        remoteUrl: 'https://github.com/example/repo',
+        cloneDir: managedCustomClone,
+      });
+      expect(row.local_path).toBe(managedCustomClone);
+      // Remove the leaf → reclone succeeds inside GBrain's managed clones dir.
+      rmSync(managedCustomClone, { recursive: true, force: true });
+      const recloned = await recloneIfMissing(engine, 'cdir');
+      expect(recloned).toBe(true);
+      expect(existsSync(join(managedCustomClone, '.git'))).toBe(true);
+    });
+  });
+
+  test('--clone-dir outside managed clones dir is NOT owned and recloneIfMissing refuses (#13013)', async () => {
+    await withEnv2(async () => {
+      const externalClone = join(FAKE_GIT_DIR, 'external-clone-dir');
+      rmSync(externalClone, { recursive: true, force: true });
+      const row = await addSource(engine, {
+        id: 'cdir-ext',
         remoteUrl: 'https://github.com/example/repo',
         cloneDir: externalClone,
       });
       expect(row.local_path).toBe(externalClone);
-      // Remove the leaf → reclone must succeed (owned via marker, NOT containment).
-      rmSync(externalClone, { recursive: true, force: true });
-      const recloned = await recloneIfMissing(engine, 'cdir');
-      expect(recloned).toBe(true);
-      expect(existsSync(join(externalClone, '.git'))).toBe(true);
+      const cfg =
+        typeof row.config === 'string'
+          ? (JSON.parse(row.config) as Record<string, unknown>)
+          : (row.config as Record<string, unknown>);
+      expect(cfg.managed_clone).toBeUndefined();
+      // Degrade to no-git with a user file → recloneIfMissing must refuse and leave it untouched.
+      rmSync(join(externalClone, '.git'), { recursive: true, force: true });
+      const sentinel = join(externalClone, 'KEEP_ME.txt');
+      writeFileSync(sentinel, 'user file in custom clone dir');
+      await expect(recloneIfMissing(engine, 'cdir-ext')).rejects.toMatchObject({ code: 'unmanaged_path' });
+      expect(existsSync(sentinel)).toBe(true);
     });
   });
 });
@@ -840,9 +880,32 @@ describe('addSource --path — #2707 git-repo validation', () => {
     rmSync(SANDBOX, { recursive: true, force: true });
   });
 
-  test('rejects an existing non-git directory with an actionable error', async () => {
+  test('registers an existing plain directory outside any git repository without --force (GST-2732)', async () => {
+    const plainDir = join(SANDBOX, 'plain-ok');
+    mkdirSync(plainDir, { recursive: true });
+    writeFileSync(join(plainDir, 'notes.md'), 'a plain folder');
+    const row = await addSource(engine, { id: 'plain-ok-src', localPath: plainDir });
+    expect(row.local_path).toBe(plainDir);
+  });
+
+  test('a folder with a .git entry that git cannot read is not a plain folder: refused like sync would treat it (GST-2732)', async () => {
+    const brokenDir = join(SANDBOX, 'broken-gitlink');
+    mkdirSync(brokenDir, { recursive: true });
+    writeFileSync(join(brokenDir, '.git'), 'gitdir: /nonexistent/gbrain-gst2732\n');
+    writeFileSync(join(brokenDir, 'notes.md'), 'inside a checkout git cannot open');
+    let threw: SourceOpError | undefined;
+    try {
+      await addSource(engine, { id: 'broken-gitlink-src', localPath: brokenDir });
+    } catch (e) {
+      threw = e as SourceOpError;
+    }
+    expect(threw?.code).toBe('not_a_git_repo');
+  });
+
+  test('rejects a git repository with untracked files only, with an actionable error', async () => {
     const plainDir = join(SANDBOX, 'plain');
     mkdirSync(plainDir, { recursive: true });
+    execFileSync('git', ['-C', plainDir, 'init', '-q']);
     writeFileSync(join(plainDir, 'notes.md'), 'not committed anywhere');
 
     let threw: SourceOpError | undefined;
@@ -1006,6 +1069,7 @@ describe('addSource --path — #2707 git-repo validation', () => {
   test('quotes a path with a space in the remediation command (codex round 1)', async () => {
     const spacedDir = join(SANDBOX, 'has space here');
     mkdirSync(spacedDir, { recursive: true });
+    execFileSync('git', ['-C', spacedDir, 'init', '-q']);
 
     let threw: SourceOpError | undefined;
     try {
@@ -1143,6 +1207,7 @@ describe('addSource --path — #3903 attach to existing path-less source', () =>
     );
     const plainDir = join(SANDBOX, 'plain-attach');
     mkdirSync(plainDir, { recursive: true });
+    execFileSync('git', ['-C', plainDir, 'init', '-q']);
 
     let threw: SourceOpError | undefined;
     try {
@@ -1308,5 +1373,59 @@ describe('addSource github kind', () => {
     await addGithubSource();
     const status = await getSourceStatus(engine, 'ghsrc');
     expect(status.clone_state).toBe('not-applicable');
+  });
+});
+
+describe('#7630 — a relative clone local_path never names the current directory', () => {
+  async function insideRelativeClone(id: string, config: Record<string, unknown>, fn: (dir: string) => Promise<void>): Promise<void> {
+    await withEnv2(async () => {
+      const dir = join(CLONE_ROOT, `${id}-cwd`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'KEEP_ME.md'), 'another clone lives here');
+      await engine.executeRaw(
+        'INSERT INTO sources (id, name, local_path, config) VALUES ($1, $1, $2, $3::jsonb)',
+        [id, '.', JSON.stringify(config)],
+      );
+      const previous = process.cwd();
+      process.chdir(dir);
+      try { await fn(dir); } finally { process.chdir(previous); }
+    });
+  }
+
+  test('removeSource skips clone cleanup and leaves the current directory', async () => {
+    await insideRelativeClone('rel-remove', { remote_url: 'https://github.com/example/repo' }, async dir => {
+      const result = await removeSource(engine, { id: 'rel-remove', confirmDestructive: true });
+      expect(result.clone_removed).toBe(false);
+      expect(existsSync(join(dir, 'KEEP_ME.md'))).toBe(true);
+    });
+  });
+
+  test('recloneIfMissing refuses unmanaged_path and leaves the current directory', async () => {
+    await insideRelativeClone('rel-reclone', { remote_url: 'https://github.com/example/repo', managed_clone: true }, async dir => {
+      let threw: SourceOpError | null = null;
+      try { await recloneIfMissing(engine, 'rel-reclone'); } catch (e) { threw = e as SourceOpError; }
+      expect(threw?.code).toBe('unmanaged_path');
+      expect(threw?.message).toContain('gbrain sources set-path rel-reclone');
+      expect(existsSync(join(dir, 'KEEP_ME.md'))).toBe(true);
+      expect(readdirSync(dir)).toEqual(['KEEP_ME.md']);
+    });
+  });
+
+  // #7646: the skipped cleanup is reported in the result (remote sources_remove sees only that) and the warning names gbrain's
+  // own clone directory, which a later sources add <id> --url refuses while it holds files.
+  test('removeSource reports clone_skipped_reason and names the clone directory it left', async () => {
+    await insideRelativeClone('rel-orphan', { remote_url: 'https://github.com/example/repo', managed_clone: true }, async dir => {
+      const cloneDir = defaultCloneDir('rel-orphan');
+      mkdirSync(cloneDir, { recursive: true });
+      writeFileSync(join(cloneDir, 'README.md'), 'the clone gbrain made');
+      const errors: string[] = [];
+      const spy = spyOn(console, 'error').mockImplementation((...a: unknown[]) => { errors.push(a.map(String).join(' ')); });
+      let result: Awaited<ReturnType<typeof removeSource>>;
+      try { result = await removeSource(engine, { id: 'rel-orphan', confirmDestructive: true }); } finally { spy.mockRestore(); }
+      expect(result).toMatchObject({ clone_removed: false, clone_skipped_reason: 'relative_path' });
+      expect(errors.join('\n')).toContain(`gbrain's clone directory for this source is ${cloneDir}`);
+      expect(existsSync(join(cloneDir, 'README.md'))).toBe(true);
+      expect(existsSync(join(dir, 'KEEP_ME.md'))).toBe(true);
+    });
   });
 });

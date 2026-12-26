@@ -404,15 +404,16 @@ describe('MinionQueue: #1737 per-handler default timeout', () => {
     expect(job.timeout_ms).toBe(10 * 60 * 1000);
   });
 
-  // #5761 — a brain-wide `extract --stale` pass (the remediation plan submits
-  // it without --timeout-ms) was dead-lettered by the null-default wall-clock.
-  test('extract gets its 30-min default from the handler map (#5761)', async () => {
+  // #5761 / #12521 — a brain-wide `extract --stale` pass (the remediation plan submits
+  // it without --timeout-ms) gets STALE_TIME_BUDGET_MS (30m) + 5m headroom so
+  // continuations chain before the worker timeout aborts job.signal.
+  test('extract gets its 35-min default from the handler map (#5761)', async () => {
     const job = await queue.add('extract', { stale: true });
-    expect(job.timeout_ms).toBe(30 * 60 * 1000);
+    expect(job.timeout_ms).toBe(35 * 60 * 1000);
     await engine.executeRaw(`UPDATE minion_jobs SET timeout_ms = NULL, timeout_at = NULL WHERE id = $1`, [job.id]);
     const claimed = await queue.claim('tok-extract', 30_000, 'default', ['extract']);
     expect(claimed!.id).toBe(job.id);
-    expect(claimed!.timeout_ms).toBe(30 * 60 * 1000);
+    expect(claimed!.timeout_ms).toBe(35 * 60 * 1000);
   });
 
   test('contextual per-chunk reindex gets the 60-min default', async () => {
@@ -839,9 +840,11 @@ describe('MinionQueue: Prune', () => {
   test('manual prune previews and retains live-dependent owners until their dependents finish', async () => {
     const parent = await completedFixture();
     const owner = await completedFixture();
+    const child = await queue.add('prune-child', {});
+    const owned = await queue.add('prune-owned', {});
+    await engine.executeRaw('UPDATE minion_jobs SET parent_job_id = $1 WHERE id = $2', [parent, child.id]);
+    await engine.executeRaw('UPDATE minion_jobs SET private_queue_owner_job_id = $1 WHERE id = $2', [owner, owned.id]);
     await engine.executeRaw("UPDATE minion_jobs SET created_at = now() - interval '40 days', started_at = now() - interval '40 days', finished_at = now() - interval '40 days', updated_at = now() - interval '40 days' WHERE id = ANY($1::int[])", [[parent, owner]]);
-    const child = await queue.add('prune-child', {}, { parent_job_id: parent });
-    const owned = await queue.add('prune-owned', {}, { private_queue_owner_job_id: owner });
     expect(await queue.prune({ dryRun: true })).toBe(0);
     await manualPrune(true);
     await manualPrune();

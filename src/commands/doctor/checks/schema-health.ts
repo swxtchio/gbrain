@@ -9,7 +9,7 @@
 
 import { embedBackfillFix } from '../../../core/embed-consent.ts';
 import * as db from '../../../core/db.ts';
-import { loadConfig } from '../../../core/config.ts';
+import { tryLoadConfig } from '../../../cli/safe-config.ts';
 import { isSupabasePoolerUrl } from '../../../core/connection-manager.ts';
 import { LATEST_VERSION } from '../../../core/migrate.ts';
 import { schemaVersionHealth } from '../../../core/schema-version-health.ts';
@@ -26,7 +26,9 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { connectedEngine, type DoctorContext, type DoctorEntry, doctorHealth } from '../context.ts';
 import { embeddingsDisabled } from '../../../core/embedding-disabled.ts';
 import { quoteIdentifier, resolveActiveEmbeddingColumnFromEngine } from '../../../core/search/embedding-column.ts';
-import { agentFix, checkError, infoCheck, keylessEnablementFix } from '../check-fix.ts';
+import { agentFix, checkError, doctorVerify, infoCheck, keylessEnablementFix } from '../check-fix.ts';
+import { readMigrationTimeout } from '../../../core/migration-timeout.ts';
+import { migrationTimeoutAdvice } from '../../../core/migration-timeout-advice.ts';
 import type { MissingTable, MissingTablesReport } from '../../../core/schema-missing-tables.ts';
 
 const MISSING_TABLES_DOCS = 'docs/guides/repair.md#missing-tables';
@@ -194,7 +196,7 @@ async function publicSchemaExposure(sql: ReturnType<typeof db.getConnection>): P
   const roles = await sql`SELECT rolname FROM pg_roles
     WHERE rolname IN ('anon', 'authenticated', 'authenticator', 'service_role') ORDER BY rolname`;
   if (roles.length > 0) return `PostgREST role(s) present: ${(roles as unknown as Array<{ rolname: string }>).map(r => r.rolname).join(', ')}`;
-  const url = loadConfig()?.database_url ?? '';
+  const url = tryLoadConfig()?.database_url ?? '';
   let host = '';
   try { host = new URL(url.replace(/^postgres(ql)?:\/\//, 'http://')).hostname; } catch { /* no parsable URL */ }
   return /(^|\.)supabase\.(co|com)$/i.test(host) || isSupabasePoolerUrl(url) ? 'Supabase database URL' : null;
@@ -205,17 +207,22 @@ async function runSchemaVersion(ctx: DoctorContext): Promise<Check[]> {
   const engine = connectedEngine(ctx);
   const checks: Check[] = [];
 
-  // 6. Schema version — also surfaces the #218 "postinstall silently failed"
-  // state: if schema_version is 0/missing but the DB connected, migrations
-  // never ran. That's the same class as a half-migrated install, just from a
-  // different root cause (Bun blocked our top-level postinstall on global
-  // install). Message is actionable either way.
+  // 6. Schema version — also surfaces the #218 state: if schema_version is
+  // 0/missing but the DB connected, migrations never ran. That's the same
+  // class as a half-migrated install, just from a different root cause (an
+  // interrupted install). Message is actionable either way.
   progress.heartbeat('schema_version');
   let schemaVersion = 0;
   try {
     const version = await engine.getConfig('version');
     schemaVersion = parseInt(version || '0', 10);
-    checks.push({ name: 'schema_version', ...schemaVersionHealth(schemaVersion, LATEST_VERSION) });
+    const timeout = schemaVersion > 0 && schemaVersion < LATEST_VERSION ? await readMigrationTimeout(engine, schemaVersion) : null;
+    if (timeout) {
+      const advice = migrationTimeoutAdvice(timeout, doctorVerify('schema_version'));
+      checks.push({ name: 'schema_version', status: 'warn', message: `Version ${schemaVersion}, latest is ${LATEST_VERSION}. ${advice.message}`, details: { migration_timeout: timeout }, fix: advice.fix });
+    } else {
+      checks.push({ name: 'schema_version', ...schemaVersionHealth(schemaVersion, LATEST_VERSION) });
+    }
 
     // 6b. Schema columns — gbrain#4421/#4425. The ledger counter alone can
     // lie: a PgBouncer transaction-mode pooler can swallow an ALTER TABLE
@@ -303,6 +310,7 @@ function missingTablesFields(report: MissingTablesReport): Omit<Check, 'name'> {
 export const schemaVersionEntry: DoctorEntry = {
   name: 'schema_version',
   emits: ['schema_version', 'schema_columns', 'schema_missing_tables'],
+  tier: 'quick',
   run: runSchemaVersion,
 };
 

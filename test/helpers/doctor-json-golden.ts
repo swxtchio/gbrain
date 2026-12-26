@@ -19,7 +19,13 @@
  * message (`<latest>`, so a migration renumber does not churn the goldens;
  * `expectSchemaLatestMatchesRegistry` keeps the hidden number honest). Check order is emitted order (deterministic; no Map/Set
  * iteration is re-sorted). stderr lines are kept (normalized) because the
- * early-stop paths announce themselves there.
+ * early-stop paths announce themselves there, except the read heartbeat's
+ * `still reading ... (N s so far)` lines (src/core/read-heartbeat.ts): one
+ * prints for every 10 s a run takes, so a slow runner adds lines a fast one
+ * never prints. The doctor's own heartbeat (src/commands/doctor/heartbeat.ts)
+ * is dropped for the same reason: once 5 s have passed it names whichever check
+ * is running, or prints a long scan's note, which ends in an ellipsis. Its
+ * `start` and `done` lines are kept.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
@@ -28,6 +34,7 @@ import { defineNormalizer, mapStrings, scrubKeys, scrubPaths, scrubTimestamps } 
 import { PROVIDER_ENV_KEYS } from './provider-env.ts';
 import { MIGRATIONS } from '../../src/core/schema-migrations/registry.generated.ts';
 import { SEGMENTED_WRITER_FLOOR } from '../../src/core/page-body/writer-floor.ts';
+import { MINIMUM_BUN_VERSION } from '../../src/core/runtime-version.ts';
 
 const REPO_ROOT = join(import.meta.dir, '..', '..');
 const CLI = join(REPO_ROOT, 'src', 'cli.ts');
@@ -105,7 +112,7 @@ export async function runGbrain(h: DoctorHome, args: string[], env: Record<strin
   for (const k of PROVIDER_ENV_KEYS) delete childEnv[k];
   for (const k of ['DATABASE_URL', 'GBRAIN_DATABASE_URL', 'GBRAIN_REMOTE_CLIENT_SECRET', 'GBRAIN_PGLITE_SNAPSHOT', 'GBRAIN_SKILLS_DIR', 'OPENCLAW_WORKSPACE']) delete childEnv[k];
   // harness_wiring reads agent markers and harness config homes: keep the golden independent of the host's harness.
-  for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_SANDBOX', 'CODEX_CI', 'CODEX_HOME', 'OPENCODE', 'OPENCODE_PID', 'XDG_CONFIG_HOME']) delete childEnv[k];
+  for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CONFIG_DIR', 'CODEX_SANDBOX', 'CODEX_CI', 'CODEX_HOME', 'OPENCODE', 'OPENCODE_PID', 'XDG_CONFIG_HOME']) delete childEnv[k];
   Object.assign(childEnv, {
     HOME: h.home,
     GBRAIN_HOME: h.home,
@@ -158,13 +165,26 @@ export function patchConfig(h: DoctorHome, patch: (cfg: Record<string, unknown>)
 }
 
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const VOLATILE_KEYS = /(^|_)(ms|pid|elapsed|duration|uptime)$|_ms$|^elapsed|^table_bytes$|^oldest_age_seconds$/i;
+/**
+ * `used_bytes` (persistence_capacity) counts the receipts' stored bytes, and the receipts hold the temp home's paths, so it
+ * grows with the length of the host's TMPDIR; the check's own tests pin how it is counted. Its message masks the same number.
+ */
+const VOLATILE_KEYS = /(^|_)(ms|pid|elapsed|duration|uptime)$|_ms$|^elapsed|^table_bytes$|^oldest_age_seconds$|^used_bytes$/i;
+const RESERVED_BYTES = /\bholds \d+ reserved bytes\b/g;
 
 export function normalizeDoctorText(text: string, roots: Record<string, string>, extra: Array<[RegExp | string, string]> = []): string {
+  if (Bun.semver.order(Bun.version, MINIMUM_BUN_VERSION) < 0) {
+    throw new Error([
+      `FAIL: the doctor goldens are recorded on Bun ${MINIMUM_BUN_VERSION} or newer, and this run is Bun ${Bun.version}.`,
+      `Why:  below ${MINIMUM_BUN_VERSION} (the supported floor) the bun_runtime row fails, which changes the row, the score and the top issues.`,
+      'Fix:  bun upgrade, then rerun this test (CI and the Ubicloud gate pin the build runtime).',
+    ].join('\n'));
+  }
   let out = scrubPaths(text, roots);
   for (const [pattern, label] of extra) out = typeof pattern === 'string' ? out.split(pattern).join(label) : out.replace(pattern, label);
-  out = scrubTimestamps(out).replace(UUID, '<uuid>');
-  out = out.replace(/\(most recent caller: at [^()]*\([^()]*\)\)/g, '(most recent caller: <frame>)');
+  out = scrubTimestamps(out).replace(UUID, '<uuid>').replace(RESERVED_BYTES, 'holds <reserved-bytes> reserved bytes');
+  // #10431: queue_health caps the frame at 200 characters, which can cut off its own closing parenthesis.
+  out = out.replace(/\(most recent caller: at [^()\r\n]*\([^()\r\n]*\)(?:\)|(?=\.))/g, '(most recent caller: <frame>)');
   out = out.split(PACKAGE_VERSION).join('<version>');
   out = out.replace(SCHEMA_LATEST, (match, prefix: string, n: string) => (Number(n) === REGISTRY_LATEST ? `${prefix}<latest>` : match));
   out = out.split(`Bun ${Bun.version}`).join('Bun <bun-version>');
@@ -206,15 +226,30 @@ function maskWriterFloor(value: unknown): unknown {
     [k, k === 'floor' && v === SEGMENTED_WRITER_FLOOR ? '<segmented-writer-floor>' : maskWriterFloor(v)]));
 }
 
+/**
+ * GBRA-133: `session_lane_budget` on Postgres reports a live census of the server's connections (every client of the
+ * cluster, other test processes included), so its status, message and counts change between captures; the check's own
+ * test (test/doctor-session-lane-gbra133.test.ts) pins its behavior. PGLite's not-applicable entry stays exact.
+ */
+function maskSessionLaneCensus(report: unknown): unknown {
+  const checks = (report as { checks?: Array<Record<string, unknown>> } | null)?.checks;
+  if (!Array.isArray(checks)) return report;
+  return { ...(report as object), checks: checks.map(check => check.name === 'session_lane_budget' && check.readiness_state !== 'not_applicable'
+    ? { ...check, status: '<live-census>', message: '<live-census>', details: '<live-census>' } : check) };
+}
+
+const READ_HEARTBEAT_LINE = /^\[gbrain\] still reading .+ \(\d+ s so far\); no result yet\.$/;
+const DOCTOR_HEARTBEAT_LINE = /^\[doctor\.db_checks\] (?!start$|done$)(?:[a-z][a-z0-9_.]*|\S.*…)$/;
+
 export function doctorJsonNormalizer(extra: Array<[RegExp | string, string]> = [], name = 'doctor-json-v1') {
   return defineNormalizer<GbrainRun>(name, (run) => {
     const fn = (s: string) => normalizeDoctorText(s, run.roots, extra);
     return {
       args: run.args.map(fn),
       exit_code: run.exitCode,
-      report: run.json === null ? null : mapStrings(maskWriterFloor(scrubKeys(run.json, VOLATILE_KEYS)), fn),
+      report: run.json === null ? null : mapStrings(maskSessionLaneCensus(maskWriterFloor(scrubKeys(run.json, VOLATILE_KEYS))), fn),
       stdout: run.json === null ? fn(run.stdout).split('\n').filter(Boolean) : '<json>',
-      stderr: fn(run.stderr).split('\n').filter(Boolean),
+      stderr: fn(run.stderr).split('\n').filter(line => line && !READ_HEARTBEAT_LINE.test(line) && !DOCTOR_HEARTBEAT_LINE.test(line)),
     };
   });
 }

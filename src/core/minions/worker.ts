@@ -13,7 +13,7 @@ import { assertNoUnreviewedJobs, authorizeJobExecution, withSubmissionAuthority 
  */
 
 import { existsSync } from 'fs';
-import { autopilotOperatorPauseMarkerPath, autopilotPausedMarkerPath } from '../autopilot-paths.ts';
+import { autopilotOperatorPauseMarkerPath, autopilotPaused, autopilotPausedMarkerPath } from '../autopilot-paths.ts';
 import type { BrainEngine } from '../engine.ts';
 import type {
   MinionJob, MinionJobContext, MinionHandler, MinionWorkerOpts,
@@ -60,9 +60,13 @@ import {
 import { lockRenewalAudit } from '../audit/lock-renewal-audit.ts';
 import { loadavg, cpus } from 'os';
 import { monitorEventLoopDelay } from 'perf_hooks';
-import { isRetryableConnError } from '../retry-matcher.ts';
+import { recoverClaimAfterError } from './claim-readback.ts';
+import { isRetryableConnError, isServerRefusingConnections, isVanishedSocketError } from '../retry-matcher.ts';
 import { reconnectAfterConnectionError as reconnectEngineAfterConnError } from './reconnect.ts';
 import { LocalConfigurationError, isLocalConfigurationError } from './configuration-error.ts';
+
+/** GST-2529: how often the worker asks whether a watchdog-marked job is past its wait (never less often than the wait itself). */
+const SUSPECT_PROBE_EVERY_MS = 5_000;
 
 /**
  * Abort reasons that signal infrastructure failure (PgBouncer outage,
@@ -88,34 +92,16 @@ import { EventEmitter } from 'events';
 import { evaluateQuietHours, type QuietHoursConfig } from './quiet-hours.ts';
 import { endedByShutdown, releaseUndrainedClaims, settleShutdownInterruptedJob } from './worker-shutdown.ts';
 import { isWatchdogSuspect, settleWatchdogAbort } from './watchdog-attribution.ts';
+import { IdleWaiter } from './idle-wait.ts';
+import { jobOutcomeResult, jobResultOutcome } from './job-outcome.ts';
+import { DEFAULT_LONG_JOB_NAMES, DEFAULT_SHORT_JOB_RESERVED_SLOTS, claimExclusions } from './lanes.ts';
+import { jobRefusal, refusedJobResult } from './refusal.ts';
 import { readFileSync } from 'fs';
+import { parseRssFromProcStatus } from './proc-rss.ts';
+import { withEngineScope } from '../engine-scope.ts';
+import { startWakeDrain } from '../wakeshift/drain.ts';
 
-/**
- * Pure parser for /proc/self/status RSS fields. Returns bytes of
- * RssAnon + RssShmem when either field is present, or null when the
- * status text is from a kernel that doesn't expose those fields
- * (kernels older than 4.5) or the values are malformed. Exported so
- * the test suite can unit-test the field-presence + malformed-value
- * edge cases without mocking the filesystem.
- *
- * M1 fix: field-presence check, not value-presence check. The earlier
- * `if (anonKb > 0)` form conflated "field exists with value 0" with
- * "field missing", which mis-routed to VmRSS fallback in the legitimate
- * shmem-only worker case (RssAnon: 0 + RssShmem: 512).
- */
-export function parseRssFromProcStatus(status: string): number | null {
-  const anonMatch = status.match(/^RssAnon:\s+(\d+)/m);
-  const shmemMatch = status.match(/^RssShmem:\s+(\d+)/m);
-  if (anonMatch === null && shmemMatch === null) {
-    return null;
-  }
-  const anonKb = parseInt(anonMatch?.[1] ?? '0', 10);
-  const shmemKb = parseInt(shmemMatch?.[1] ?? '0', 10);
-  if (isNaN(anonKb) || isNaN(shmemKb)) {
-    return null;
-  }
-  return (anonKb + shmemKb) * 1024; // bytes
-}
+export { parseRssFromProcStatus };
 
 /**
  * Read accurate RSS from /proc/self/status (RssAnon + RssShmem).
@@ -218,9 +204,17 @@ export class MinionWorker extends EventEmitter {
   private running = false;
   /** Log the pause/resume transition once each, not every poll. */
   private pausedByMarkerAnnounced = false;
+  /** The idle poll wait a sync-queue wake ends early (minions/idle-wait.ts). */
+  readonly idleWaiter = new IdleWaiter();
+  /** A slot release wakes only the current capacity wait. */
+  private readonly slotWaiter = new IdleWaiter();
+  private wakeDrain: { stop(): void } | null = null;
   private inFlight = new Map<number, InFlightJob>();
   private executions = new Map<string, OwnedExecution>();
   private pendingClaim: { lockToken: string; promise: Promise<MinionJob | null> } | null = null;
+  /** GST-2529: when the next overdue watchdog-suspect probe is due, and whether the last one found such a job. */
+  private suspectProbeDueAt = 0;
+  private suspectOverdue = false;
   private _configurationError: LocalConfigurationError | null = null;
   private configurationDeadline = 0;
   private configurationDrainFinished = false;
@@ -271,7 +265,7 @@ export class MinionWorker extends EventEmitter {
   private _consecutiveChildSpawnFailures = 0;
   private static readonly CHILD_SPAWN_FAIL_EXIT_AFTER = 3;
 
-  private opts: Required<MinionWorkerOpts>;
+  private opts: Required<Omit<MinionWorkerOpts, 'onlyJobTree'>> & Pick<MinionWorkerOpts, 'onlyJobTree'>;
 
   /**
    * Event-loop-delay histogram (CDX-1/R2-9, issue #4145): the DIRECT
@@ -328,6 +322,11 @@ export class MinionWorker extends EventEmitter {
       jobIsolation: opts?.jobIsolation ?? 'inline',
       childCliInvocation: opts?.childCliInvocation ?? null,
       childTiniPath: opts?.childTiniPath ?? '',
+      longJobNames: opts?.longJobNames ?? DEFAULT_LONG_JOB_NAMES,
+      shortJobReservedSlots: opts?.shortJobReservedSlots ?? DEFAULT_SHORT_JOB_RESERVED_SLOTS,
+      watchdogSuspectWaitMs: opts?.watchdogSuspectWaitMs ?? 60_000,
+      onJobSettled: opts?.onJobSettled ?? (() => {}),
+      onlyJobTree: opts?.onlyJobTree,
     };
     // Process isolation contract: 'process' without a resolved child CLI
     // invocation would silently execute handlers INLINE while the evict path
@@ -391,6 +390,14 @@ export class MinionWorker extends EventEmitter {
 
   get configurationReleaseResults(): readonly ConfigurationReleaseResult[] {
     return this._configurationReleaseResults;
+  }
+
+  /** GST-2529: at most every min(wait, 5 s), ask whether a marked job is past its wait; a failed probe errs toward the drain. */
+  private async probeOverdueSuspect(): Promise<void> {
+    if (Date.now() < this.suspectProbeDueAt) return;
+    this.suspectProbeDueAt = Date.now() + Math.min(this.opts.watchdogSuspectWaitMs, SUSPECT_PROBE_EVERY_MS);
+    this.suspectOverdue = await this.queue.hasOverdueWatchdogSuspect(this.opts.queue, this.registeredNames, this.opts.watchdogSuspectWaitMs)
+      .catch(() => true);
   }
 
   private probeDatabase(): Promise<DbProbeResult> {
@@ -541,6 +548,7 @@ export class MinionWorker extends EventEmitter {
     // run; stop() disables it so embedding hosts / test suites that cycle
     // start()/stop() don't leak a ~50Hz native sampling timer per instance.
     try { this.eldHistogram?.enable(); } catch { /* fail-open */ }
+    this.wakeDrain ??= startWakeDrain(this.engine); // Wakeshift: the 5 s wake drainer (wakeshift/drain.ts), a no-op tick while off
 
     // Graceful shutdown. Fires shutdownAbort so handlers subscribed to
     // `ctx.shutdownSignal` (currently: shell handler) can run their own cleanup
@@ -724,7 +732,7 @@ export class MinionWorker extends EventEmitter {
           // detector too would double-act (and both emitting 'unhealthy' +
           // supervisor SIGTERM race). Bare `gbrain jobs work` keeps it.
           if (!isSupervisedChild) {
-          if (this.jobsCompleted > lastKnownCompleted) {
+          if (this.jobsCompleted > lastKnownCompleted || autopilotPaused()) { // #7966: a pause holds claims, so its ticks restart the clock
             lastKnownCompleted = this.jobsCompleted;
             lastCompletionTime = Date.now();
             stallWarningSince = null;
@@ -821,6 +829,7 @@ export class MinionWorker extends EventEmitter {
           }
         }
 
+        await this.probeOverdueSuspect();
         if (!this.running) break;
 
         // Claim jobs up to concurrency limit — unless the system-wide pause
@@ -843,15 +852,21 @@ export class MinionWorker extends EventEmitter {
         }
         if (this.inFlight.size < this.opts.concurrency && ![...this.inFlight.values()].some(f => isWatchdogSuspect(f.job))) {
           const lockToken = `${this.workerId}:${randomUUID()}`;
+          this.idleWaiter.claimStarted();
           let job: MinionJob | null;
+          let claimConnError = false;
           try {
             const claim = this.queue.claim(
               lockToken,
               this.opts.lockDuration,
               this.opts.queue,
               this.registeredNames,
-              { excludeWatchdogSuspects: this.inFlight.size > 0 },
-            ).then(claimed => {
+              { excludeWatchdogSuspects: this.inFlight.size > 0, suspectWaitMs: this.suspectOverdue ? this.opts.watchdogSuspectWaitMs : undefined, excludeNames: claimExclusions(this.opts, [...this.inFlight.values()].map(f => f.job.name)), onlyTree: this.opts.onlyJobTree },
+            ).catch(error => recoverClaimAfterError(
+              this.engine, this.opts.queue, lockToken, this.opts.lockDuration, error,
+              () => this.reconnectAfterConnectionError('claim', error),
+              () => { claimConnError = true; },
+            )).then(claimed => {
               if (claimed) {
                 this.executions.set(lockToken, { job: claimed, lockToken, stopped: true });
                 if (this.configurationDrainFinished) {
@@ -872,17 +887,10 @@ export class MinionWorker extends EventEmitter {
               break;
             }
             this.pendingClaim = null;
-            // issue #1678 (Codex #1): a reaped pooler socket / nulled instance
-            // pool throws a retryable conn error here. Blind-retrying claim is
-            // UNSAFE — if the UPDATE...RETURNING committed but the connection
-            // died before the row reached us, a retry would claim a SECOND
-            // job (invisible active job, no renewal, later stall). So instead:
-            // reconnect once and let the NEXT poll tick re-claim against a live
-            // pool. Non-retryable errors propagate (real bug → PM restart).
-            if (!isRetryableConnError(e)) throw e;
-            const msg = e instanceof Error ? e.message : String(e);
-            console.error(`[worker] claim hit a connection error; reconnecting, retry on next tick: ${msg}`);
-            await this.reconnectAfterConnectionError('claim', e);
+            throw e;
+          }
+
+          if (!job && claimConnError) {
             await new Promise(resolve => setTimeout(resolve, this.opts.pollInterval));
             continue;
           }
@@ -913,15 +921,14 @@ export class MinionWorker extends EventEmitter {
               this.launchJob(job, lockToken);
             }
           } else if (this.inFlight.size === 0) {
-            // No jobs and nothing in flight, poll
-            await new Promise(resolve => setTimeout(resolve, this.opts.pollInterval));
+            // No jobs and nothing in flight, poll (a sync-queue wake ends the wait early; a stop during the claim skips it)
+            if (this.running) await this.idleWaiter.wait(this.opts.pollInterval);
           } else {
             // Jobs are running but no new ones available, brief pause before re-checking
             await new Promise(resolve => setTimeout(resolve, 100));
           }
         } else {
-          // At concurrency limit, wait briefly before re-checking for free slots
-          await new Promise(resolve => setTimeout(resolve, 100));
+          await this.slotWaiter.wait(100);
         }
       }
     };
@@ -1023,7 +1030,7 @@ export class MinionWorker extends EventEmitter {
           await this.engine.executeRaw(
             `UPDATE minion_jobs
              SET status = 'cancelled', error_text = 'skipped_quiet_hours', updated_at = now()
-             WHERE id = $1 AND status NOT IN ('completed','failed','dead')`,
+             WHERE id = $1 AND status NOT IN ('completed','failed','dead','cancelled')`,
             [job.id],
           );
         }
@@ -1050,12 +1057,15 @@ export class MinionWorker extends EventEmitter {
   requestShutdown(): void {
     if (this.running) console.log('Minion worker shutting down...');
     this.running = false;
+    this.idleWaiter.wake('stop'); this.slotWaiter.wake('stop');
     if (!this.shutdownAbort.signal.aborted) this.shutdownAbort.abort(new Error('shutdown'));
   }
 
   /** Stop the worker gracefully. */
   stop(): void {
     this.running = false;
+    this.idleWaiter.wake('stop'); this.slotWaiter.wake('stop');
+    this.wakeDrain?.stop(); this.wakeDrain = null;
     try { this.eldHistogram?.disable(); } catch { /* fail-open */ }
   }
 
@@ -1387,6 +1397,7 @@ export class MinionWorker extends EventEmitter {
           // The lockToken is minted per claim, so it is the generation.
           if (this.inFlight.get(job.id)?.lockToken === lockToken) {
             this.inFlight.delete(job.id);
+            if (this.slotWaiter.idle) this.slotWaiter.wake();
           }
           // D8a: don't failJob if the abort was infrastructure. The stall
           // detector will reclaim the row cleanly: a lock-renewal abort
@@ -1448,10 +1459,12 @@ export class MinionWorker extends EventEmitter {
         // Only delete the entry if it is still OURS (token = generation).
         if (this.inFlight.get(job.id)?.lockToken === lockToken) {
           this.inFlight.delete(job.id);
+          if (this.slotWaiter.idle) this.slotWaiter.wake();
         }
         if (!this.configurationError || this.configurationDrainFinished) this.executions.delete(lockToken);
         this.jobsCompleted += 1;
         this.checkMemoryLimit('post-job');
+        try { this.opts.onJobSettled(job); } catch { /* the terminal hook never affects the job */ }
       })
       // D7 / codex C5: close the SECOND unhandledRejection vector. If
       // executeJob's catch path throws (e.g., failJob's executeRaw
@@ -1534,7 +1547,7 @@ export class MinionWorker extends EventEmitter {
             abortSignal: abort.signal,
             shutdownSignal: this.shutdownAbort.signal,
             invocation: this.opts.childCliInvocation as { cmd: string; argsPrefix: string[] },
-            tiniPath: this.opts.childTiniPath,
+            tiniPath: this.opts.childTiniPath, maxRssMb: this.opts.maxRssMb,
             onExecutionStopped: () => {
               childExecutionStopped = true;
               const execution = this.executions.get(lockToken);
@@ -1546,19 +1559,18 @@ export class MinionWorker extends EventEmitter {
           })
         // #4218: attribute every gateway.chat() the handler makes to this
         // job so chat_usage_log rows carry `phase = 'job:<name>'`.
-        : await withSubmissionAuthority(authority, () => withChatPhase(`job:${job.name}`, () => runWithJobSpend(this.engine, job, context as MinionJobContext, handler)), abort.signal);
+        : await withEngineScope(this.engine, () => withSubmissionAuthority(authority, () => withChatPhase(`job:${job.name}`, () => runWithJobSpend(this.engine, job, context as MinionJobContext, handler)), abort.signal));
 
       // The child spawned and ran — the spawn path is healthy again.
       this._consecutiveChildSpawnFailures = 0;
 
       clearInterval(lockTimer);
 
-      // Complete the job (token-fenced)
-      const completed = await this.queue.completeJob(
-        job.id,
-        lockToken,
-        result != null ? (typeof result === 'object' ? result as Record<string, unknown> : { value: result }) : undefined,
-      );
+      const stored = result != null ? (typeof result === 'object' ? result as Record<string, unknown> : { value: result }) : undefined;
+      const verdict = jobResultOutcome(stored);
+      const completed = verdict.outcome === 'failed'
+        ? await this.queue.failJob(job.id, lockToken, verdict.reason!, 'failed', 0, jobOutcomeResult(stored, verdict))
+        : await this.queue.completeJob(job.id, lockToken, jobOutcomeResult(stored, verdict));
       const execution = this.executions.get(lockToken);
       if (execution) execution.stopped = true;
 
@@ -1566,6 +1578,7 @@ export class MinionWorker extends EventEmitter {
         console.warn(`Job ${job.id} completion dropped (lock token mismatch, job was reclaimed)`);
         return;
       }
+      if (verdict.outcome === 'failed') console.log(`Job ${job.id} (${job.name}) finished failed: ${verdict.reason}`);
       // resolveParent is folded into queue.completeJob() (same transaction as
       // status flip + token rollup + child_done), so a process crash here can't
       // strand the parent in waiting-children.
@@ -1714,7 +1727,7 @@ export class MinionWorker extends EventEmitter {
         return;
       }
 
-      const isUnrecoverable = err instanceof UnrecoverableError;
+      const refusal = jobRefusal(err), isUnrecoverable = refusal !== null || err instanceof UnrecoverableError; // #7239: refusals end now
       const attemptsExhausted = job.attempts_made + 1 >= job.max_attempts;
 
       let newStatus: 'delayed' | 'failed' | 'dead';
@@ -1740,7 +1753,7 @@ export class MinionWorker extends EventEmitter {
       // so handleStalled requeues it cleanly on a live pool (the D8a path).
       let failed: MinionJob | null;
       try {
-        failed = await this.queue.failJob(job.id, lockToken, errorText, newStatus, backoffMs);
+        failed = await this.queue.failJob(job.id, lockToken, errorText, newStatus, backoffMs, refusal ? refusedJobResult(refusal) : undefined);
       } catch (recordErr) {
         const recordMsg = recordErr instanceof Error ? recordErr.message : String(recordErr);
         console.error(
@@ -1749,7 +1762,7 @@ export class MinionWorker extends EventEmitter {
         if (!isRetryableConnError(recordErr)) throw recordErr;
         await this.reconnectAfterConnectionError('failJob', recordErr);
         try {
-          failed = await this.queue.failJob(job.id, lockToken, errorText, newStatus, backoffMs);
+          failed = await this.queue.failJob(job.id, lockToken, errorText, newStatus, backoffMs, refusal ? refusedJobResult(refusal) : undefined);
         } catch (retryErr) {
           if (isLocalConfigurationError(retryErr)) {
             this.blockForConfiguration(retryErr);
@@ -1775,7 +1788,7 @@ export class MinionWorker extends EventEmitter {
       if (newStatus === 'delayed') {
         console.log(`Job ${job.id} (${job.name}) failed, retrying in ${Math.round(backoffMs)}ms (attempt ${job.attempts_made + 1}/${job.max_attempts})`);
       } else {
-        console.log(`Job ${job.id} (${job.name}) permanently failed: ${errorText}`);
+        console.log(`Job ${job.id} (${job.name}) ${refusal ? `refused (${refusal.code}), not retried` : 'permanently failed'}: ${errorText}`);
       }
     }
   }

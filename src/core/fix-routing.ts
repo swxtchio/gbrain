@@ -94,6 +94,7 @@ export function pinRouting(argv: readonly string[], routing: FixRouting | undefi
 
 let cliProvider: (() => FixRouting | undefined) | null = null;
 let resolvedSource: string | undefined;
+let resolvedBrain: string | undefined;
 let recording = false;
 
 /**
@@ -107,13 +108,37 @@ export function installCliRouting(provider: () => FixRouting | undefined): void 
   recording = true;
 }
 
+let sourceNoteScope: (() => { resolvedSource?: string } | undefined) | null = null;
+
+/** A resident serve answering for a one-shot CLI (the warm CLI socket) records each request's first source for that CLI, not for itself. */
+export function setSourceNoteScope(scope: () => { resolvedSource?: string } | undefined): void {
+  sourceNoteScope = scope;
+}
+
 /** Called by the source resolver: the first source an invocation resolves is the one its fixes pin. */
 export function noteResolvedSource(sourceId: string): void {
+  const scoped = sourceNoteScope?.();
+  if (scoped) {
+    if (scoped.resolvedSource === undefined && pinnableSource(sourceId)) scoped.resolvedSource = sourceId;
+    return;
+  }
   if (recording && resolvedSource === undefined && pinnableSource(sourceId)) resolvedSource = sourceId;
 }
 
 export function recordedSource(): string | undefined {
   return resolvedSource;
+}
+
+/**
+ * Called where this process picks the brain it opens or the resident owner it asks: that brain, not one resolved again
+ * later, is what its commands and results name.
+ */
+export function noteResolvedBrain(brainId: string): void {
+  resolvedBrain = brainId;
+}
+
+export function recordedBrain(): string | undefined {
+  return resolvedBrain;
 }
 
 export function cliRouting(): FixRouting | undefined {
@@ -124,5 +149,6 @@ export function cliRouting(): FixRouting | undefined {
 export function __resetCliRoutingForTests(): void {
   cliProvider = null;
   resolvedSource = undefined;
+  resolvedBrain = undefined;
   recording = false;
 }
