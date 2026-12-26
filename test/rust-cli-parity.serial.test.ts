@@ -71,6 +71,7 @@ function childEnv(brain: Brain): Record<string, string> {
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) out[key] = value;
   for (const key of Object.keys(out)) {
     if (/^(DATABASE_URL|GBRAIN_DATABASE_URL|GBRAIN_BRAIN_ID|GBRAIN_SOURCE|GBRAIN_RUST_ENGINE_ADDON)$/.test(key)) delete out[key];
+    if (key === 'GBRAIN_EMBEDDING_MODEL' || key === 'GBRAIN_EMBEDDING_DIMENSIONS') delete out[key];
     if (/(_API_KEY|_API_TOKEN)(__|$)/.test(key)) delete out[key]; // keyless: no provider is ever called
   }
   return {
@@ -95,7 +96,14 @@ function makeBrain(backend: Backend, name: BrainName = backend): Brain {
   const home = join(root, name, 'home');
   const db = join(root, name, 'db');
   mkdirSync(join(home, '.gbrain'), { recursive: true });
-  writeFileSync(join(home, '.gbrain', 'config.json'), JSON.stringify({ engine: backend, database_path: db }));
+  // PGLite schema setup persists an embedding identity. Set the fixture's
+  // model and width explicitly so both engines start with the same settings.
+  writeFileSync(join(home, '.gbrain', 'config.json'), JSON.stringify({
+    engine: backend,
+    database_path: db,
+    embedding_model: 'voyage:voyage-4',
+    embedding_dimensions: 1024,
+  }));
   return { backend, home, db };
 }
 
@@ -280,6 +288,11 @@ describe.skipIf(!HAVE_ADDON)('the CLI on a Rust brain answers like the CLI on a 
       const pgJson = parseJson(pg.stdout);
       // The PGLite answer is the reference: it must succeed with JSON on stdout.
       expect({ exitCode: pg.exitCode, json: pgJson !== undefined, stderr: pg.exitCode === 0 ? '' : pg.stderr }).toEqual({ exitCode: 0, json: true, stderr: '' });
+      if (args[0] === 'whoami') {
+        expect(pgJson).toMatchObject({ readiness: expect.arrayContaining([
+          expect.objectContaining({ capability: 'embeddings', state: 'degraded', reason: 'key_missing' }),
+        ]) });
+      }
       if (!rust || engineMissing(rust)) {
         table.push({ command: label(args), state: 'no-engine', note: '' });
         return;
