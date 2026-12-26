@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Windows hidden-console guard (#4992; docs/TESTING.md#windows-hidden-console-guard).
+ * Windows hidden-console guard (#4992; docs/ci-guards.md#windows-hidden-console-guard).
  *
  * On Windows a detached gbrain child has no console, so every console program
  * it launches without `windowsHide` opens a visible console window that takes
@@ -24,9 +24,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import ts from 'typescript';
+import { shownLine } from './lib/check-shown.ts';
 
 const ROOT = process.env.GBRAIN_GUARD_ROOT ?? join(import.meta.dir, '..');
-const ANCHOR = 'docs/TESTING.md#windows-hidden-console-guard';
+const ANCHOR = 'docs/ci-guards.md#windows-hidden-console-guard';
 const SEAM = 'src/core/spawn.ts';
 const MODULES = new Set(['child_process', 'node:child_process']);
 
@@ -42,12 +43,8 @@ const ALLOWLIST: Record<string, string> = {
  */
 const NOT_YET_MIGRATED: Record<string, string> = {
   'src/commands/bootstrap.ts': 'not yet migrated: open PR #6283, #6319 edits this file',
-  'src/commands/eval-longmemeval.ts': 'not yet migrated: open PR #6790 edits this file',
-  'src/commands/serve.ts': 'not yet migrated: open PR #6437 edits this file',
   'src/commands/setup.ts': 'not yet migrated: open PR #6406 edits this file',
   'src/commands/takes.ts': 'not yet migrated: open PR #6505 edits this file',
-  'src/commands/upgrade.ts': 'not yet migrated: open PR #6769 edits this file',
-  'src/core/bootstrap/verify.ts': 'not yet migrated: open PR #6793 edits this file',
   'src/core/harness/install.ts': 'not yet migrated: open PR #6319, #6406 edits this file',
   'src/core/persistence/engine-graduation.ts': 'not yet migrated: persistence write path, migrated with its owning work (GBRA-101)',
   'src/core/persistence/sync-blobs.ts': 'not yet migrated: persistence write path, migrated with its owning work (GBRA-101)',
@@ -134,6 +131,7 @@ if (violations.length) {
   console.error('Why:  on Windows a console program launched from a detached gbrain process without windowsHide opens a visible console window that takes focus (#4992).');
   console.error(`See:  ${ANCHOR}`);
   console.error(`check-windows-hide: ${violations.length} violation(s)`);
+  console.error(shownLine('apply each Fix line above, then bun run check:windows-hide'));
   process.exit(1);
 }
 console.log(`check-windows-hide: ok (src/, seam ${SEAM}, ${Object.keys(ALLOWLIST).length} allowlisted opt-out, ${Object.keys(NOT_YET_MIGRATED).length} not yet migrated)`);

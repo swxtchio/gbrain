@@ -74,8 +74,8 @@ stdin:
   callers retry or escalate, as for any capped answer) and reports
   `providerMetadata['claude-cli'].code = 'continuation_unproven'` with its
   reason. The gateway keeps that result as it is: the `chat_fallback_chain`
-  does not resend it (only refusals and thrown errors move to the next
-  model), and `toolLoop` stops `length` without dispatching a tool.
+  does not resend it (only thrown errors, and refusals when
+  `chat_fallback_on_refusal` is true, move to the next model), and `toolLoop` stops `length` without dispatching a tool.
 - `--tools ''` disables every built-in tool (Bash/Read/WebSearch/…) — the
   subprocess must behave like a raw LLM, not a full agent.
 - `--strict-mcp-config` skips loading the user's MCP servers. Without it,
@@ -94,6 +94,14 @@ stdin:
   gbrain's own hooks therefore still fires inside claude-cli calls; gbrain's
   Stop hook, the serve-side harvest and the sweep all skip those
   self-captures, so nothing is extracted from them.
+- A call with an output cap carries it as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` in
+  both the `--settings` env and the child env. Claude Code thinks by default
+  on Claude 5 models, and the API needs a thinking budget of at least 1024
+  tokens below that cap, so a call capped at 1024 tokens or fewer (the
+  `models doctor` probe, query-intent and classification calls) also sets
+  `MAX_THINKING_TOKENS=0` in both places and reports
+  `providerMetadata['claude-cli'].thinking = 'disabled_below_floor'`. A larger
+  cap leaves thinking to the CLI.
 - The subprocess env is a copy of gbrain's own process env with the
   cloud-auth routing variables scrubbed before spawn: the three direct-API
   keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`)
@@ -117,9 +125,20 @@ stdin:
 
 `--bare` (which would skip loading the user-level `~/.claude/CLAUDE.md`
 entirely) is not among the flags passed, because it also forces
-`ANTHROPIC_API_KEY` auth (per the recipe's source comment). One effect of
-not passing it: the user-level `~/.claude/CLAUDE.md` still loads and gets
-cached tokens on every call.
+`ANTHROPIC_API_KEY` auth (per the recipe's source comment). On Claude Code
+2.1.314 or newer the child gets `--setting-sources ""` instead, so your
+user-level `~/.claude/CLAUDE.md`, memory and `settings.json` stay out of
+every call and the login is kept (gbrain reads `claude --version` once per
+binary per process). An older CLI still loads them on every call.
+
+Trade-off: `--setting-sources ""` loads no settings source at all, so the
+`env` block, `apiKeyHelper` and permission rules in your `settings.json` don't
+reach the child either. The subscription (OAuth) login is kept, but a claude
+login or proxy that depends on `settings.json` doesn't apply to gbrain's
+claude-cli calls on these versions. To load them again, set
+`GBRAIN_CLAUDE_CLI_USER_SETTINGS=1` in the environment gbrain runs in (your
+shell or `~/.gbrain/.env`; a project `.env` can't set it): the child then gets
+no `--setting-sources` flag and gbrain skips the version probe.
 
 The adapter does not use `claude`'s own agentic tool-calling — it injects a
 fenced instruction block into the system prompt teaching the model a
@@ -147,7 +166,7 @@ above.
 | Prompt caching | The recipe declares `supports_prompt_cache: true`: Claude Code caches prompt prefixes itself on every `--print` run (Anthropic's Claude Code docs put `-p` runs in the main-conversation TTL bucket — one hour on a subscription, five minutes on an API key). gbrain cannot place `cache_control` breakpoints on this path — the adapter renders messages to stdin text and ignores `providerOptions` — so caching is automatic rather than gateway-driven, and `doctor`'s `subagent_capability` does not grade a claude-cli subagent tier `degraded:no_caching`. `cache_read_input_tokens` is surfaced as `usage.cachedInputTokens` (next row). |
 | Usage / token counts | Reported `usage.input_tokens` / `usage.output_tokens` are read straight from the CLI's `--output-format json` envelope (`result.usage?.input_tokens` / `output_tokens`); gbrain does not independently count tokens for this path. The envelope's `cache_read_input_tokens` is surfaced as `usage.cachedInputTokens`, so cache reads are counted in gbrain's usage accounting; `cache_creation_input_tokens` is not surfaced (the AI SDK's usage shape has no corresponding field). |
 | Cost figures | The recipe declares `cost_per_1m_input_usd: 3.0` / `cost_per_1m_output_usd: 15.0` — the same Sonnet-class figures the `anthropic` recipe declares (`price_last_verified: 2026-06-17`) — purely so gbrain's budget ledger has a number to attribute per call. Neither the recipe nor the adapter code checks what you're actually billed; treat these as the ledger's nominal per-call number, not a verified charge. The `--max-usd` / `--max-cost` budget gate does not read them either: it prices `claude-cli:<model>` at the nominal Anthropic rate for that model, and a short alias (`claude-cli:haiku`) prices identically to the dated id it resolves to; `pricing.overrides` forces $0 or a real rate for any `claude-cli:*` string, and on a subscription one line prices every claude-cli model: `gbrain pricing set 'claude-cli:*' --rate 0` (an exact model entry still wins; at $0 no cap limits claude-cli calls). |
-| User-level CLAUDE.md | `~/.claude/CLAUDE.md` still loads on every call (see above) — only the working directory changes (see "What actually happens on a call" for exactly what that directory is and isn't). |
+| User-level CLAUDE.md | Kept out on Claude Code 2.1.314 or newer (`--setting-sources ""`); an older CLI loads `~/.claude/CLAUDE.md` on every call (see above). Otherwise only the working directory changes (see "What actually happens on a call" for exactly what that directory is and isn't). |
 
 ## Doctor probe timeout: per-recipe, 30s for claude-cli
 
@@ -194,6 +213,11 @@ check, removal and hosted brains. Two points are specific to `claude-cli`:
   claude-cli error is the one reported.
 - Every call still tries the claude-cli model first, so during the limit
   window each call pays one failed CLI spawn before the fallback runs.
+
+## Self-update spawn race (npm installs) and expired-login paging
+
+- **npm self-update window:** a native Claude Code install swaps a symlink atomically, whereas an npm global install (`@anthropic-ai/claude-code`) rewrites the binary in place. Spawns that land mid-update can hit transient `ENOENT` or `ENOEXEC`. `ClaudeCliLanguageModel` automatically retries retryable `ENOENT`/`ENOEXEC` spawn failures with bounded backoff (1 s, 2 s, 5 s, 10 s). On hosts that see longer reinstalls, set `DISABLE_AUTOUPDATER=1` in `~/.gbrain/.env` so gbrain's own subprocesses never start an update, or point `GBRAIN_CLAUDE_CLI_BIN` at a pinned binary or wrapper.
+- **Expired login alerting:** repeated recent `provider_auth` halts (>= 2 in the last 2 UTC days with 0 completed rounds) escalate `extract_health` to `fail` (`code: extract_provider_auth_outage`), which is P0 and pages through `gbrain doctor --alert`. Ordinary non-auth halt-rate warnings stay non-paging `warn`, and `extract_health` clears back to non-paging once you sign in again (e.g. `claude auth login`) and an extraction round completes.
 
 ## Troubleshooting
 

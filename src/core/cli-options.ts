@@ -13,6 +13,7 @@ import type { ProgressOptions } from './progress.ts';
 import { opError } from './ops/contract.ts';
 
 export interface CliOptions {
+  rawDryRun?: boolean;
   quiet: boolean;
   progressJson: boolean;
   progressInterval: number; // ms
@@ -30,6 +31,8 @@ export interface CliOptions {
    * the reranker. Has no effect on other commands.
    */
   explain: boolean;
+  /** `--timings` on `gbrain search/query`: per-phase `timings_ms` and model-call `cost` (cli/search-timings.ts). */
+  timings?: boolean;
   /**
    * `--brain <id>` — which BRAIN (database) this invocation targets: 'host'
    * or a mount id from ~/.gbrain/mounts.json. Parsed here (stripped before
@@ -48,7 +51,21 @@ export interface CliOptions {
   writeWaitMs?: number | null;
   /** #5232: `--accept-pending` (true) / `--no-accept-pending` (false); unset = GBRAIN_ACCEPT_PENDING. */
   acceptPending?: boolean | null;
+  /**
+   * GBRA-218: `--as <member>` — preview an operation's reads as that member
+   * (src/cli/main.ts validates the member and sets the caller-access record).
+   * Unset when the flag is absent. `gbrain access` owns its own `--as`.
+   */
+  as?: string;
+  /**
+   * GBRA-498: `--room <list>` — the shared chat this answer goes to (member ids, group:<id>, guest). It never changes
+   * what is read: the result is marked for the room (src/cli/room.ts). A `--room` with no value is `''`, a declared
+   * room that could not be read, so every item is marked unknown instead of the flag being dropped. Unset when absent.
+   */
+  room?: string;
 }
+
+export const THIN_CLIENT_BRAIN_FLAG_MESSAGE = '--brain is not supported on a thin-client install: the remote server is a single brain.';
 
 export const DEFAULT_CLI_OPTIONS: CliOptions = {
   quiet: false,
@@ -131,6 +148,9 @@ export const TIMEOUT_OWNING_COMMANDS = new Set(['sync', 'remote']);
  */
 export const EXPLAIN_CLAIMING_COMMANDS = new Set(['query', 'search', 'ask', 'call']);
 
+/** Commands whose result formatter reads the global `--timings`; every other command gets the flag back in place. */
+export const TIMINGS_CLAIMING_COMMANDS = new Set(['query', 'search', 'ask']);
+
 /**
  * #6625: command routes whose own parser reads `--wait` (a duration such as
  * `5m`, not the #5232 write wait in seconds). For these the global parser
@@ -140,7 +160,63 @@ export const EXPLAIN_CLAIMING_COMMANDS = new Set(['query', 'search', 'ask', 'cal
  */
 export const WAIT_OWNING_ROUTES: readonly (readonly string[])[] = [['sources', 'writer', 'movement']];
 
+/**
+ * Commands that take a key. A global flag is read before the command runs, so for these a value it cannot use is refused
+ * by the flag's name alone: the text may be a secret typed in the wrong place.
+ */
+const KEY_TAKING_COMMANDS: ReadonlySet<string> = new Set(['custody', 'backup']);
+const GLOBAL_VALUE_FLAGS: Readonly<Record<string, (value: string) => boolean>> = {
+  '--progress-interval': value => parseInterval(value) !== null,
+  '--timeout': value => parseTimeout(value) !== null,
+  '--wait': value => { try { parseWaitSeconds(value); return true; } catch { return false; } },
+  '--brain': value => BRAIN_ID_RE.test(value),
+  '--as': value => value.length > 0 && !value.startsWith('-'),
+  '--room': () => true,
+};
+const GLOBAL_SWITCHES: ReadonlySet<string> = new Set(['--quiet', '--progress-json', '--explain', '--timings', '--accept-pending', '--no-accept-pending']);
+/**
+ * Each global flag written with a value, and the first word that is neither a flag nor such a value. After an unknown
+ * option in front, a command that takes a key counts wherever it stands: no other reading runs, and the words before it
+ * may be a secret. `before` is how many words come before the command, and `unknown` says that one of them is unknown.
+ */
+function readGlobalValues(argv: readonly string[]): { command: string | undefined; values: Array<[flag: string, value: string]>; before: number; unknown: boolean } {
+  const values: Array<[string, string]> = [];
+  let command: string | undefined, before = argv.length, unknown = false;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    const at = token.indexOf('=');
+    const flag = at < 0 ? token : token.slice(0, at);
+    if (Object.hasOwn(GLOBAL_VALUE_FLAGS, flag)) {
+      if (at >= 0) values.push([flag, token.slice(at + 1)]);
+      else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith('-')) values.push([flag, argv[++i]!]);
+      else if (flag !== '--room') values.push([flag, '']);
+    } else if (command === undefined && token.startsWith('-')) unknown ||= !GLOBAL_SWITCHES.has(token);
+    else if (command === undefined && (!unknown || KEY_TAKING_COMMANDS.has(token))) { command = token; before = i; }
+  }
+  return { command, values, before, unknown };
+}
+const keyTakingCommandNamed = (argv: readonly string[]): boolean => KEY_TAKING_COMMANDS.has(readGlobalValues(argv).command ?? '');
+const unreadableGlobalFlag = (argv: readonly string[]): string | null => readGlobalValues(argv).values.find(([flag, value]) => !GLOBAL_VALUE_FLAGS[flag]!(value))?.[0] ?? null;
+
+/** `custody` checks its own words and answers in its own shape, so only what is read here is checked for it. */
+function refuseKeysIn(argv: readonly string[]): void {
+  const { command, values, before, unknown } = readGlobalValues(argv);
+  const { refuseTypedKeys } = require('./custody/typed-key.ts') as typeof import('./custody/typed-key.ts');
+  refuseTypedKeys(command === 'custody' ? [...argv.slice(0, before), ...values.flat()] : argv);
+  if (unknown) throw opError('invalid_params', `An option before ${command} is not one that gbrain has. It is not shown, because this command handles keys.`, `Put the options of ${command} after it. Keys are only read from a file or from standard input. If what you typed was a secret, it is now in your shell history: treat it as exposed.`);
+}
+
+/** A command word as it may be shown and recorded. Anything that isn't a plain word may be a secret in the wrong place. */
+export function shownCommand(word: string): string {
+  const plain = /^(-{0,2}[a-z][a-z0-9_-]{0,47})(?:=|$)/i.exec(word)?.[1];
+  const { looksLikeKey } = require('./custody/typed-key.ts') as typeof import('./custody/typed-key.ts');
+  return plain && !looksLikeKey(word) ? plain : '(not shown: it could be a secret)';
+}
+
 export function parseGlobalFlags(argv: string[]): { cliOpts: CliOptions; rest: string[] } {
+  if (keyTakingCommandNamed(argv)) refuseKeysIn(argv);
+  const unread = keyTakingCommandNamed(argv) ? unreadableGlobalFlag(argv) : null;
+  if (unread) throw opError('invalid_params', `${unread} was given a value it does not take. The value is not shown, because this command handles keys.`, `Correct ${unread}, or leave it out. Keys are only read from a file or from standard input. If what you typed was a secret, it is now in your shell history: treat it as exposed.`);
   const cliOpts: CliOptions = { ...DEFAULT_CLI_OPTIONS };
   // #3013: --timeout can't be resolved inline — whether the GLOBAL parser
   // claims it depends on which command is running, and the command token is
@@ -151,7 +227,9 @@ export function parseGlobalFlags(argv: string[]): { cliOpts: CliOptions; rest: s
     | { plain: string }
     | { timeoutValue: string; equalsForm: boolean }
     | { explainFlag: true }
-    | { waitValue: string | undefined };
+    | { timingsFlag: true }
+    | { waitValue: string | undefined }
+    | { asValue: string };
   const slots: Slot[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -199,6 +277,10 @@ export function parseGlobalFlags(argv: string[]): { cliOpts: CliOptions; rest: s
       slots.push({ timeoutValue: a.slice('--timeout='.length), equalsForm: true });
       continue;
     }
+    if (a === '--timings') {
+      slots.push({ timingsFlag: true });
+      continue;
+    }
     // v0.40.4 — --explain for `gbrain search/query` per-stage attribution.
     // #4541: like --timeout, whether the global parser claims it depends on
     // the command, which is only known after the full scan — slot it.
@@ -230,6 +312,20 @@ export function parseGlobalFlags(argv: string[]): { cliOpts: CliOptions; rest: s
     }
     if (a.startsWith('--wait=')) {
       slots.push({ waitValue: a.slice('--wait='.length) });
+      continue;
+    }
+    // GBRA-218: --as <member>. Slotted like --wait: `gbrain access check` owns its own --as list.
+    if (a === '--as' || a.startsWith('--as=')) {
+      const value = a === '--as' ? argv[++i] : a.slice('--as='.length);
+      if (value === undefined || value.length === 0 || value.startsWith('-')) throw new Error('--as requires a member id (gbrain access member list).');
+      slots.push({ asValue: value });
+      continue;
+    }
+    if (a === '--room' || a.startsWith('--room=')) {
+      const next = argv[i + 1];
+      if (a !== '--room') cliOpts.room = a.slice('--room='.length);
+      else if (next === undefined || next.startsWith('-')) cliOpts.room = '';
+      else { cliOpts.room = next; i++; }
       continue;
     }
     if (a === '--accept-pending' || a === '--no-accept-pending') {
@@ -303,6 +399,16 @@ export function parseGlobalFlags(argv: string[]): { cliOpts: CliOptions; rest: s
       } else {
         deferredExplain.push('--explain');
       }
+      continue;
+    }
+    if ('timingsFlag' in s) {
+      if (commandSlot !== undefined && TIMINGS_CLAIMING_COMMANDS.has(commandSlot.plain)) cliOpts.timings = true;
+      else rest.push('--timings');
+      continue;
+    }
+    if ('asValue' in s) {
+      if (commandSlot?.plain === 'access') rest.push('--as', s.asValue);
+      else cliOpts.as = s.asValue;
       continue;
     }
     if ('waitValue' in s) {
@@ -455,6 +561,10 @@ export interface MaybeBackgroundOpts {
   paramBuilder: (args: string[]) => Record<string, unknown>;
   /** Source id for the idempotency key namespace. Default 'cli'. */
   source?: string;
+  /** Job data that differs between repeats of one request, so it stays out of the idempotency key. */
+  unkeyed?: Record<string, unknown>;
+  /** Queue a new job when the one this request maps to has completed; one that still waits or runs is reused. */
+  afterCompleted?: boolean;
   /** The user's spend authorization for a consent-gated paid job (stored on the row, never in data). */
   spendAuthorization?: SpendAuthorization;
 }
@@ -493,12 +603,17 @@ export async function maybeBackground(opts: MaybeBackgroundOpts): Promise<boolea
   // D9: content-hash idempotency key. No time-slot — same intent = same
   // key. Failed-row replay is the doctor --remediate loop's job, not
   // the CLI --background path's job.
-  const idempotency_key = `${source}:${opts.jobName}:${sha8(canonicalJson(params))}`;
+  let idempotency_key = `${source}:${opts.jobName}:${sha8(canonicalJson(params))}`;
 
   try {
     const { MinionQueue } = await import('./minions/queue.ts');
     const queue = new MinionQueue(opts.engine);
-    const job = await queue.add(opts.jobName, params, {
+    if (opts.afterCompleted) {
+      const { completedJobWithKey } = await import('./engine-sql/jobs.ts');
+      const request = idempotency_key;
+      for (let last = await completedJobWithKey(opts.engine, request); last !== undefined; last = await completedJobWithKey(opts.engine, idempotency_key)) idempotency_key = `${request}:after-${last}`;
+    }
+    const job = await queue.add(opts.jobName, { ...params, ...opts.unkeyed }, {
       queue: 'default',
       idempotency_key,
       max_attempts: 2,

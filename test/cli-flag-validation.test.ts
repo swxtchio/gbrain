@@ -28,7 +28,7 @@ import { operations, operationsByName } from '../src/core/operations.ts';
 import { buildFlagRegistry } from '../scripts/generate-flag-registry.ts';
 
 const BOGUS = '--definitely-not-a-real-flag-xyz';
-const EXEMPT = new Set(['call', 'config']); // jobs is exempt only for `submit`
+const EXEMPT = new Set(['call', 'config', 'custody']); // jobs is exempt only for `submit`; custody refuses in its own parser without repeating the text (custody-cli.test.ts)
 
 describe('#2185 sweep — every command rejects a nonsense flag', () => {
   test('every CLI_ONLY command rejects the bogus flag (validator lane)', () => {
@@ -107,6 +107,25 @@ describe('#2185 acceptance — real usage stays legal', () => {
     expect(validateCommandFlags('sync', ['--full'])).toBeNull();
   });
 
+  test('#7599: serve does not take sync --watch from the pool-profile module it imports', () => {
+    expect(validateCommandFlags('serve', ['--watch'])).toBe('--watch');
+    expect(validateCommandFlags('sync', ['--watch'])).toBeNull();
+    for (const args of [['--access', 'read-only'], ['--access=read-only']]) expect(validateCommandFlags('serve', args)).toBeNull();
+  });
+
+  test('#4135: doctor, sources and repos do not take a flag only extract-conversation-facts reads', () => {
+    expect(validateCommandFlags('extract-conversation-facts', ['--segment-limit', '1'])).toBeNull();
+    for (const command of ['doctor', 'sources', 'repos']) expect(validateCommandFlags(command, ['--segment-limit', '1'])).toBe('--segment-limit');
+  });
+
+  test('#12377 a search hint in a shared error never legalises --match on another command', () => {
+    for (const command of ['capture', 'doctor', 'embed', 'extract', 'identity', 'quarantine', 'reindex-code', 'sources', 'sync', 'trust']) {
+      expect([command, validateCommandFlags(command, ['--match', 'notes/one'])]).toEqual([command, '--match']);
+    }
+    expect(validateCommandFlags('quarantine', ['scan', '--apply', '--match', 'notes/one'])).toBe('--match');
+    expect(validateCommandFlags('search', ['alice', '--match', 'keyword'])).toBeNull();
+  });
+
   test('scope flags require direct consumption on upgrade surfaces', () => {
     expect(validateCommandFlags('reindex', ['--markdown', '--type', 'atom'])).toBeNull();
     expect(validateCommandFlags('upgrade', ['--type', 'atom'])).toBe('--type');
@@ -120,6 +139,12 @@ describe('#2185 acceptance — real usage stays legal', () => {
     // `bun run build:flag-registry` was re-run — pin the accepted form.
     expect(validateCommandFlags('sources', ['push', '--message', 'x', '--allow-unverified-remote'])).toBeNull();
     expect(validateCommandFlags('sources', ['push', BOGUS])).toBe(BOGUS);
+  });
+
+  test('sources add accepts the meetings and slack flags the lifecycle parser reads', () => {
+    expect(validateCommandFlags('sources', ['add', 'm', '--kind', 'meetings', '--provider', 'fireflies', '--transcript', 'full', '--lookback-days', '3',
+      '--sync-interval-min', '60', '--record', 'database', '--visibility', 'private'])).toBeNull();
+    expect(validateCommandFlags('sources', ['add', 's', '--kind', 'slack', '--channels', 'C0123ABCDEF', '--timezone', 'UTC', '--max-requests', '100', '--skip', 'CNOPE00001'])).toBeNull();
   });
 
   // Pre-landing review regression: the validator rejected the CLI-local
@@ -162,14 +187,14 @@ describe('#2185 parseOpArgs inline = form (regression rule: changed token consum
     expect(p.limit).toBe(5);
   });
 
-  test('boolean =false negates; =0 keeps the raw!==false rule (pinned semantics)', async () => {
+  test('boolean =false negates; =0 is refused, never read as true (#9918)', async () => {
     const { parseOpArgs } = await import('../src/cli/main.ts');
     const withBool = operations.find(o =>
       o.cliHints && Object.values(o.params).some(pp => pp.type === 'boolean'))!;
     const key = Object.entries(withBool.params).find(([, pp]) => pp.type === 'boolean')![0];
     const flag = `--${key.replace(/_/g, '-')}`;
     expect(parseOpArgs(withBool, [`${flag}=false`])[key]).toBe(false);
-    expect(parseOpArgs(withBool, [`${flag}=0`])[key]).toBe(true);
+    expect(() => parseOpArgs(withBool, [`${flag}=0`])).toThrow(`${flag}=… takes only true or false`);
   });
 
   test('undeclared =-form key keeps the historical junk-fallthrough (validator rejects it first)', async () => {
@@ -225,6 +250,14 @@ describe('#2185 red-team regressions', () => {
     // backfill genuinely consumes it (has('--dry-run') in backfill.ts) —
     // the gate must not strip real consumers.
     expect(CLI_FLAG_REGISTRY['backfill']).toContain('--dry-run');
+  });
+
+  test('decide refuses the source selectors it only prints for other commands', () => {
+    // Accepted and ignored, the first would withdraw r7 for good and the second would sweep every source.
+    expect(validateCommandFlags('decide', ['proposals', 'accept', '12', '--source-id', 'r7', '--yes'])).toBe('--source-id');
+    expect(validateCommandFlags('decide', ['sweep', '--slot', 'conflict', '--source-id', 'work'])).toBe('--source-id');
+    for (const flag of ['--sources', '--all-sources', '--visibility']) expect(validateCommandFlags('decide', ['sweep', '--slot', 'conflict', flag])).toBe(flag);
+    expect(validateCommandFlags('decide', ['sweep', '--slot', 'conflict', '--source', 'work'])).toBeNull();
   });
 
   test('the internal run-child argv builder does not legalise its flags for importers', () => {

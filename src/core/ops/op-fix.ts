@@ -9,9 +9,16 @@
  */
 import type { Action, Effect, McpCall, Transport } from '../agent-output.ts';
 import type { RegistryCode } from '../error-registry.ts';
+import { isWorkOnly, isWorkOperation } from '../scope.ts';
 import { opError, type AuthInfo, type OperationContext, type OperationError, type ParamDef } from './contract.ts';
 
 type TransportCtx = Pick<OperationContext, 'remote' | 'transport'>;
+
+export function rejectDryRun(ctx: OperationContext, params: Record<string, unknown> | undefined, tool: string, suggestion: string): void {
+  if (ctx.dryRun || params?.dry_run) {
+    throw opError('invalid_params', `${tool} does not support dry_run. No changes were made.`, suggestion);
+  }
+}
 
 /** The caller's surface: the trusted local CLI, or an MCP transport. */
 export function opTransport(ctx: TransportCtx): Transport {
@@ -86,8 +93,12 @@ export function hostOnlyError(
 function exampleValue(def: ParamDef | undefined, choices: readonly string[] | undefined): unknown {
   if (choices?.length) return choices[0];
   if (def?.default !== undefined) return def.default;
+  if (def?.anyOf?.length) {
+    const first = def.anyOf[0]!;
+    return first.type === 'array' && first.items?.type === 'string' ? ['value'] : exampleValue(first, undefined);
+  }
   switch (def?.type) {
-    case 'number': return 10;
+    case 'number': case 'integer': return 10;
     case 'boolean': return true;
     case 'array': return [];
     case 'object': return {};
@@ -95,17 +106,29 @@ function exampleValue(def: ParamDef | undefined, choices: readonly string[] | un
   }
 }
 
+function paramTypePhrase(def: ParamDef | undefined): string {
+  if (def?.anyOf?.length) {
+    return def.anyOf.map(b =>
+      b.type === 'array' && b.items ? `an array of ${b.items.type}s`
+        : b.type === 'integer' ? 'a whole number'
+          : `${/^[aeiou]/i.test(b.type) ? 'an' : 'a'} ${b.type}`,
+    ).join(' or ');
+  }
+  return `a ${def?.type ?? 'value'}`;
+}
+
 /**
  * B2/B3: `invalid_params` naming the parameter on the caller's surface, its
- * valid choices (or type and description) and one example call. The caller's
- * raw value is never echoed (messages can be persisted to request logs).
+ * valid choices (or type and description) and one example call (`call`, when
+ * the parameter alone does not make a valid call). The caller's raw value is
+ * never echoed (messages can be persisted to request logs).
  */
 export function invalidParam(
   ctx: TransportCtx,
   tool: string,
   param: string,
   message: string,
-  opts: { choices?: readonly string[]; example?: unknown; def?: ParamDef; legacy_error?: string; fix?: Action } = {},
+  opts: { choices?: readonly string[]; example?: unknown; call?: string; def?: ParamDef; legacy_error?: string; fix?: Action } = {},
 ): OperationError {
   const example = opts.example ?? exampleValue(opts.def, opts.choices ?? opts.def?.enum);
   const choices = opts.choices ?? opts.def?.enum;
@@ -113,8 +136,8 @@ export function invalidParam(
   const name = cli ? `--${param.replace(/_/g, '-')}` : `\`${param}\``;
   const what = choices?.length
     ? `one of: ${choices.join(', ')}`
-    : `a ${opts.def?.type ?? 'value'}${opts.def?.description ? ` (${opts.def.description.replace(/\.$/, '')})` : ''}`;
-  const call = cli ? paramUse(ctx, param, example) : `${tool} {"${param}": ${JSON.stringify(example)}}`;
+    : `${paramTypePhrase(opts.def)}${opts.def?.description ? ` (${opts.def.description.replace(/\.$/, '')})` : ''}`;
+  const call = opts.call ?? (cli ? paramUse(ctx, param, example) : `${tool} {"${param}": ${JSON.stringify(example)}}`);
   return opError('invalid_params', message, `Pass ${name} as ${what}. Example: ${call}.`, {
     ...(opts.legacy_error ? { legacy_error: opts.legacy_error } : {}),
     ...(opts.fix ? { fix: opts.fix } : {}),
@@ -123,6 +146,14 @@ export function invalidParam(
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function workScopeRefusal(op: string, auth: Pick<AuthInfo, 'scopes' | 'workOnly'> | undefined): OperationError | null {
+  if (!isWorkOnly(auth)) return null;
+  if (isWorkOperation(op)) return null;
+  return opError('permission_denied', 'Work-scoped tokens cannot access memory, page, or admin operations.',
+    'Do not retry. Work-scoped connections are restricted to narrow work_* operations only.',
+    { legacy_error: 'ERR_SCOPE_DENIED', reason: 'work_scope_only', retryable: false });
+}
 
 /**
  * B5: the one scope-denial error. Code `insufficient_scope` (the caller's

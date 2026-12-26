@@ -21,7 +21,10 @@ import type { PageKey, PageSnapshot, PageSnapshotOptions } from '../page-state/t
 import { assertPageRevision } from '../page-state/types.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { EmbeddingState, EmbeddingStateCounts, EmbeddingStateRow } from '../embedding-state.ts';
-import type { Chunk, ChunkInput, ChunklessPageRow, ResolvedColumn, StaleChunkRow } from '../types.ts';
+import type { Chunk, ChunkInput, ChunklessPageRow, ChunkReuseRow, ResolvedColumn, StaleChunkRow } from '../types.ts';
+import type { ChunkMove } from '../page-state/chunk-moves.ts';
+import { rederiveHiddenSql } from '../eligibility/sql.ts';
+import { pageSearchVectorSql } from '../fts-language.ts';
 import { rowToChunk, validateSlug } from '../utils.ts';
 import { createHash } from 'node:crypto';
 import { jsonRowBatches, sanitizeText } from '../batch-rows.ts';
@@ -33,9 +36,9 @@ import {
   COLUMN_NAME_REGEX,
   EmbeddingColumnNotRegisteredError,
 } from '../search/embedding-column.ts';
-import { chunkDocumentOrder, chunkGenerationFilter, chunkManifestJoin, chunkVisibleFilter, chunkWriteInvalidations, currentTextProjectionFilter, movableChunkSql, requiresSafeChunks, safeChunksFilter } from '../search/safe-chunks.ts';
-import { privatePagesFilterFragment } from '../search/private-visibility.ts';
-import { splitEmbeddingSignature, lockEmbeddingSources } from '../embedding-invalidation.ts';
+import { chunkDocumentOrder, chunkGenerationFilter, chunkManifestJoin, chunkVisibleFilter, chunkWriteInvalidations, movableChunkSql, requiresSafeChunks, safeChunksFilter, servedTextProjectionFilter } from '../search/safe-chunks.ts';
+import { privatePagesFilterForCaller } from '../search/private-visibility.ts';
+import { currentSpaceChunkPredicate, splitEmbeddingSignature, lockEmbeddingSources } from '../embedding-invalidation.ts';
 import { EMBED_SKIP_FILTER_FRAGMENT } from '../embed-skip.ts';
 import { QUARANTINE_FILTER_FRAGMENT } from '../quarantine.ts';
 import { pageBudgetLimitedFilter } from '../page-size-policy.ts';
@@ -46,6 +49,7 @@ import type { LegacyUnscopedRead, ScopedRead } from './brands.ts';
 import { joinFragments, renderFragment, sqlFragment, trustedSql, type SqlFragment } from './fragment.ts';
 import { pipelined } from '../page-state/transactions.ts';
 import { compileRowNormalizer } from './normalize.ts';
+import { sealPageTextProjection } from '../page-state/text-seal.ts';
 
 /** The engine's page-state guards, run on the same (transaction) engine. */
 export interface ChunkPageGuards {
@@ -127,7 +131,8 @@ export async function upsertChunksOnce(
         if ((await exec.unsafe(invalidation.sql, invalidation.params)).rows.length > 0) break;
       }
       if (chunks.length === 0) {
-        await exec.run(sqlFragment`DELETE FROM content_chunks WHERE page_id = ${pageId}`);
+        await exec.run(sqlFragment`WITH gone AS (DELETE FROM content_chunks WHERE page_id = ${pageId} RETURNING page_id)
+          UPDATE pages SET text_projection_revision = NULL WHERE id = (SELECT page_id FROM gone LIMIT 1) AND text_projection_revision IS NOT NULL`);
         return;
       }
     } else if (chunks.length === 0) return;
@@ -395,13 +400,14 @@ async function moveDisplacedChunksAndPrune(exec: SqlExecutor, pageId: number, ch
 function chunkReadWhere(
   slug: string,
   scope: { sourceIds?: string[]; sourceId: string },
-  opts?: { excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; chunkManifest?: boolean },
+  opts?: { excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; hideRederive?: boolean; chunkManifest?: boolean },
 ): SqlFragment {
   const scopeSql = scope.sourceIds
     ? sqlFragment`p.source_id = ANY(${scope.sourceIds}::text[])`
     : sqlFragment`p.source_id = ${scope.sourceId}`;
   return sqlFragment`p.slug = ${slug} AND ${scopeSql}
-          ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('p')}`) : sqlFragment``}
+          ${opts?.hideRederive ? sqlFragment`AND ${trustedSql(rederiveHiddenSql('pages', 'p'))}` : sqlFragment``}
+          ${opts?.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('p')}`) : sqlFragment``}
           AND ${trustedSql(opts?.includeUnsealed ? chunkGenerationFilter('p', 'cc', opts.chunkManifest ?? true) : chunkVisibleFilter('p', 'cc'))}
           ${requiresSafeChunks(opts) ? trustedSql(`AND ${safeChunksFilter('p')}`) : sqlFragment``}`;
 }
@@ -411,7 +417,7 @@ export async function getChunks(
   column: string,
   slug: string,
   scope: { sourceIds?: string[]; sourceId: string },
-  opts?: { includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; chunkManifest?: boolean; indexRange?: { from: number; to: number; ordinal?: boolean } },
+  opts?: { includeEmbedding?: boolean; excludePrivate?: boolean; requireSafeChunks?: boolean; includeUnsealed?: boolean; hideRederive?: boolean; chunkManifest?: boolean; indexRange?: { from: number; to: number; ordinal?: boolean } },
 ): Promise<Chunk[]> {
       const colId = trustedSql(quoteIdentifier(column));
       const includeEmbedding = opts?.includeEmbedding === true;
@@ -477,18 +483,19 @@ export async function getChunkPage(
   scope: { sourceIds?: string[]; sourceId: string },
   opts: { fromIndex: number; limit: number; excludePrivate?: boolean; requireSafeChunks?: boolean; chunkManifest?: boolean },
 ): Promise<{ chunks: Chunk[]; total_chunks: number; max_chunk_index: number | null }> {
+      const readOpts = { ...opts, hideRederive: true };
       const { rows } = await exec.run<{ total: number | string; max_index: number | null; segmented: boolean | null; max_page_chunks: number | string | null }>(sqlFragment`
         SELECT COALESCE(sum(t.n), 0) AS total, max(t.max_index) AS max_index, bool_or(t.segmented) AS segmented, max(t.n) AS max_page_chunks
         FROM (
           SELECT count(*) AS n, max(cc.chunk_index) AS max_index, bool_or(cc.body_generation IS NOT NULL) AS segmented
           FROM content_chunks cc
           JOIN pages p ON p.id = cc.page_id
-          WHERE ${chunkReadWhere(slug, scope, opts)}
+          WHERE ${chunkReadWhere(slug, scope, readOpts)}
           GROUP BY cc.page_id
         ) t
       `);
       const segmented = rows[0]?.segmented === true;
-      const chunks = await getChunks(exec, column, slug, scope, { ...opts, indexRange: { from: opts.fromIndex, to: opts.fromIndex + opts.limit, ordinal: segmented } });
+      const chunks = await getChunks(exec, column, slug, scope, { ...readOpts, indexRange: { from: opts.fromIndex, to: opts.fromIndex + opts.limit, ordinal: segmented } });
       const maxIndex = segmented ? Number(rows[0]?.max_page_chunks) - 1 : rows[0]?.max_index == null ? null : Number(rows[0].max_index);
       return { chunks, total_chunks: Number(rows[0]?.total ?? 0), max_chunk_index: maxIndex };
   }
@@ -501,12 +508,22 @@ export async function getChunkPage(
  * embedding_signature drift (NULL grandfathered). `includeNullSignature`
  * (#3391) lifts the grandfather clause so pre-stamp pages count as stale
  * too (provider-migration paths). Shared by countStaleChunks +
- * sumStaleChunkChars so they can't drift.
+ * sumStaleChunkChars so they can't drift. #8811: `arm` narrows it to one of
+ * its two disjoint halves, an unembedded chunk or an embedded chunk of a page
+ * whose signature drifted.
  */
-function staleChunkWhere(column: string, opts?: StaleChunkOpts): SqlFragment {
+function staleChunkWhere(column: string, opts?: StaleChunkOpts, arm?: 'unembedded' | 'drifted'): SqlFragment {
   const staleColRef = trustedSql(`cc.${quoteIdentifier(column)}`);
   const conds: SqlFragment[] = [sqlFragment`p.deleted_at IS NULL`, sqlFragment`${trustedSql(chunkGenerationFilter('p', 'cc'))}`];
-  if (opts?.signature !== undefined) {
+  if (arm === 'unembedded') {
+    conds.push(sqlFragment`${staleColRef} IS NULL`);
+  } else if (arm === 'drifted') {
+    conds.push(
+      opts?.includeNullSignature
+        ? sqlFragment`${staleColRef} IS NOT NULL AND (p.embedding_signature IS NULL OR p.embedding_signature <> ${opts.signature})`
+        : sqlFragment`${staleColRef} IS NOT NULL AND p.embedding_signature <> ${opts?.signature}`,
+    );
+  } else if (opts?.signature !== undefined) {
     conds.push(
       opts.includeNullSignature
         ? sqlFragment`(${staleColRef} IS NULL OR p.embedding_signature IS NULL OR p.embedding_signature <> ${opts.signature})`
@@ -527,10 +544,14 @@ export async function countStaleChunks(exec: ScopedRead, column: string, opts?: 
     // D7: source_id scoping. v0.41.31: optional signature widens staleness
     // to embedding_signature drift (NULL grandfathered unless
     // includeNullSignature, #3391).
-    const { text, params } = renderFragment(sqlFragment`SELECT count(*)::int AS count
+    // With a signature its two disjoint halves are counted apart, as in
+    // sumStaleChunkChars (#8811): their OR reads every content_chunks row.
+    const stale = (arm?: 'unembedded' | 'drifted') => sqlFragment`SELECT count(*)
            FROM content_chunks cc
            JOIN pages p ON p.id = cc.page_id
-          WHERE ${staleChunkWhere(column, opts)}`);
+          WHERE ${staleChunkWhere(column, opts, arm)}`;
+    const { text, params } = renderFragment(opts?.signature === undefined ? sqlFragment`SELECT (${stale()})::int AS count`
+      : sqlFragment`SELECT ((${stale('unembedded')}) + (${stale('drifted')}))::int AS count`);
     const { rows } = await exec.unsafe<{ count?: number }>(text, params);
     return Number(rows[0]?.count ?? 0);
   }
@@ -538,10 +559,16 @@ export async function countStaleChunks(exec: ScopedRead, column: string, opts?: 
 export async function sumStaleChunkChars(exec: LegacyUnscopedRead, column: string, opts?: StaleChunkOpts): Promise<number> {
     // Sibling of countStaleChunks: same stale predicate, summing chunk_text
     // length for the sync cost preview. ::bigint guards int4 overflow.
-    const { text, params } = renderFragment(sqlFragment`SELECT COALESCE(SUM(LENGTH(cc.chunk_text)), 0)::bigint AS chars
+    // #8811: with a signature the predicate ORs a chunk column with a page
+    // column, which no index serves, so every content_chunks row was read on
+    // each sync. Its two disjoint halves are summed apart instead: unembedded
+    // chunks through the partial stale index, drifted pages' chunks by page.
+    const stale = (arm?: 'unembedded' | 'drifted') => sqlFragment`SELECT LENGTH(cc.chunk_text) AS chars
          FROM content_chunks cc
          JOIN pages p ON p.id = cc.page_id
-        WHERE ${staleChunkWhere(column, opts)}`);
+        WHERE ${staleChunkWhere(column, opts, arm)}`;
+    const { text, params } = renderFragment(sqlFragment`SELECT COALESCE(SUM(chars), 0)::bigint AS chars FROM (${
+      opts?.signature === undefined ? stale() : sqlFragment`${stale('unembedded')} UNION ALL ${stale('drifted')}`}) stale`);
     const { rows } = await exec.unsafe<{ chars?: number | string }>(text, params);
     return Number(rows[0]?.chars ?? 0);
   }
@@ -554,16 +581,12 @@ export async function setPageEmbeddingSignature(exec: SqlExecutor, slug: string,
   }
 
 /**
- * `currentSpaceChunkPredicate` (embedding-invalidation.ts) as a fragment:
- * identical text, values bound in place of its hand-numbered `$model` /
- * `$dims`. `test/engine-sql-chunks.test.ts` pins the two against each other.
+ * `currentSpaceChunkPredicate` (embedding-invalidation.ts) as a fragment: built from its text, with values bound in
+ * place of its `$model` / `$dims` parameters, so the two cannot drift. `test/engine-sql-chunks.test.ts` pins them.
  */
 export function currentSpaceChunkFragment(column: string, model: string, dims: number | null): SqlFragment {
-  const colId = trustedSql(quoteIdentifier(column));
-  return sqlFragment`COALESCE(cc.${colId} IS NOT NULL
-              AND cc.model = ${model}
-              AND cc.embedded_text_hash = md5(cc.chunk_text)
-              AND vector_dims(cc.${colId}) = ${dims}::int, false)`;
+  const strings = currentSpaceChunkPredicate(quoteIdentifier(column), 9001, 9002).split(/\$900[12]/);
+  return sqlFragment(Object.assign([...strings], { raw: [...strings] }), model, dims);
 }
 
 export async function invalidateStaleSignatureEmbeddings(
@@ -595,28 +618,55 @@ export async function invalidateStaleSignatureEmbeddings(
     });
   }
 
-export async function invalidateContentDriftEmbeddings(
+/** Chunk rows one content-drift batch examines; each batch is one short statement. */
+export const CONTENT_DRIFT_BATCH_ROWS = 5_000;
+
+export interface ContentDriftBatch {
+  /** Candidate rows the batch examined (at most `limit`). */
+  checked: number;
+  /** Rows whose vector it invalidated. */
+  drifted: number;
+  /** Highest chunk id it examined; null when no row lies past `afterChunkId`. */
+  lastChunkId: number | null;
+}
+
+/**
+ * #4246 / #7117: one bounded step of the content-drift sweep. NULL the
+ * embeddings whose stored embed-time hash no longer matches md5(chunk_text)
+ * (the vector was computed from a PREVIOUS content revision), among the
+ * `limit` chunk rows with the lowest ids above `afterChunkId`. The candidate
+ * set is bounded by the primary key before any hash is computed, so a batch
+ * costs the same on a healthy corpus as on a drifted one. Feeds the
+ * NULL-embedding cursor (mirrors the signature invalidation above).
+ * GRANDFATHER: NULL hash (pre-v133 rows) untouched so upgrades don't trigger
+ * a corpus-wide re-embed spike. embed_skip pages excluded: the stale
+ * selectors can't re-embed them, so NULLing would strand them. S2: keyed on
+ * the registry-ACTIVE column (the caller resolves it with the loud resolver).
+ * The cursor and limit are inlined, not bound, so a prepared statement never
+ * switches to a generic plan that scans the whole table (migration-preludes.ts).
+ */
+export async function invalidateContentDriftBatch(
   inTransaction: ChunkTransactionRunner,
   column: string,
-  opts?: { sourceId?: string },
-): Promise<number> {
-    // #4246: NULL embeddings whose stored embed-time hash no longer matches
-    // md5(chunk_text) — the vector was computed from a PREVIOUS content
-    // revision. Feeds the NULL-embedding cursor (mirrors the signature
-    // invalidation above). GRANDFATHER: NULL hash (pre-v133 rows) untouched
-    // so upgrades don't trigger a corpus-wide re-embed spike. embed_skip
-    // pages excluded — the stale selectors can't re-embed them, so NULLing
-    // would strand them (same never-NULL-what-nothing-re-embeds rule as
-    // embedding-invalidation.ts). S2: keyed on the registry-ACTIVE column
-    // (the engine resolves it with the loud resolver).
+  opts: { afterChunkId: number; limit: number; sourceId?: string },
+): Promise<ContentDriftBatch> {
+    const after = Math.trunc(opts.afterChunkId);
+    const limit = Math.trunc(opts.limit);
+    if (!Number.isFinite(after) || !Number.isFinite(limit) || after < 0 || limit < 1) {
+      throw new Error(`invalid content-drift batch window: after ${opts.afterChunkId}, limit ${opts.limit}`);
+    }
     const colId = trustedSql(quoteIdentifier(column));
-    const srcClause = opts?.sourceId !== undefined ? sqlFragment` AND p.source_id = ${opts.sourceId}` : sqlFragment``;
+    const window = trustedSql(`id > ${after} ORDER BY id LIMIT ${limit}`);
+    const srcClause = opts.sourceId !== undefined ? sqlFragment` AND p.source_id = ${opts.sourceId}` : sqlFragment``;
     return inTransaction(async tx => {
-      const sources = await lockEmbeddingSources(tx, opts?.sourceId);
-      const { text, params } = renderFragment(sqlFragment`UPDATE content_chunks cc
+      const sources = await lockEmbeddingSources(tx, opts.sourceId);
+      // chunk-visibility-ok: the drift sweep visits every chunk row by id; the UPDATE's predicates decide eligibility
+      const { text, params } = renderFragment(sqlFragment`WITH b AS (SELECT id FROM content_chunks WHERE ${window}),
+             w AS (UPDATE content_chunks cc
             SET ${colId} = NULL, embedded_at = NULL, embedded_text_hash = NULL, embedding_pending_since = now()
-           FROM pages p
-          WHERE cc.page_id = p.id
+           FROM b, pages p
+          WHERE cc.id = b.id
+            AND cc.page_id = p.id
             AND p.source_id=ANY(${sources}::text[])
             AND EXISTS (SELECT 1 FROM sources s WHERE s.id=p.source_id AND NOT s.archived)
             AND p.deleted_at IS NULL
@@ -624,9 +674,37 @@ export async function invalidateContentDriftEmbeddings(
             AND cc.embedded_text_hash IS NOT NULL
             AND cc.embedded_text_hash <> md5(cc.chunk_text)
             AND NOT (COALESCE(p.frontmatter, '{}'::jsonb) ? 'embed_skip') AND NOT ${budgetLimited}${srcClause}
-          RETURNING cc.page_id`);
-      return (await tx.executeRaw(text, params)).length;
+          RETURNING 1)
+        SELECT (SELECT max(id) FROM b) AS last_id, (SELECT count(*) FROM b)::int AS checked, (SELECT count(*) FROM w)::int AS drifted`);
+      const [row] = await tx.executeRaw<{ last_id: number | string | null; checked: number | string; drifted: number | string }>(text, params);
+      return {
+        checked: Number(row?.checked ?? 0),
+        drifted: Number(row?.drifted ?? 0),
+        lastChunkId: row?.last_id == null ? null : Number(row.last_id),
+      };
     });
+  }
+
+/**
+ * A whole content-drift pass with no saved cursor, as consecutive bounded
+ * batches (`invalidateContentDriftBatch`), each in its own transaction from
+ * `inTransaction`; a batch shorter than its limit ends the pass. Returns the
+ * chunk count invalidated. The embed paths run the
+ * resumable, budgeted pass in content-drift-sweep.ts instead.
+ */
+export async function invalidateContentDriftEmbeddings(
+  inTransaction: ChunkTransactionRunner,
+  column: string,
+  opts?: { sourceId?: string },
+): Promise<number> {
+    let afterChunkId = 0;
+    let drifted = 0;
+    for (;;) {
+      const batch = await invalidateContentDriftBatch(inTransaction, column, { ...opts, afterChunkId, limit: CONTENT_DRIFT_BATCH_ROWS });
+      drifted += batch.drifted;
+      if (batch.lastChunkId === null || batch.checked < CONTENT_DRIFT_BATCH_ROWS) return drifted;
+      afterChunkId = batch.lastChunkId;
+    }
   }
 
 export async function listStaleChunks(exec: ScopedRead, column: string, opts?: {
@@ -745,9 +823,15 @@ export async function listStaleChunks(exec: ScopedRead, column: string, opts?: {
   }
 
 /**
- * Shared chunkless-page-with-content predicate. Excludes quarantined +
- * embed_skip pages — both are intentionally chunkless by design, not drift
- * the safety net should repair.
+ * Shared chunkless-page-with-content predicate. Excludes quarantined pages,
+ * which are chunkless by design, and pages whose current revision's text
+ * projection is sealed (#8473): the writer chunked that revision to nothing,
+ * as for a body holding only a protected takes fence, so a heal cannot
+ * produce a chunk. Deleting a page's chunks clears its seal (deleteChunks, an
+ * empty fragment replacement), so a page emptied after sealing stays healable. An embed_skip page is not excluded: every write keeps
+ * its chunks for keyword search (#6722), so one with none (an older gbrain's
+ * size skip, or a backfill rewrite that never landed) is drift the safety net
+ * chunks; its chunks get no vectors (#7174).
  */
 function chunklessPagesWhere(opts?: { sourceId?: string }): SqlFragment {
   const conds: SqlFragment[] = [
@@ -757,8 +841,8 @@ function chunklessPagesWhere(opts?: { sourceId?: string }): SqlFragment {
     // something to heal even with compiled_truth = ''. A segmented page's
     // body columns are NULL; its body_bytes says it has one.
     sqlFragment`(p.compiled_truth <> '' OR p.timeline <> '' OR (p.body_storage = 'segmented' AND p.body_bytes > 0))`,
-    sqlFragment`${trustedSql(EMBED_SKIP_FILTER_FRAGMENT)}`,
     sqlFragment`${trustedSql(QUARANTINE_FILTER_FRAGMENT)}`,
+    sqlFragment`(p.text_projection_revision IS DISTINCT FROM p.knowledge_revision OR COALESCE(p.frontmatter, '{}'::jsonb) ? 'embed_skip')`,
     sqlFragment`NOT EXISTS (SELECT 1 FROM content_chunks cc WHERE cc.page_id = p.id)`,
   ];
   if (opts?.sourceId) conds.push(sqlFragment`p.source_id = ${opts.sourceId}`);
@@ -815,11 +899,10 @@ function chunkEmbeddingState(column: string): SqlFragment {
       ELSE 'keyword_only' END`;
 }
 
-/** A live page with no chunk row: gated (quarantine, embed_skip), healable (`chunklessPagesWhere`), else empty. */
+/** A live page with no chunk row: quarantined, healable with a body (`chunklessPagesWhere`, embed_skip included: #7174), else empty (no body, or a sealed projection with no chunks: #8473). */
 function chunklessPageState(): SqlFragment {
   return sqlFragment`CASE
       WHEN NOT ${trustedSql(QUARANTINE_FILTER_FRAGMENT)} THEN 'quarantined'
-      WHEN NOT ${trustedSql(EMBED_SKIP_FILTER_FRAGMENT)} THEN 'keyword_only'
       WHEN ${chunklessPagesWhere()} THEN 'chunkless_healable'
       ELSE 'empty' END`;
 }
@@ -909,7 +992,6 @@ export async function readEmbeddingStateCounts(exec: ScopedRead, column: string,
     for (const state of EMBEDDING_STATES) counts[state] ??= 0;
     return { ...base, basis: 'exact', counts, omitted: [], eligible_embedded: eligibleEmbedded, deleted_overdue: deletedOverdue };
   }
-  add('keyword_only', embedSkip.chunkless ?? 0);
   const quarantined = await exec.run(sqlFragment`
       SELECT COALESCE(sum(GREATEST((SELECT count(*) FROM content_chunks cc WHERE cc.page_id = p.id), 1)), 0)::bigint AS n
         FROM pages p
@@ -946,8 +1028,8 @@ const normalizeStateRow = compileRowNormalizer<EmbeddingStateRow>({ chunks: 'big
  * prints, to report completeness).
  */
 export async function listEmbeddingStateRows(exec: ScopedRead, column: string,
-  opts: { sourceIds?: string[]; states: readonly EmbeddingState[]; limit: number; purgeWindowHours: number }): Promise<EmbeddingStateRow[]> {
-  const scope = embeddingStateScope(opts.sourceIds);
+  opts: { sourceIds?: string[]; slugs?: string[]; states: readonly EmbeddingState[]; limit: number; purgeWindowHours: number }): Promise<EmbeddingStateRow[]> {
+  const scope = opts.slugs ? sqlFragment`${embeddingStateScope(opts.sourceIds)} AND p.slug = ANY(${opts.slugs}::text[])` : embeddingStateScope(opts.sourceIds);
   const { rows } = await exec.run(sqlFragment`
     SELECT r.slug, r.source_id, r.state, r.chunks, r.bytes, r.embed_skip_reason, r.marker_bytes, r.quarantine_reason, r.deleted_at, r.overdue
       FROM (
@@ -973,14 +1055,106 @@ export async function listEmbeddingStateRows(exec: ScopedRead, column: string,
   return rows.map(row => normalizeStateRow(row));
 }
 
+/** The transaction engine's own steps `sealChunks` runs (its page guard, chunk delete and sealing chunk insert). */
+export interface ChunkSealSteps extends ChunkPageGuards, Pick<BrainEngine, 'writeTextProjectionSeal'> {
+  deleteChunks(slug: string, opts: { sourceId: string }): Promise<void>;
+  upsertChunks(slug: string, chunks: ChunkInput[], opts: { sourceId: string; sealChunkerVersion: number }): Promise<void>;
+}
+
+/**
+ * BrainEngine.sealChunks, run inside the caller's page transaction: replace a page's chunks and seal its text
+ * projection at its current revision, the projection write `installPageProjection` makes with `seal: true`
+ * (page-state/projections.ts) without its embedding-context conflict checks. It refuses a missing or deleted page,
+ * a page in an archived source, a segmented page (its projection is built from its segments) and a stale
+ * `expectedRevision`. The text seal is `sealPageTextProjection` (page-state/text-seal.ts).
+ */
+export async function sealChunks(exec: SqlExecutor, steps: ChunkSealSteps, slug: string, chunks: ChunkInput[],
+  opts?: { sourceId?: string; expectedRevision?: string }): Promise<void> {
+  slug = validateSlug(slug);
+  const sourceId = opts?.sourceId ?? 'default';
+  await steps.lockPageKeys([{ sourceId, slug }]);
+  const current = await steps.readPageSnapshot(slug, { sourceId, requireLiveSource: true });
+  if (!current || current.page.deleted_at) throw new Error(`Page not found: ${slug} (source=${sourceId})`);
+  if (current.page.body_storage === 'segmented') throw new Error(`sealChunks refuses segmented page ${slug} (source=${sourceId}): its projection is built from its segments`);
+  if (opts?.expectedRevision !== undefined) assertPageRevision(current, { expectedRevision: opts.expectedRevision });
+  await steps.deleteChunks(slug, { sourceId });
+  await steps.upsertChunks(slug, chunks, { sourceId, sealChunkerVersion: SAFE_FENCE_CHUNKER_VERSION });
+  await sealPageTextProjection(steps, slug, sourceId, current);
+  await exec.run(sqlFragment`DELETE FROM page_projection_jobs
+    WHERE source_incarnation = ${current.sourceIncarnation}::uuid AND slug = ${slug} AND revision = ${current.revision}::uuid`);
+}
+
 export async function deleteChunks(exec: SqlExecutor, slug: string, opts?: { sourceId?: string }): Promise<void> {
     const sourceId = opts?.sourceId ?? 'default';
     // Source-qualify the page-id subquery; slugs are only unique per source.
+    // Removing chunks voids the text projection seal that certified them; a
+    // writer that reinstalls the projection seals it again (#8502). The page
+    // row is locked before any chunk row (the DELETE needs its id), the order
+    // every writer takes them in, so this never deadlocks against one.
     await exec.run(sqlFragment`
-      DELETE FROM content_chunks
-      WHERE page_id = (SELECT id FROM pages WHERE slug = ${slug} AND source_id = ${sourceId})
+      WITH page AS (SELECT id FROM pages WHERE slug = ${slug} AND source_id = ${sourceId} FOR UPDATE),
+      gone AS (
+        DELETE FROM content_chunks
+        WHERE page_id = (SELECT id FROM page)
+        RETURNING page_id
+      )
+      UPDATE pages SET text_projection_revision = NULL
+      WHERE id = (SELECT page_id FROM gone LIMIT 1) AND text_projection_revision IS NOT NULL
     `);
   }
+
+/**
+ * Delete a page's chunks except the rows in `keepIds` (the import's reused vectors). Unlike `deleteChunks` this does
+ * NOT clear `text_projection_revision`: the import reseals the page right after (`writeTextProjectionSeal`). An empty
+ * `keepIds` deletes every chunk of the page. Same statement the import ran raw (`import-file.ts`).
+ */
+export async function deleteChunksExcept(exec: SqlExecutor, slug: string, keepIds: readonly number[], opts?: { sourceId?: string }): Promise<void> {
+  await exec.executeRaw(`DELETE FROM content_chunks WHERE page_id = (SELECT id FROM pages WHERE slug = $1 AND source_id = $2)
+        AND NOT (id = ANY($3::int[]))`, [slug, opts?.sourceId ?? 'default', [...keepIds]]);
+}
+
+/** Stamp `pages.chunker_version` on one page (a page with no chunks counts as sealed once stamped). */
+export async function setChunkerVersion(exec: SqlExecutor, slug: string, version: number, opts?: { sourceId?: string }): Promise<void> {
+  await exec.executeRaw('UPDATE pages SET chunker_version = $1 WHERE source_id = $2 AND slug = $3', [version, opts?.sourceId ?? 'default', slug]);
+}
+
+/**
+ * Seal a page's text projection at `revision` and rebuild its `search_vector` from its title and `timelineText` (the
+ * sanitized timeline text the caller indexes). Writes nothing when the page's `knowledge_revision` has moved on.
+ */
+export async function writeTextProjectionSeal(exec: SqlExecutor, slug: string, opts: { sourceId: string; revision: string; timelineText: string }): Promise<void> {
+  // The timeline text is bound once (v.seal_input) so the shared vector expression splices as constant text.
+  await exec.run(sqlFragment`UPDATE pages SET text_projection_revision=knowledge_revision,
+    search_vector=${trustedSql(pageSearchVectorSql('title', 'v.seal_input'))}
+    FROM (SELECT ${opts.timelineText}::text AS seal_input) v
+    WHERE pages.source_id=${opts.sourceId} AND pages.slug=${slug} AND pages.knowledge_revision=${opts.revision}::uuid`);
+}
+
+/** One UPDATE per wave: a landed row takes its new index and chunk span, a parked (negative target) row keeps its own span. */
+export async function moveChunkIndexes(exec: SqlExecutor, pageId: number, waves: readonly (readonly ChunkMove[])[]): Promise<void> {
+  for (const wave of waves) {
+    await exec.executeRaw(`UPDATE content_chunks c SET chunk_index = m.target,
+        projected_byte_start = CASE WHEN m.target < 0 THEN c.projected_byte_start ELSE m.byte_start END,
+        projected_byte_end = CASE WHEN m.target < 0 THEN c.projected_byte_end ELSE m.byte_end END
+      FROM unnest($2::int[], $3::int[], $4::bigint[], $5::bigint[]) AS m(id, target, byte_start, byte_end)
+      WHERE c.page_id = $1 AND c.id = m.id`,
+    [pageId, wave.map(move => move.id), wave.map(move => move.to),
+      wave.map(move => move.projected_byte_start ?? null), wave.map(move => move.projected_byte_end ?? null)]);
+  }
+}
+
+/** The stored chunks of one page, unordered, with the flags the import's vector-reuse gate reads (read unscoped on the pool on master). */
+export async function getChunkReuseRows(exec: LegacyUnscopedRead, slug: string, opts?: { sourceId?: string }): Promise<ChunkReuseRow[]> {
+  const rows = await exec.executeRaw<ChunkReuseRow>(
+    `SELECT c.chunk_index, c.embedding_input_hash, p.contextual_retrieval_mode,
+        c.embedding_image IS NULL AND c.embedding_multimodal IS NULL AND c.embedded_text_hash = md5(c.chunk_text) AS text_only,
+        c.embedding IS NULL AND c.embedding_image IS NULL AND c.embedding_multimodal IS NULL
+          AND c.embedding_input_hash IS NULL AND c.embedded_text_hash IS NULL AS unembedded
+      FROM content_chunks c JOIN pages p ON p.id = c.page_id
+      WHERE p.source_id = $1 AND p.slug = $2`, [opts?.sourceId ?? 'default', slug]);
+  // `text_only` is SQL NULL when no text hash is recorded; the typed row says false.
+  return rows.map(row => ({ ...row, text_only: row.text_only === true, unembedded: row.unembedded === true }));
+}
 
 /**
  * Decodes pgvector's binary send format (`vector_send`): int16 dimensions,
@@ -1018,6 +1192,7 @@ export async function getEmbeddingsByChunkIds(exec: LegacyUnscopedRead, ids: num
     const { text, params } = renderFragment(sqlFragment`
       SELECT cc.id, vector_send(cc.${quotedCol}::vector) AS embedding FROM content_chunks cc JOIN pages p ON p.id=cc.page_id
       WHERE cc.id = ANY(${ids}::int[]) AND cc.${quotedCol} IS NOT NULL AND ${trustedSql(chunkVisibleFilter('p', 'cc'))}
+        AND ${trustedSql(rederiveHiddenSql('pages', 'p'))}
     `);
     const { rows } = await exec.unsafe(text, params);
     const result = new Map<number, Float32Array>();
@@ -1041,10 +1216,11 @@ export function cosineByChunkIdsStatement(ids: number[], column: string, query: 
   const col = trustedSql(`cc.${quoteIdentifier(column)}`);
   const q = `[${Array.from(query).join(',')}]`;
   return renderFragment(sqlFragment`
-    SELECT cc.id, CASE WHEN vector_dims(${col}::vector) <> ${query.length}::int OR vector_norm(${col}::vector) = 0 OR vector_norm(${q}::vector) = 0
-                       THEN 0::float8 ELSE 1 - (${col}::vector <=> ${q}::vector) END AS cosine
+    SELECT cc.id, CASE WHEN vector_dims(${col}::vector) <> ${query.length}::int OR vector_norm(${col}::vector) = 0 OR vector_norm(${q}::text::vector) = 0
+                       THEN 0::float8 ELSE 1 - (${col}::vector <=> ${q}::text::vector) END AS cosine
       FROM content_chunks cc JOIN pages p ON p.id = cc.page_id
      WHERE cc.id = ANY(${ids}::int[]) AND ${col} IS NOT NULL AND ${trustedSql(chunkVisibleFilter('p', 'cc'))}
+       AND ${trustedSql(rederiveHiddenSql('pages', 'p'))}
   `);
 }
 
@@ -1068,7 +1244,7 @@ export async function getChunkWindows(exec: ScopedRead, requests: ChunkWindowReq
   const scopeSql = opts.sourceIds && opts.sourceIds.length > 0
     ? sqlFragment`AND p.source_id = ANY(${opts.sourceIds}::text[])`
     : opts.sourceId ? sqlFragment`AND p.source_id = ${opts.sourceId}` : sqlFragment``;
-  const privateSql = opts.excludePrivate ? trustedSql(`AND ${privatePagesFilterFragment('p')}`) : sqlFragment``;
+  const privateSql = opts.excludePrivate ? trustedSql(`AND ${privatePagesFilterForCaller('p')}`) : sqlFragment``;
   const safeSql = requiresSafeChunks(opts) ? trustedSql(`AND ${safeChunksFilter('p')}`) : sqlFragment``;
   const { rows } = await exec.run(sqlFragment`
     WITH req AS (
@@ -1081,7 +1257,8 @@ export async function getChunkWindows(exec: ScopedRead, requests: ChunkWindowReq
         FROM pages p
         JOIN sources s ON s.id = p.source_id
        WHERE p.id = ANY(${[...new Set(requests.map(r => r.page_id))]}::int[]) ${scopeSql}
-         AND p.deleted_at IS NULL AND ${trustedSql(currentTextProjectionFilter('p'))} AND NOT s.archived
+         AND p.deleted_at IS NULL AND ${trustedSql(servedTextProjectionFilter('p'))} AND NOT s.archived
+         AND ${trustedSql(rederiveHiddenSql('pages', 'p'))}
          AND ${trustedSql(QUARANTINE_FILTER_FRAGMENT)} ${privateSql} ${safeSql}
     ), chunk_rows AS (
       SELECT cc.page_id, cc.id AS chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source, cc.projected_byte_start, cc.projected_byte_end, cc.occurrence_id, a.prio
@@ -1110,7 +1287,9 @@ export async function getChunkWindows(exec: ScopedRead, requests: ChunkWindowReq
 
 export async function getChunksWithEmbeddings(exec: LegacyUnscopedRead, slug: string, opts?: { sourceId?: string; includeUnsealed?: boolean }): Promise<Chunk[]> {
     const sourceId = opts?.sourceId;
-    const projection = trustedSql(opts?.includeUnsealed ? chunkGenerationFilter('p', 'cc') : chunkVisibleFilter('p', 'cc'));
+    const projection = opts?.includeUnsealed
+      ? trustedSql(chunkGenerationFilter('p', 'cc'))
+      : sqlFragment`${trustedSql(chunkVisibleFilter('p', 'cc'))} AND ${trustedSql(rederiveHiddenSql('pages', 'p'))}`;
     const { rows } = sourceId
       ? await exec.run(sqlFragment`
           SELECT cc.* FROM content_chunks cc

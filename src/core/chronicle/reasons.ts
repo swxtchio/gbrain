@@ -84,6 +84,11 @@ export const CHRONICLE_REASONS = {
     meaning: () => 'The page is no longer a meeting, conversation or calendar page, so the events extracted from it were retired.' },
   already_extracted: { stage: 'decision',
     meaning: () => 'This exact content was already extracted; its events are current, so no new call is made.' },
+  judge_input_unchanged: { stage: 'execution',
+    meaning: () => 'Nothing the extraction reads changed since the page was last extracted (for example only text past a long page\'s first 12,000 characters changed), so the earlier events are current and no new call is made.' },
+  judge_input_failed: { stage: 'execution',
+    meaning: () => 'Earlier revisions of the page already spent every extraction attempt on exactly this text without publishing events (the judge\'s answer was cut off, unreadable, malformed or over the per-page spend cap), so it is not paid for again until the text extraction reads changes.',
+    fix: backfill('agent', 'After fixing the cause the earlier failure named (doctor auto_chronicle), preview and backfill the page if the user agrees to one more paid chat call.') },
   superseded: { stage: 'execution',
     meaning: () => 'A newer revision replaced this content before extraction ran; the newer revision carries its own decision.' },
   daily_limit: { stage: 'execution',
@@ -116,6 +121,9 @@ export const CHRONICLE_REASONS = {
     meaning: () => 'The chat provider returned an error; the page retries with backoff.',
     fix: () => ({ consent: [], actor: 'provider', requires_exclusive: false,
       why: 'Wait for the retry; if it keeps failing, check the provider status and key.' }) },
+  judge_outcome_unknown: { stage: 'execution',
+    meaning: () => 'The chat model was asked about the page, but the connection or the process was lost before the answer was stored, or something was purged from the source while the model answered, so no usable answer is left and the call may have been paid for. It is not asked again automatically, because that could pay twice.',
+    fix: backfill('agent', 'Preview and backfill the page if the user agrees to one more paid chat call.') },
   judge_truncated: { stage: 'execution',
     meaning: () => 'The extraction output hit chronicle.judge_max_tokens and was cut off, so nothing was written.',
     fix: () => ({ argv: ['gbrain', 'config', 'set', 'chronicle.judge_max_tokens', '8000'], consent: ['paid'], actor: 'agent',
@@ -145,7 +153,7 @@ export const CHRONICLE_REASONS = {
 export type ChronicleReasonCode = keyof typeof CHRONICLE_REASONS;
 
 /** Eligibility reasons for pages that are not chronicle-shaped: the receipt omits the field for them. */
-const NOT_CHRONICLE_SHAPED = /^(kind:|diary_excluded$|event_self$|subagent_scratch$)/;
+const NOT_CHRONICLE_SHAPED = /^(kind:|diary_excluded$|event_self$|subagent_scratch$|retired_page$)/;
 
 /**
  * The write-time decision (ledger.ts `decideChronicle`): `pending` with no reason is

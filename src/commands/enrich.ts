@@ -30,22 +30,36 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { SPEND_HOOK_ENDED } from '../core/spend-hook/setting.ts';
 import type { BrainEngine } from '../core/engine.ts';
-import type { EnrichCandidate, PageType } from '../core/types.ts';
+import type { EnrichCandidate, Link, PageType } from '../core/types.ts';
 import { operations, OperationError } from '../core/operations.ts';
+import { checkoutRefreshWait, isCheckoutRefreshRefusal, saveAfterRefresh, type RefreshWait } from '../core/persistence/refresh-hold.ts';
+import { provesNotAdmitted } from '../core/ops/contract.ts';
+import { beginPaidCall, endPaidCall, mayAskAgain, paidCallUnknown, readPaidCall, readPurgeEpoch, savePaidAnswer, type PaidCallKey } from '../core/ai/paid-call.ts';
+import { isLostAnswer, throughConnectionLoss } from '../core/settled-transaction.ts';
+import { acceptedPendingReceipt } from '../core/persistence/accepted-pending.ts';
 import { maintenancePreflight, publishMaintenancePage, type MaintenanceAuthority } from '../core/persistence/prepared-maintenance.ts';
 import { preserveCanonicalFences } from '../core/cycle/concept-publication.ts';
 import type { WriteReceipt } from '../core/persistence/types.ts';
 import type { OperationContext } from '../core/operations.ts';
-import { configureGatewayIfUninitialized, isAvailable, chat, getChatModel, withBudgetTracker } from '../core/ai/gateway.ts';
+import { configureGatewayIfUninitialized, isAvailable, chat, getChatModel, withBudgetTracker, isThinkingModel, THINKING_MODEL_MAX_OUTPUT_TOKENS } from '../core/ai/gateway.ts';
 import { BudgetTracker, BudgetExhausted, loadPricingOverrides, type BudgetReason, type NoPricingGuidance } from '../core/budget/budget-tracker.ts';
 import { noPricingSteps } from '../core/budget/no-pricing.ts';
 import { CapFlagError, mergeCapFlag, parseCapFlag, type CapFlag } from '../core/budget/cap-flag.ts';
 import { ERROR_CATALOGUE } from '../core/error-catalogue.ts';
 import { hybridSearch } from '../core/search/hybrid.ts';
+import { rethrowIfAborted } from '../core/abort-check.ts';
+import { LITERAL_QUERY_OPERATORS } from '../core/search/query-operators.ts';
 import { INTERNAL_BREADTH_SEARCH_OPTS } from '../core/search/internal-breadth.ts';
+import { pageAdmitsLabelledOnlySql, pageReadsToReadersOfSql } from '../core/search/private-visibility.ts';
+import { projectionEligibleSql } from '../core/eligibility/sql.ts';
+import { quarantineFilterFragment } from '../core/quarantine.ts';
+import { isSegmentedPage } from '../core/page-body/page-shape.ts';
+import { factReadsToReadersOfSql } from '../core/access/member-facts.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { listSources } from '../core/sources-ops.ts';
+import { resolveOwnerContactAnchor, type OwnerContactAnchor } from '../core/enrich/owner-contact.ts';
 import {
   loadOpCheckpoint,
   recordCompleted,
@@ -54,11 +68,11 @@ import {
   type OpCheckpointKey,
 } from '../core/op-checkpoint.ts';
 import { createProgress } from '../core/progress.ts';
-import { consentGateOrExit, engineConsentEnv, tokenmaxUncappedEnv } from '../core/consent-cli.ts';
-import { derivedCapUsd } from '../core/consent.ts';
+import { consentGateOrExit, engineConsentEnv } from '../core/consent-cli.ts';
 import { jobSpendAuthorization, spendSubmitSummary, type SpendAuthorization } from '../core/minions/spend-authorization.ts';
 import { getCliOptions, cliOptsToProgressOptions, maybeBackground } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
+import { unpricedChat } from '../core/unpriced-work.ts';
 import { isMustAbortError, runSlidingPool } from '../core/worker-pool.ts';
 import { parseWorkers, resolveWorkersWithClamp } from '../core/sync-concurrency.ts';
 import { withRefreshingLock, LockUnavailableError } from '../core/db-lock.ts';
@@ -72,6 +86,10 @@ import {
   parseSynthesis,
   type EnrichEvidence,
 } from '../core/enrich/thin.ts';
+import { restoreNeutralized } from '../core/think/sanitize.ts';
+import { sanitizeRemoteBody } from '../core/remote-body.ts';
+import { withEngineScope } from '../core/engine-scope.ts';
+import { heldRowsForCaller, storedEdge, worldFenceRows, worldLinkContexts } from '../core/eligibility/fence-overlay.ts';
 
 // ---------------------------------------------------------------------------
 // Tunables (exported for tests).
@@ -98,9 +116,9 @@ export const HYBRID_CHUNK_CLAMP_CHARS = 2000;
 /** Flush the resume checkpoint every N completions during a long run. */
 const CHECKPOINT_FLUSH_EVERY = 25;
 /** Rough per-page cost estimate (USD) for the dry-run preview. */
-const COST_ESTIMATE_PER_PAGE_USD = 0.01;
+export const COST_ESTIMATE_PER_PAGE_USD = 0.01;
 
-export const ENRICH_ORDERS = ['inbound-links', 'salience', 'updated'] as const;
+export const ENRICH_ORDERS = ['inbound-links', 'salience', 'updated', 'owner-contact'] as const;
 export type EnrichOrder = (typeof ENRICH_ORDERS)[number];
 
 // ---------------------------------------------------------------------------
@@ -138,14 +156,23 @@ export interface EnrichCoreOpts {
   reenrichAfterMs?: number;
   /** Cost cap (USD) when budgetTracker is NOT passed. Default DEFAULT_MAX_COST_USD. */
   maxCostUsd?: number;
+  /** The command line shows what the run has cost so far. */
+  showSpend?: boolean;
   /** Externally-managed tracker. If present, used as-is (no withBudgetTracker wrap). */
   budgetTracker?: BudgetTracker;
   /** Preview only: count candidates + grounding decisions; no LLM, no write. */
   dryRun?: boolean;
   /** Clear this source's resume checkpoint before processing. */
   force?: boolean;
+  /** With `force`: when the person asked for this run. A call made since then is the run's own and is never repeated. */
+  forcedAt?: Date;
   /** Test seam — inject synthesis so tests skip the real gateway. */
   synthesizeFn?: SynthesizeFn;
+  /**
+   * `owner-contact` only: the owner's page, already resolved by the caller
+   * (null: none). Undefined: runEnrichCore resolves it (trusted local).
+   */
+  owner?: OwnerContactAnchor | null;
 }
 
 export interface EnrichResult {
@@ -164,10 +191,18 @@ export interface EnrichResult {
   pages_skipped_lock: number;
   /** Skipped because the page disappeared between enumeration and fetch. */
   pages_skipped_disappeared: number;
+  /** GST-3815: skipped because evidence stopped reading to every reader of the page during synthesis (retried next run). */
+  pages_skipped_evidence_narrowed?: number;
+  /** Skipped because an earlier run asked the model about this exact page and its result is unknown (`--force` asks again). */
+  pages_skipped_outcome_unknown?: number;
   /** Synthesis or write errors (best-effort; pool continued). */
   pages_failed: number;
+  /** Of pages_failed: the model answered but the database stayed away, so whether the page was saved is unknown. */
+  pages_outcome_unknown?: number;
   /** Dry-run only: candidates that WOULD be enriched (passed grounding). */
   would_enrich?: number;
+  /** Dry-run only: this run's candidate slugs, in rank order. */
+  candidate_slugs?: string[];
   spent_usd?: number;
   budget_exhausted?: boolean;
   /** Why the run aborted when budget_exhausted (#4032): BudgetExhausted.reason.
@@ -230,15 +265,18 @@ function completedKey(sourceId: string, slug: string): string {
 // Default synthesis via the gateway.
 // ---------------------------------------------------------------------------
 
-const defaultSynthesize: SynthesizeFn = async ({ system, user, model, abortSignal }) => {
+/** No prompt cache: the system prompt is below the smallest cacheable prefix, so a cache would only mark this page's evidence (#9541). */
+export const defaultSynthesize: SynthesizeFn = async ({ system, user, model, abortSignal }) => {
   const res = await chat({
     model,
     system,
     messages: [{ role: 'user', content: user }],
-    maxTokens: 2048,
+    maxTokens: isThinkingModel(model) ? THINKING_MODEL_MAX_OUTPUT_TOKENS : 2048,
     abortSignal,
-    cacheSystem: true,
   });
+  if (res.stopReason !== 'end') {
+    throw new Error(`Incomplete synthesis (${res.stopReason}); page left unchanged`);
+  }
   return res.text;
 };
 
@@ -266,74 +304,143 @@ export function assembleEvidence(parts: {
   ];
 }
 
+/**
+ * GST-3815: which of `slugs` (every page row in `sourceId` with the slug, and a live one, none quarantined) and of the
+ * facts `factIds` about page `slug` read to everyone who reads that page. A fact must also be one normal fact reads
+ * show (projectionEligibleSql: no deleted or quarantined holding page, nothing awaiting re-derivation). When the page
+ * admits labelled-only members, who read a fact only as a row of a page body labelled for them, the fact must also be
+ * an active world row its holding page's body shows remote readers (held rows omitted). Retrieval filters by it, and
+ * publication asks again so evidence narrowed during the model call is never published.
+ */
+async function readableEvidence(engine: BrainEngine, sourceId: string, slug: string, slugs: string[], factIds: number[]): Promise<{ pages: Map<string, EvidencePage>; facts: Set<number> }> {
+  const wanted = [...new Set(slugs.filter(Boolean))];
+  if (!wanted.length && !factIds.length) return { pages: new Map(), facts: new Set() };
+  const rows = await engine.executeRaw<{ kind: 'page' | 'fact'; key: string; fact: string | null; context: string | null; holding: string | null; labelled: boolean | null; page_id: string | null; page_hash: string | null }>(
+    `SELECT 'page' AS kind, p.slug AS key, NULL AS fact, NULL AS context, NULL AS holding, NULL::boolean AS labelled, (max(p.id) FILTER (WHERE p.deleted_at IS NULL))::text AS page_id, max(p.content_hash) FILTER (WHERE p.deleted_at IS NULL) AS page_hash
+      FROM pages p JOIN pages t ON t.source_id = p.source_id AND t.slug = $2 AND t.deleted_at IS NULL
+      WHERE p.source_id = $1 AND p.slug = ANY($3::text[])
+      GROUP BY p.slug HAVING bool_or(p.deleted_at IS NULL) AND bool_and(${pageReadsToReadersOfSql('p', 't')} AND ${quarantineFilterFragment('p')})
+    UNION ALL
+    SELECT 'fact' AS kind, f.id::text AS key, f.fact, f.context, f.source_markdown_slug AS holding, ${pageAdmitsLabelledOnlySql('t')} AS labelled, NULL AS page_id, NULL AS page_hash
+      FROM facts f JOIN pages t ON t.source_id = f.source_id AND t.slug = f.entity_slug AND t.deleted_at IS NULL
+      WHERE f.source_id = $1 AND f.entity_slug = $2 AND f.id = ANY($4::bigint[]) AND f.expired_at IS NULL
+        AND (f.valid_until IS NULL OR f.valid_until > now()) AND ${factReadsToReadersOfSql('f', 't')}
+        AND ${projectionEligibleSql('facts', 'f', undefined)}`,
+    [sourceId, slug, wanted, factIds],
+  );
+  const facts = rows.filter((r) => r.kind === 'fact');
+  const shown = new Map<string, { claim: string; context: string }[]>();
+  for (const holding of new Set(facts.filter((r) => r.labelled && r.holding).map((r) => r.holding as string))) {
+    const page = await engine.getPage(holding, { sourceId });
+    if (!page || isSegmentedPage(page)) continue;
+    const held = await heldRowsForCaller(engine, true, { sourceId, slug: holding, compiled_truth: page.compiled_truth ?? '', timeline: page.timeline });
+    shown.set(holding, worldFenceRows(page.compiled_truth).filter((row) => row.active && !held?.has(row.rowNum)).map((row) => ({ claim: row.claim, context: row.context ?? '' })));
+  }
+  const visible = (r: (typeof facts)[number]) => !r.labelled
+    || (shown.get(r.holding ?? '') ?? []).some((row) => row.claim === r.fact && (!r.context || row.context === r.context));
+  return {
+    pages: new Map(rows.filter((r) => r.kind === 'page').map((r) => [r.key, { id: Number(r.page_id), hash: r.page_hash }])),
+    facts: new Set(facts.filter(visible).map((r) => Number(r.key))),
+  };
+}
+
+/** The live page a supporting slug named when it was read; another page under that slug later is no longer that evidence. */
+interface EvidencePage { id: number; hash: string | null }
+/** Evidence for one page, with the pages and facts it came from (GST-3815: checked again before publication). */
+interface RetrievedEvidence { evidence: EnrichEvidence[]; pages: Map<string, EvidencePage>; factIds: number[] }
+
 async function retrieveEvidence(
   engine: BrainEngine,
   sourceId: string,
   slug: string,
   title: string,
-): Promise<EnrichEvidence[]> {
+): Promise<RetrievedEvidence> {
   const facts: EnrichEvidence[] = [];
   const backlinks: EnrichEvidence[] = [];
   const hybrid: EnrichEvidence[] = [];
+  const pages = new Map<string, EvidencePage>();
+  const factIds: number[] = [];
   const seen = new Set<string>();
 
-  // 1. Facts the brain has extracted about this entity (highest signal/char).
+  // 1. Facts the brain has extracted about this entity (highest signal/char), only those every reader of the page
+  // already reads (GST-3815): the fill is written under the page's own readers.
   try {
-    const rows = await engine.executeRaw<{ fact: string; context: string | null }>(
-      `SELECT fact, context FROM facts
-        WHERE source_id = $1 AND entity_slug = $2 AND expired_at IS NULL
-          AND (valid_until IS NULL OR valid_until > now())
-        ORDER BY confidence DESC, id DESC
+    const rows = await engine.executeRaw<{ id: number | string; fact: string; context: string | null }>(
+      `SELECT f.id, f.fact, f.context FROM facts f
+        JOIN pages t ON t.source_id = f.source_id AND t.slug = f.entity_slug AND t.deleted_at IS NULL
+        WHERE f.source_id = $1 AND f.entity_slug = $2 AND f.expired_at IS NULL
+          AND (f.valid_until IS NULL OR f.valid_until > now())
+          AND ${projectionEligibleSql('facts', 'f', undefined)}
+          AND ${factReadsToReadersOfSql('f', 't')}
+        ORDER BY f.confidence DESC, f.id DESC
         LIMIT $3`,
       [sourceId, slug, FACT_LIMIT],
     );
+    const readable = (await readableEvidence(engine, sourceId, slug, [], rows.map((r) => Number(r.id)))).facts;
     for (const r of rows) {
+      if (!readable.has(Number(r.id))) continue;
       const text = r.context ? `${r.fact} (${r.context})` : r.fact;
       facts.push({ source_slug: slug, text });
+      factIds.push(Number(r.id));
     }
-  } catch {
-    // Pre-facts brains / column drift → no facts evidence.
+  } catch (err) {
+    // Pre-facts brains / column drift → no facts evidence; fails closed, but say so.
+    process.stderr.write(`[enrich] WARN: fact evidence for ${slug} unavailable: ${(err as Error).message}\n`);
   }
 
-  // 2. Inbound-link context — how OTHER pages describe this entity.
+  // 2. Inbound-link context — how OTHER pages describe this entity, from pages every reader of this one reads.
   try {
-    const rows = await engine.getBacklinks(slug, { sourceId });
+    // Contexts as a remote reader reads them: an excerpt next to a facts or takes fence loses its private and held rows.
+    // Rows name pages by slug only, so a slug counts when the same readable page held it before and after the text was read.
+    const pagesOf = async (links: Link[]) => (await readableEvidence(engine, sourceId, slug, links.flatMap((l) => [l.from_slug, l.origin_slug ?? '']), [])).pages;
+    const before = await pagesOf(await engine.getBacklinks(slug, { sourceId }));
+    const rows = await worldLinkContexts(engine, true, await engine.getBacklinks(slug, { sourceId }), storedEdge);
+    const readable = new Map([...await pagesOf(rows)].filter(([from, page]) => before.get(from)?.id === page.id));
     let n = 0;
     for (const l of rows) {
       if (n >= BACKLINK_LIMIT) break;
+      if (l.from_source_id !== sourceId || !readable.has(l.from_slug)) continue;
+      if (l.origin_slug && ((l.origin_source_id ?? sourceId) !== sourceId || !readable.has(l.origin_slug))) continue;
       const ctx = (l.context ?? '').trim();
       if (!ctx) continue;
       const dedup = `${l.from_slug}:${ctx.slice(0, 40)}`;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
       backlinks.push({ source_slug: l.from_slug, text: ctx });
+      for (const from of [l.from_slug, l.origin_slug]) if (from) pages.set(from, readable.get(from)!);
       n++;
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    process.stderr.write(`[enrich] WARN: link evidence for ${slug} unavailable: ${(err as Error).message}\n`);
   }
 
-  // 3. Hybrid search on the entity name — pages that mention it.
+  // 3. Hybrid search on the entity name — pages that mention it, among those every reader of this one reads.
   try {
     const hits = await hybridSearch(engine, title || slug, {
       ...INTERNAL_BREADTH_SEARCH_OPTS,
+      ...LITERAL_QUERY_OPERATORS,
       limit: HYBRID_SEARCH_LIMIT,
       sourceId,
+      requireSafeChunks: true,
     });
+    const readable = (await readableEvidence(engine, sourceId, slug, hits.map((h) => h.slug), [])).pages;
     for (const h of hits) {
       if (h.slug === slug) continue; // don't feed the stub its own body twice
+      if ((h.source_id ?? sourceId) !== sourceId || readable.get(h.slug)?.id !== Number(h.page_id)) continue;
+      if (pages.has(h.slug) && pages.get(h.slug)!.id !== Number(h.page_id)) continue;
       const dedup = `${h.slug}:${h.chunk_text.slice(0, 40)}`;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
       if (h.chunk_text && h.chunk_text.trim()) {
         hybrid.push({ source_slug: h.slug, text: h.chunk_text });
+        pages.set(h.slug, readable.get(h.slug)!);
       }
     }
   } catch {
     // Search unavailable (no embeddings) → fall through to other signals.
   }
 
-  return assembleEvidence({ facts, backlinks, hybrid });
+  return { evidence: assembleEvidence({ facts, backlinks, hybrid }), pages, factIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -353,18 +460,26 @@ interface EnrichOneCtx {
   config: ReturnType<typeof loadConfig>;
   /** Managed brains publish through the maintenance coordinator (#5280); null when unmanaged. */
   maintenance: MaintenanceAuthority | null;
+  /** #13967: the run's wait for a checkout refresh, which refuses the save; null when unmanaged. */
+  refresh: RefreshWait | null;
+  /** With `force`: a call made before this moment may be asked again. */
+  askAgainBefore: Date | null;
 }
 
 async function enrichOne(ctx: EnrichOneCtx, candidate: EnrichCandidate): Promise<void> {
   const { engine, sourceId } = ctx;
   const slug = candidate.slug;
+  if (ctx.dryRun) {
+    await withEngineScope(engine, () => enrichOneLocked(ctx, candidate));
+    return;
+  }
   const lockId = `enrich:${sourceId}:${slug}`;
 
   try {
     await withRefreshingLock(
       engine,
       lockId,
-      () => enrichOneLocked(ctx, candidate),
+      () => withEngineScope(engine, () => enrichOneLocked(ctx, candidate)),
       { ttlMinutes: PER_PAGE_LOCK_TTL_MINUTES },
     );
   } catch (err) {
@@ -380,6 +495,7 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
   const { engine, sourceId } = ctx;
   const slug = candidate.slug;
 
+  const purgeEpoch = await readPurgeEpoch(engine, sourceId);
   const snapshot = await engine.readPageSnapshot(slug, { sourceId });
   if (!snapshot) {
     ctx.result.pages_skipped_disappeared++;
@@ -389,7 +505,13 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
   const requestId = randomUUID();
 
   const kind = inferEnrichKind(page.type, slug);
-  const evidence = await retrieveEvidence(engine, sourceId, slug, page.title || slug);
+  const retrieved = await retrieveEvidence(engine, sourceId, slug, page.title || slug);
+  // A purge ran while the evidence was being read, so some of it may be gone; nothing was paid for yet, and the next run reads it afresh.
+  if (await readPurgeEpoch(engine, sourceId) !== purgeEpoch) return skipNarrowed(ctx);
+  const evidence = retrieved.evidence;
+  // GST-3815: the stub as every reader of the page reads it, so no private fence row or take reaches the prose.
+  const omitRows = await heldRowsForCaller(engine, true, { sourceId, slug, compiled_truth: page.compiled_truth ?? '', timeline: page.timeline });
+  const stub = sanitizeRemoteBody(page.compiled_truth ?? '', { omitRows });
   const rendered = renderEvidence(evidence);
   const grounding = assessGrounding(rendered, ctx.minContextChars);
 
@@ -409,7 +531,7 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
     slug,
     title: page.title || slug,
     kind,
-    currentBody: page.compiled_truth ?? '',
+    currentBody: stub,
     evidence,
   });
 
@@ -420,18 +542,45 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
   // cap. That is the documented best-effort posture (overshoot ~1 call/worker
   // under --workers > 1; pin --workers 1 for a hard ceiling). A true in-flight
   // cancel would require a shared runSlidingPool API change (used by embed/eval).
-  const raw = await ctx.synthesizeFn({ system, user, model: ctx.model, abortSignal: ctx.signal });
+  if (ctx.signal?.aborted) return;
+  // One paid call per page content (ai/paid-call.ts): a call whose result never landed is not repeated on its own.
+  const paid: PaidCallKey = { phase: 'enrich', sourceId, pageId: Number(page.id), inputHash: String(page.content_hash ?? snapshot.revision) };
+  const earlier = await readPaidCall(engine, paid);
+  const noVerdict = earlier.state === 'answered' && earlier.answer !== skipAnswer(ctx.model);
+  if (earlier.state !== 'new' && (noVerdict || (ctx.askAgainBefore && earlier.askedAt < ctx.askAgainBefore))) {
+    await endPaidCall(engine, paid, earlier.id);
+  } else if (earlier.state === 'answered') {
+    countModelSkip(ctx, slug);
+    return;
+  }
+  const ticket = await beginPaidCall(engine, paid, { contentHash: page.content_hash ?? null, purgeEpoch });
+  if (!ticket) {
+    if (await readPurgeEpoch(engine, sourceId) !== purgeEpoch) return skipNarrowed(ctx);
+    ctx.result.pages_skipped_outcome_unknown = (ctx.result.pages_skipped_outcome_unknown ?? 0) + 1;
+    return;
+  }
+  const end = () => endPaidCall(engine, paid, ticket.id);
+  const giveUp = async () => { if (mayAskAgain(ctx.signal)) await end(); };
+  let raw: string;
+  try {
+    raw = await ctx.synthesizeFn({ system, user, model: ctx.model, abortSignal: ctx.signal });
+  } catch (error) {
+    await giveUp();
+    throw error;
+  }
+  if (ctx.signal?.aborted) return giveUp();
   const parsed = parseSynthesis(raw);
   if (parsed.skip || !parsed.body.trim()) {
-    ctx.result.pages_skipped_insufficient++;
     // #2085 split: an explicit SKIP is a grounding verdict; blank output (or a
     // body that strips to nothing) is a synthesis failure shape. parseSynthesis
     // reports skip=true for blank raw too, so discriminate on the raw text.
     if (parsed.skip && (raw ?? '').trim().length > 0) {
-      ctx.result.pages_model_skip = (ctx.result.pages_model_skip ?? 0) + 1;
-      // A real grounding verdict — durable until the checkpoint TTL/--force.
-      ctx.done.add(completedKey(sourceId, slug));
+      // A real grounding verdict — durable until the checkpoint TTL/--force, also when this run never reaches its checkpoint.
+      await savePaidAnswer(engine, paid, slug, ticket, skipAnswer(ctx.model));
+      countModelSkip(ctx, slug);
     } else {
+      await end();
+      ctx.result.pages_skipped_insufficient++;
       ctx.result.pages_empty_output = (ctx.result.pages_empty_output ?? 0) + 1;
       // Synthesis-failure shape (#2085), usually transient provider trouble —
       // banking it would suppress the page for the full checkpoint TTL, so it
@@ -443,27 +592,91 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
   // Write via the put_page op handler (trusted local: remote=false) so
   // auto-link + disk write-through fire, exactly like `gbrain capture`. The
   // retrieved context was sanitized in buildEnrichPrompt; the synthesized body
-  // is the model's grounded output.
+  // is the model's grounded output, with any neutralized span it copied from
+  // the prompt restored from the raw stub and evidence (#7125).
+  const body = restoreNeutralized(parsed.body, [stub, ...evidence.map(e => e.text)].join('\n')).text;
   const tags = snapshot.tags;
+  const enrichedAt = new Date().toISOString();
   const newFrontmatter: Record<string, unknown> = {
     ...page.frontmatter,
     // Provenance survives write-through (it only overrides ingested_via /
     // ingested_at / source_kind). enriched_at also drives the recency guard.
-    enriched_at: new Date().toISOString(),
+    enriched_at: enrichedAt,
     enriched_by: ENRICHED_BY,
   };
   // The model owns the prose only: the page's facts/takes fences are carried
   // over verbatim so publication never expires fence facts or deletes takes.
-  const content = serializeMarkdown(newFrontmatter, preserveCanonicalFences(page, parsed.body), page.timeline ?? '', {
+  const content = serializeMarkdown(newFrontmatter, preserveCanonicalFences(page, body), page.timeline ?? '', {
     type: page.type,
     title: page.title,
     tags,
   });
 
+  if (ctx.signal?.aborted) return giveUp();
+
+  // The answer is in memory only, so a dropped connection repeats this one save, after a look at whether it landed.
+  // GST-3815: evidence whose readers narrowed, or that a purge changed, since the model read it is never published; the next run retries the page.
+  const assertEvidence = async (db: BrainEngine) => {
+    const still = await readableEvidence(db, sourceId, slug, [...retrieved.pages.keys()], retrieved.factIds);
+    const purged = await readPurgeEpoch(db, sourceId) !== purgeEpoch;
+    const changed = [...retrieved.pages].some(([s, read]) => still.pages.get(s)?.id !== read.id || (purged && still.pages.get(s)?.hash !== read.hash));
+    if (changed || retrieved.factIds.some((id) => !still.facts.has(id))) throw new EvidenceNarrowedError();
+  };
+  let repeated = false;
+  try {
+    await throughConnectionLoss(engine, async maybeSaved => {
+      repeated = maybeSaved;
+      if (maybeSaved && await savedByThisCall(engine, sourceId, slug, enrichedAt)) return;
+      await assertEvidence(engine);
+      await saveEnrichedPage(ctx, slug, content, snapshot.revision, requestId, assertEvidence);
+    });
+  } catch (error) {
+    if (error instanceof EvidenceNarrowedError) {
+      skipNarrowed(ctx);
+      // An earlier try may have been accepted and still publish, so its record stays.
+      if (!repeated) await end();
+      return;
+    }
+    // An accepted write still publishes: the record stays until the page has changed.
+    if (acceptedPendingReceipt(error)) throw error;
+    // Only a typed refusal is a known result; after any other database error the call stays recorded, so it is not paid for again.
+    if (error instanceof OperationError && !isLostAnswer(error) && !provesNotAdmitted(error) && !isCheckoutRefreshRefusal(error)) {
+      await end();
+      throw error;
+    }
+    ctx.result.pages_outcome_unknown = (ctx.result.pages_outcome_unknown ?? 0) + 1;
+    throw paidCallUnknown(paid, slug);
+  }
+  await end();
+  ctx.result.pages_enriched++;
+  ctx.done.add(completedKey(sourceId, slug));
+}
+
+class EvidenceNarrowedError extends Error {}
+
+function skipNarrowed(ctx: EnrichOneCtx): void {
+  ctx.result.pages_skipped_evidence_narrowed = (ctx.result.pages_skipped_evidence_narrowed ?? 0) + 1;
+}
+
+/** The stored form of "the model had nothing to say about this page"; another model may answer differently. */
+const skipAnswer = (model: string): string => JSON.stringify({ skip: true, model });
+
+function countModelSkip(ctx: EnrichOneCtx, slug: string): void {
+  ctx.result.pages_skipped_insufficient++;
+  ctx.result.pages_model_skip = (ctx.result.pages_model_skip ?? 0) + 1;
+  ctx.done.add(completedKey(ctx.sourceId, slug));
+}
+
+async function savedByThisCall(engine: BrainEngine, sourceId: string, slug: string, enrichedAt: string): Promise<boolean> {
+  const stored = (await engine.readPageSnapshot(slug, { sourceId }))?.page.frontmatter?.enriched_at;
+  return stored != null && new Date(stored as string | Date).getTime() === new Date(enrichedAt).getTime();
+}
+
+async function saveEnrichedPage(ctx: EnrichOneCtx, slug: string, content: string, revision: string, requestId: string,
+  beforeAdmit: (tx: BrainEngine) => Promise<void>): Promise<void> {
+  const { engine, sourceId } = ctx;
   if (ctx.maintenance) {
-    await publishMaintenancePage(engine, ctx.maintenance, slug, content, { expectedRevision: snapshot.revision });
-    ctx.result.pages_enriched++;
-    ctx.done.add(completedKey(sourceId, slug));
+    await saveAfterRefresh(ctx.refresh!, () => publishMaintenancePage(engine, ctx.maintenance!, slug, content, { expectedRevision: revision, beforeAdmit }));
     return;
   }
   const putPageOp = operations.find((o) => o.name === 'put_page');
@@ -480,10 +693,7 @@ async function enrichOneLocked(ctx: EnrichOneCtx, candidate: EnrichCandidate): P
     remote: false,
     sourceId,
   };
-  await putPageOp.handler(opCtx, { slug, content, expected_revision: snapshot.revision, request_id: requestId });
-
-  ctx.result.pages_enriched++;
-  ctx.done.add(completedKey(sourceId, slug));
+  await putPageOp.handler(opCtx, { slug, content, expected_revision: revision, request_id: requestId });
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +719,7 @@ export async function runEnrichCore(
     pages_failed: 0,
   };
 
+  if (await (await import('../core/storage-manifest/door.ts')).isStorageManifestSource(engine, opts.sourceId)) return result;
   const sourceId = opts.sourceId;
   const types = opts.types && opts.types.length > 0 ? opts.types : DEFAULT_TYPES;
   const order: EnrichOrder = ENRICH_ORDERS.includes(opts.order as EnrichOrder)
@@ -542,6 +753,9 @@ export async function runEnrichCore(
   // pages sitting at the top of the ranking can't wedge the limit window
   // (limit=N with N done candidates used to yield pending=[] forever while
   // lower-ranked candidates never got a turn), then slice back to `limit`.
+  const owner = order !== 'owner-contact' ? null
+    : opts.owner !== undefined ? opts.owner
+      : (await resolveOwnerContactAnchor(engine)).owner;
   const candidates = await engine.listEnrichCandidates({
     types,
     sourceId,
@@ -549,6 +763,7 @@ export async function runEnrichCore(
     order,
     limit: limit + done.size,
     reenrichAfterMs,
+    ...(owner ? { ownerSlug: owner.slug, ownerSourceId: owner.source_id } : {}),
   });
   result.candidates_considered = candidates.length;
   if (candidates.length === 0) return result;
@@ -564,6 +779,7 @@ export async function runEnrichCore(
   // permanent instead of decaying (the intended retry channel; --force is
   // the immediate one).
   if (pending.length === 0) return result;
+  if (dryRun) result.candidate_slugs = pending.map((c) => c.slug);
   // #5280: a managed brain publishes through the maintenance coordinator; the
   // preflight refuses a missing canonical owner before any model spend.
   const maintenance = opts.dryRun ? null : await maintenancePreflight(engine, opts.sourceId);
@@ -581,56 +797,71 @@ export async function runEnrichCore(
       signal,
       config,
       maintenance,
+      refresh: maintenance && checkoutRefreshWait(engine, sourceId, 'enrichment', { signal }),
+      askAgainBefore: opts.force ? opts.forcedAt ?? new Date() : null,
     };
 
     let lastFlush = 0;
-    let pool;
+    let failed = 0;
+    let firstFailure: { label: string; error: unknown } | undefined;
+    const writeRequests: WriteReceipt[] = [];
+    const flushFailures = () => {
+      if (failed === 0) return;
+      result.pages_failed = failed;
+      if (writeRequests.length) {
+        result.write_requests = writeRequests;
+        for (const receipt of writeRequests) process.stderr.write(`[enrich:${sourceId}] Write request ${receipt.request_id}: ${receipt.state}; inspect get_write_request before repeating enrichment.\n`);
+      }
+      // #2504 — pool.failures used to be write-only: an operator saw
+      // pages_failed:N with zero reason anywhere (the pricing hard-fail looked
+      // like a model/route problem). Log the first failure loud and carry it on
+      // the result so cycle/JSON consumers see WHY.
+      if (firstFailure) {
+        const fMsg = firstFailure.error instanceof Error ? firstFailure.error.message : String(firstFailure.error);
+        result.first_failure = `${firstFailure.label}: ${fMsg}`;
+        process.stderr.write(
+          `[enrich:${sourceId}] ${failed} page(s) failed; first: ${firstFailure.label}: ${fMsg}\n`,
+        );
+      }
+    };
     try {
-      pool = await runSlidingPool<EnrichCandidate>({
-      items: pending,
-      workers,
-      signal,
-      failureLabel: (c) => c.slug,
-      onItem: async (c) => {
-        await enrichOne(oneCtx, c);
-        // Periodic checkpoint flush so a crash mid-run doesn't lose progress.
-        if (!dryRun && done.size - lastFlush >= CHECKPOINT_FLUSH_EVERY) {
-          lastFlush = done.size;
-          await recordCompleted(engine, cpKey, [...done]);
-        }
-      },
+      await runSlidingPool<EnrichCandidate>({
+        items: pending,
+        workers,
+        signal,
+        failureLabel: (c) => c.slug,
+        onError: (err, c) => {
+          if (signal?.aborted) return 'abort';
+          failed++;
+          firstFailure ??= { label: c.slug, error: err };
+          if (err instanceof OperationError && err.writeRequest) writeRequests.push(err.writeRequest);
+          return 'continue';
+        },
+        onItem: async (c) => {
+          const refreshing = await oneCtx.refresh?.();
+          if (refreshing) throw refreshing;
+          await enrichOne(oneCtx, c);
+          // Periodic checkpoint flush so a crash mid-run doesn't lose progress.
+          if (!dryRun && !signal?.aborted && done.size - lastFlush >= CHECKPOINT_FLUSH_EVERY) {
+            lastFlush = done.size;
+            await recordCompleted(engine, cpKey, [...done]);
+          }
+        },
       });
     } catch (err) {
       // P2#1 (codex): BudgetExhausted aborts the pool and propagates. Flush the
       // pages completed since the last 25-item flush BEFORE it bubbles to
       // runEnrichCore's catch, else resume re-charges them (and SKIP pages stay
       // thin). `done` is in scope here; it isn't in the outer catch.
-      if ((err instanceof BudgetExhausted || isMustAbortError(err)) && !dryRun) {
+      if ((err instanceof BudgetExhausted || isMustAbortError(err)) && !dryRun && !signal?.aborted) {
         await recordCompleted(engine, cpKey, [...done]);
       }
       throw err;
+    } finally {
+      flushFailures();
     }
 
-    result.pages_failed = pool.errored;
-    const writeRequests = pool.failures.flatMap(f => f.error instanceof OperationError && f.error.writeRequest ? [f.error.writeRequest] : []);
-    if (writeRequests.length) {
-      result.write_requests = writeRequests;
-      for (const receipt of writeRequests) process.stderr.write(`[enrich:${sourceId}] Write request ${receipt.request_id}: ${receipt.state}; inspect get_write_request before repeating enrichment.\n`);
-    }
-
-    // #2504 — pool.failures used to be write-only: an operator saw
-    // pages_failed:N with zero reason anywhere (the pricing hard-fail looked
-    // like a model/route problem). Log the first failure loud and carry it on
-    // the result so cycle/JSON consumers see WHY.
-    if (pool.failures.length > 0) {
-      const f = pool.failures[0];
-      const fMsg = f.error instanceof Error ? f.error.message : String(f.error);
-      result.first_failure = `${f.label}: ${fMsg}`;
-      process.stderr.write(
-        `[enrich:${sourceId}] ${pool.errored} page(s) failed; first: ${f.label}: ${fMsg}\n`,
-      );
-    }
-
+    rethrowIfAborted(signal, 'enrich aborted');
     if (!dryRun) {
       // #3629: the checkpoint is NOT cleared on a clean run any more. The old
       // clear made SKIP keys vanish the moment a run completed, so a page
@@ -639,7 +870,7 @@ export async function runEnrichCore(
       // re-spends" contract only held mid-run. Enriched pages drop out of the
       // thin set anyway; SKIP keys decay via the cycle purge's 7-day TTL
       // (purgeStaleCheckpoints) and `--force` clears immediately.
-      await recordCompleted(engine, cpKey, [...done]);
+      await throughConnectionLoss(engine, () => recordCompleted(engine, cpKey, [...done]));
     }
   };
 
@@ -659,6 +890,7 @@ export async function runEnrichCore(
   const tracker = opts.budgetTracker ?? new BudgetTracker({
     maxCostUsd: resolvedCap,
     label: `enrich:${sourceId}`,
+    showSpend: opts.showSpend,
     pricingOverrides: await loadPricingOverrides(engine),
   });
   try {
@@ -823,7 +1055,10 @@ brain-internal synthesis only.
 
 Options:
   --thin                 Select stub pages (always applied; accepted for clarity).
-  --order <signal>       Candidate ordering: inbound-links (default) | salience | updated.
+  --order <signal>       Candidate ordering: inbound-links (default) | salience | updated
+                         | owner-contact (people and companies the owner met,
+                         messaged or owes a reply to in the last 90 days first;
+                         keyless, no model call).
   --types <list>         Comma-separated page types. Default: person,company.
   --limit <N>            Max pages this run. Default ${DEFAULT_LIMIT}.
   --workers <K>          Parallel page workers. Default 1. PGLite clamps to 1.
@@ -843,7 +1078,8 @@ Options:
   --source <id>          Source to enrich. When omitted, all sources are
                          enumerated (CLI loops; --background fans out one job
                          per source).
-  --dry-run              List candidates + cost estimate; no LLM, no write.
+  --dry-run              List candidates in rank order + cost estimate; no LLM,
+                         no write.
   --resume               Resume from the prior checkpoint (default behavior).
   --force                Clear the checkpoint and re-process every candidate.
   --background           Submit as Minion job(s); print job_id(s); exit.
@@ -899,6 +1135,7 @@ function emptyAgg(): EnrichResult {
     pages_skipped_disappeared: 0,
     pages_failed: 0,
     would_enrich: 0,
+    pages_skipped_evidence_narrowed: 0,
   };
 }
 
@@ -913,6 +1150,9 @@ function addInto(agg: EnrichResult, r: EnrichResult): void {
   agg.pages_skipped_disappeared += r.pages_skipped_disappeared;
   agg.pages_failed += r.pages_failed;
   agg.would_enrich = (agg.would_enrich ?? 0) + (r.would_enrich ?? 0);
+  agg.pages_skipped_evidence_narrowed = (agg.pages_skipped_evidence_narrowed ?? 0) + (r.pages_skipped_evidence_narrowed ?? 0);
+  if (r.pages_skipped_outcome_unknown) agg.pages_skipped_outcome_unknown = (agg.pages_skipped_outcome_unknown ?? 0) + r.pages_skipped_outcome_unknown;
+  if (r.pages_outcome_unknown) agg.pages_outcome_unknown = (agg.pages_outcome_unknown ?? 0) + r.pages_outcome_unknown;
   if (r.budget_exhausted) agg.budget_exhausted = true;
   // #4032: no_pricing is the actionable reason — it wins over cost when
   // per-source runs disagree; otherwise first reason seen sticks.
@@ -944,6 +1184,7 @@ export function budgetExhaustedMessage(reason?: BudgetReason, modelId?: string, 
       : `Look up the model's per-token price and register it with \`gbrain pricing set\` (see ${ERROR_CATALOGUE.no_pricing.docs}), then retry.`;
     return `  No pricing${m} — the cost cap cannot be enforced. ${steps} Or re-run uncapped (--max-usd off).`;
   }
+  if (reason === 'hook') return `  ${SPEND_HOOK_ENDED}`;
   return '  Budget cap reached. Re-run with a higher --max-usd to continue.';
 }
 
@@ -986,12 +1227,9 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
   const sourceIds = background && listed.length === 0 ? ['default'] : listed;
 
   // A4 consent before spending, and before queueing paid jobs. `--max-usd
-  // <usd>`, `--yes` (derived cap: the estimate x1.5), a per-run preapproval or
-  // spend.posture=tokenmax authorize it; `--max-usd off` is the explicit
-  // uncapped choice. tokenmax keeps its documented meaning here (D15A: the
-  // ceiling is removed, spend is still ledgered), so unattended tokenmax runs
-  // do not flip to a derived-cap stop. Without authorization: a TTY prompt,
-  // else exit 3 with the consent payload and nothing queued.
+  // <usd>`, `--yes`, a per-run preapproval or spend.posture=tokenmax authorize
+  // it; `--max-usd off` starts it without asking. Without authorization: a
+  // TTY prompt, else exit 3 with the consent payload and nothing queued.
   const explicitOff = parsed.maxCostUsd === Infinity;
   let maxCostUsd = parsed.maxCostUsd;
   const base = args.filter(a => a !== '--yes');
@@ -1001,20 +1239,22 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
   }
   if (!parsed.dryRun && !explicitOff) {
     const limit = parsed.limit ?? DEFAULT_LIMIT;
-    const estUsd = Math.ceil(limit * sourceIds.length * COST_ESTIMATE_PER_PAGE_USD * 100) / 100;
+    const unpriced = await unpricedChat(engine, parsed.model);
+    const estUsd = unpriced ? null : Math.ceil(limit * sourceIds.length * COST_ESTIMATE_PER_PAGE_USD * 100) / 100;
+    const cost = estUsd === null ? unpriced : `about $${estUsd.toFixed(2)}`;
     const auth = await consentGateOrExit({
       command: 'enrich', effects: ['paid'], actor: 'agent',
       what: `Enrich up to ${limit} page(s) per source across ${sourceIds.length} source(s)${background ? ' as background jobs' : ''}`,
       why: 'Fills thin person and company pages with model-written summaries from the brain\'s own evidence.',
-      risk: `Spends about $${estUsd.toFixed(2)} with the chat model provider; pages gain model-written text (each write is attributed and can be reviewed).${background ? ' Without --max-usd, a model with no known price runs unmetered under the derived or default cap.' : ''}`,
-      user_message: `Enrich up to ${limit} thin page(s) per source across ${sourceIds.length} source(s) for about $${estUsd.toFixed(2)}?`,
-      argv: ['gbrain', 'enrich', ...base, ...(background && parsed.maxCostUsd === undefined ? ['--max-usd', derivedCapUsd(estUsd).toFixed(2)] : [])],
+      risk: `${estUsd === null ? `Spends with the chat model provider. ${cost} P` : `Spends ${cost} with the chat model provider; p`}ages gain model-written text (each write is attributed and can be reviewed).`,
+      user_message: `Enrich up to ${limit} thin page(s) per source across ${sourceIds.length} source(s)${estUsd === null ? `? ${cost}` : ` for ${cost}?`}`,
+      argv: ['gbrain', 'enrich', ...base],
       preview_argv: ['gbrain', 'enrich', ...base.filter(a => a !== '--json' && a !== '--background' && a !== '--follow'), '--dry-run'],
       est_usd: estUsd,
       args,
-    }, { json: parsed.json === true, env: engineConsentEnv(engine, await tokenmaxUncappedEnv(engine, parsed.maxCostUsd !== undefined)) });
-    if (maxCostUsd === undefined && auth.cap_usd !== null) maxCostUsd = auth.cap_usd;
-    if (background) spend = jobSpendAuthorization(auth, { command: 'enrich', est_usd: estUsd, of: sourceIds.length, argv: ['gbrain', 'enrich', ...base] });
+    }, { json: parsed.json === true, env: engineConsentEnv(engine) });
+    maxCostUsd ??= auth.cap_usd ?? Infinity;
+    if (background) spend = jobSpendAuthorization(auth, { command: 'enrich', ...(estUsd !== null ? { est_usd: estUsd } : {}), of: sourceIds.length, argv: ['gbrain', 'enrich', ...base] });
   }
 
   if (background) {
@@ -1045,12 +1285,12 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
     return;
   }
 
-  const uncapped = !parsed.dryRun && maxCostUsd === Infinity;
-  if (uncapped) {
-    console.error(`${explicitOff ? '--max-usd off' : 'spend.posture=tokenmax'}: running uncapped, spend ledgered. docs: docs/operations/spend-controls.md`);
+  if (!parsed.dryRun && explicitOff) {
+    console.error('--max-usd off: running uncapped, spend ledgered. docs: docs/operations/spend-controls.md');
   }
 
   const aggregate = emptyAgg();
+  const dryRunOrder: Array<[string, string[]]> = [];
   let totalSpent = 0;
   let anyBudgetExhausted = false;
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
@@ -1065,9 +1305,10 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
         limit: parsed.limit,
         workers: parsed.workers,
         model: parsed.model,
-        // uncapped (off / tokenmax) → Infinity sentinel; runEnrichCore maps it
+        // no limit → Infinity sentinel; runEnrichCore maps it
         // to "no BudgetTracker ceiling".
         maxCostUsd,
+        showSpend: true,
         minContextChars: parsed.minContextChars,
         thinThreshold: parsed.thinThreshold,
         reenrichAfterMs: parsed.reenrichAfterMs,
@@ -1075,6 +1316,7 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
         force: parsed.force,
       });
       addInto(aggregate, r);
+      if (r.candidate_slugs?.length) dryRunOrder.push([sourceId, r.candidate_slugs]);
       if (r.spent_usd) totalSpent += r.spent_usd;
       if (r.budget_exhausted) anyBudgetExhausted = true;
       progress.tick(1, `${sourceId}: ${r.pages_enriched} enriched`);
@@ -1091,8 +1333,11 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
       budget_exhausted: anyBudgetExhausted,
       sources: sourceIds.length,
       dry_run: !!parsed.dryRun,
+      order: parsed.order ?? 'inbound-links',
     }, null, 2));
   } else if (parsed.dryRun) {
+    console.log(`\n(dry run) order: ${parsed.order ?? 'inbound-links'}`);
+    for (const [sourceId, slugs] of dryRunOrder) console.log(`  ${sourceId}: ${slugs.join(', ')}`);
     console.log(
       `\n(dry run) ${aggregate.candidates_considered} thin candidate(s) across ${sourceIds.length} source(s); ` +
       `${aggregate.would_enrich ?? 0} have enough context to enrich, ` +
@@ -1103,9 +1348,12 @@ export async function runEnrich(engine: BrainEngine, args: string[]): Promise<vo
     console.log(
       `\nDone: enriched ${aggregate.pages_enriched} page(s) ` +
       `(${aggregate.pages_skipped_insufficient} skipped insufficient, ` +
-      `${aggregate.pages_skipped_lock} lock-busy, ${aggregate.pages_failed} failed) ` +
+      `${aggregate.pages_skipped_lock} lock-busy, ${aggregate.pages_skipped_evidence_narrowed ?? 0} evidence narrowed, ${aggregate.pages_failed} failed) ` +
       `across ${sourceIds.length} source(s). Spent ~$${totalSpent.toFixed(4)}.`,
     );
+    if (aggregate.pages_skipped_outcome_unknown) {
+      console.log(`  ${aggregate.pages_skipped_outcome_unknown} page(s) skipped: the model was asked about them before, but the result was lost with the connection, so asking again could pay twice. If the user agrees to pay again: gbrain enrich --thin --force`);
+    }
     if (anyBudgetExhausted) {
       console.log(
         budgetExhaustedMessage(aggregate.budget_exhausted_reason, aggregate.budget_exhausted_model, aggregate.budget_exhausted_pricing),

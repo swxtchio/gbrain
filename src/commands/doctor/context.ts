@@ -16,16 +16,24 @@ import type { resolveSkillsDir } from '../check-resolvable.ts';
 import type { Check } from '../doctor.ts';
 import type { DoctorDeadline } from './budget.ts';
 import type { BrainHealth } from '../../core/types.ts';
+import type { DoctorPriority } from '../../core/doctor-priority.ts';
 
 /** Returned by an entry to end the run; the checks gathered so far are the result. */
 export const STOP_DOCTOR: unique symbol = Symbol('STOP_DOCTOR');
 
 /**
- * #6696 B1: `--tier ops|standard|deep`. `ops` runs only the entries tagged
- * `ops` (observational, under one absolute deadline); `standard` (default) runs
- * ops entries first, then the rest; `deep` adds the entries tagged `deep`.
+ * #6696 B1: `--tier ops|quick|standard|deep`. `ops` runs only the entries tagged
+ * `ops` (observational, under one absolute deadline); `quick` (#7142) adds the
+ * entries tagged `quick` under its own deadline and reports every other check
+ * from its last known result; `standard` (default) runs ops entries first, then
+ * the rest; `deep` adds the entries tagged `deep`.
  */
-export type DoctorTier = 'ops' | 'standard' | 'deep';
+export type DoctorTier = 'ops' | 'quick' | 'standard' | 'deep';
+
+/** #7142: the tiers that answer from cheap reads only (a round-trip connection check, counter-mode sections). */
+export function cheapTier(tier: DoctorTier | undefined): boolean {
+  return tier === 'ops' || tier === 'quick';
+}
 
 export interface DoctorEntry {
   /** The entry's primary check name (an entry that only stops names the check it gates on). */
@@ -40,12 +48,20 @@ export interface DoctorEntry {
   engineChecks?: readonly string[];
   /** The lowest tier that runs this entry (default `standard`). */
   tier?: DoctorTier;
+  /** Entry only runs under `--scope=all` (skipped under `--scope=brain`). */
+  scopeAllOnly?: boolean;
   /**
    * #6696 B1: an `ops` entry whose reads go past counters, config and catalog on
    * PGLite. Under `--tier ops` on PGLite it reports `not_applicable` instead of
    * running, and the ops report stays complete.
    */
   opsPglite?: 'not_applicable';
+  /** The entry's checks are never stored as a last known result: they describe this machine only. */
+  unrecorded?: true;
+  /** Only the owner of this machine ever gets it, so a remote caller is never told that it exists. */
+  ownerOnly?: true;
+  /** When false, the entry produces no checks for this run; normal traversal still invokes run(ctx) (which returns []), while expired-budget, ops-skip, --only unrun, and last-known bookkeeping omit it. */
+  appliesTo?(ctx: DoctorContext): boolean;
   run(ctx: DoctorContext): Promise<Check[] | typeof STOP_DOCTOR>;
 }
 
@@ -74,12 +90,20 @@ export interface DoctorContext {
   only?: ReadonlySet<string> | null;
   /** #6696 B1: the tier this run selected (default `standard`). */
   tier: DoctorTier;
+  /** GST-4426: `--priority` (default `all`): skip the entries that emit no check of this priority. */
+  priority?: DoctorPriority;
   /** #6696 B1: the run's absolute deadline (absent in tests that build a context by hand). */
   deadline?: DoctorDeadline;
   /** #6696 B2: the remote caller's readable sources (run_doctor tier/only); undefined: brain-wide or `--source`. */
   sourceIds?: string[];
+  /** #7146: the run serves a remote caller (run_doctor tier/only): checks that name pages or paths confine them. */
+  remote?: boolean;
   /** #6803 C3: the running entry's absolute deadline (scans stop at it and report what they read); undefined: unbounded. */
   entryDeadlineAt?: number;
+  /** #7142: a brain-wide local CLI run (or the background refresh) that reads and records last known results (./last-known.ts). */
+  lastKnown?: 'cli' | 'refresh';
+  /** #7142: the per-entry budget of the background refresh, instead of `doctor.entry_budget_ms`. */
+  entryBudgetOverrideMs?: number;
   /** #6696 B1: one `getHealth()` per run, shared by every entry that reads it (`doctorHealth`). */
   healthMemo?: Promise<BrainHealth>;
 }

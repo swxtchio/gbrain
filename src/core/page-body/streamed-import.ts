@@ -48,6 +48,8 @@ import { BodyScanner, type BodyPiece, type BodyScan } from './body-scan.ts';
 import { FRONTMATTER_HEAD_MAX_BYTES, SEGMENT_MAX_BYTES, type PageBodyPolicy } from './limits.ts';
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
 import { classifyImportHold, resolveParsedSubtype, type ParsedMarkdown } from '../markdown.ts';
+import { noncanonicalPrivateHold } from '../persistence/visibility-request.ts';
+import { noncanonicalReadersHold } from '../persistence/readers-request.ts';
 import { loadImportSanityConfig, settleContentDisposition, stripGateOwnedMarkers } from '../import-screen.ts';
 import { JUNK_SAMPLE_CHARS } from '../content-sanity.ts';
 import { QUARANTINE_OVERRIDE_KEY } from '../quarantine-override.ts';
@@ -57,6 +59,7 @@ import { assertSourceFilePath, assertSourceFilesystemActive } from '../minions/s
 import { assertUnmanagedCanonicalWriter } from '../persistence/maintenance.ts';
 import { maintenanceAttribution, maintenanceTransaction, ownerSourceGateInput, trustMarkerChanged, writeTrustOfGate } from '../persistence/attribution.ts';
 import { assertImportBase } from '../page-state/import-guard.ts';
+import { keepLeftOutLabels } from '../persistence/label-edit.ts';
 import { stabilizeSafetyAssessments } from '../persistence/reconcile-safety.ts';
 import { collidingSlugOwner, decideImportIdentity, fileOriginUri } from '../import-identity.ts';
 import { classifyStoredType } from '../schema-pack/type-usage.ts';
@@ -95,6 +98,23 @@ type StreamedImportOptions = {
   forceRechunk?: boolean;
   activePack?: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string>; aliases?: ReadonlyArray<string> }> };
   firstCommitAt?: Date;
+  /** GBRA-217: a sync import's reason from Git and history-gap marker for the snapshot this import archives. */
+  history?: import('../page-state/versions.ts').VersionHistory;
+  /** GST-4056: the channel of this write, stored as the page's content author; default the content's own `ingested_via`. */
+  content_author?: string | null;
+  /**
+   * A page write of the file's content (`gbrain put|capture --file` on the trusted local CLI), not a file import: the
+   * file records no origin (no source_path or file source_uri), no other file's slug claim applies, the staging is a
+   * `put`, and `head` replaces the file's first `skip` bytes after its BOM (capture's merged frontmatter). The
+   * caller passes `<slug>.md` as the relative path.
+   */
+  content?: { head?: { skip: number; bytes: Uint8Array }; provenance?: { source_kind: string | null; source_uri: string | null; ingested_via: string | null };
+    /**
+     * A remote writer's page (commit_page_upload, upload-streamed.ts): `gate` names the tier the write gate assesses
+     * from the page's frontmatter (put_page's, not the source owner's), gate-owned markers are stripped as put_page
+     * strips them, and `stamp` writes the server's trust marker into the frontmatter.
+     */
+    writer?: { gate(frontmatter: Record<string, unknown>): Promise<StreamedGateInput>; stamp(frontmatter: Record<string, unknown>): void } };
   /**
    * A managed import's preparation (import-prepare.ts): the file must hash to
    * `sha256` (the admitted bytes), the page base is the caller's snapshot, and
@@ -108,6 +128,9 @@ type StreamedImportOptions = {
     moved?: boolean;
     prepare(prepared: StreamedPreparedImport): Promise<ImportResult> };
 };
+
+/** The write gate's input for a streamed page: the tier it assesses and the write's origin. */
+export type StreamedGateInput = Awaited<ReturnType<typeof ownerSourceGateInput>>;
 
 /** A coordinated streamed import ready to publish: no parsed body strings exist, only the page's frontmatter. */
 export type StreamedPreparedImport = Omit<PreparedContentImport, 'parsedPage'> & { frontmatter: Record<string, unknown> };
@@ -128,6 +151,13 @@ async function* readVirtual(file: FileHandle, bom: number, prefix: Uint8Array, s
     yield buffer.subarray(0, bytesRead);
     at += bytesRead;
   }
+}
+
+/** The file's leading FRONTMATTER_HEAD_MAX_BYTES as text (a cut multibyte character at its end decodes lossily, which only touches its last line). */
+async function fileHead(file: FileHandle, size: number): Promise<string> {
+  const buffer = Buffer.alloc(Math.min(FRONTMATTER_HEAD_MAX_BYTES, size));
+  const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+  return buffer.toString('utf8', 0, bytesRead);
 }
 
 /** sha256 of each READ_BYTES block of the file after its BOM, from pass 1's reads whatever their sizes. */
@@ -294,7 +324,7 @@ export async function importStreamedMarkdownFile(engine: BrainEngine, filePath: 
     return { slug: '', status: 'skipped', skip_reason: 'malformed_path', chunks: 0,
       error: `Path "${relativePath}" contains bracket or control characters and cannot be imported. Rename the file to import it.` };
   }
-  if (!opts.coordinated) await assertUnmanagedCanonicalWriter(engine, 'direct content import');
+  if (!opts.coordinated) await assertUnmanagedCanonicalWriter(engine, 'direct content import', { sourceId: opts.sourceId ?? 'default' });
   const expectedSlug = slugifyPath(relativePath);
   const file = await open(assertSourceFilePath(filePath), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
@@ -303,8 +333,8 @@ export async function importStreamedMarkdownFile(engine: BrainEngine, filePath: 
     const size = opened.size;
     const bomBytes = Buffer.alloc(3);
     await file.read(bomBytes, 0, 3, 0);
-    const bom = bomBytes[0] === 0xef && bomBytes[1] === 0xbb && bomBytes[2] === 0xbf ? 3 : 0;
-    const prefix = opts.inferFrontmatter !== false ? await inferredPrefix(file, bom, size, relativePath) : new Uint8Array(0);
+    const bom = (bomBytes[0] === 0xef && bomBytes[1] === 0xbb && bomBytes[2] === 0xbf ? 3 : 0) + (opts.content?.head?.skip ?? 0);
+    const prefix = opts.content?.head ? opts.content.head.bytes : opts.inferFrontmatter !== false ? await inferredPrefix(file, bom, size, relativePath) : new Uint8Array(0);
     if (!prefix) return hold(expectedSlug, size, 'frontmatter inference reads the first 20 lines, and they are not within the file head');
     const hash = opts.coordinated ? createHash('sha256').update(bomBytes.subarray(0, bom)) : null;
     const blocks = new BlockDigests();
@@ -327,7 +357,11 @@ async function importScanned(engine: BrainEngine, input: { file: FileHandle; bom
   const sourceId = opts.sourceId ?? 'default';
   const parsed = { ...scan.parsed, compiled_truth: '', timeline: '' } as ParsedMarkdown;
   const frontmatterHold = classifyImportHold(parsed);
-  if (frontmatterHold) return { slug: expectedSlug, status: 'skipped', chunks: 0, error: frontmatterHold.message, refusal: frontmatterHold, skip_reason: 'invalid_frontmatter' };
+  if (frontmatterHold) return { slug: expectedSlug, status: 'skipped', chunks: 0, error: frontmatterHold.message, refusal: frontmatterHold, skip_reason: frontmatterHold.code };
+  // #7848: a private request page privacy would not read, or a readers key page access would not read, is held; only an upload session (`content` plus `coordinated`) refuses it at its own guard.
+  // The readers hold also reads the file's own head (a spelling the parse drops, such as one after a leading space, is still a line in it).
+  const privateHold = opts.content && opts.coordinated ? null : noncanonicalPrivateHold('', parsed.frontmatter) ?? noncanonicalReadersHold(await fileHead(file, size), parsed.frontmatter);
+  if (privateHold) return { slug: expectedSlug, status: 'skipped', chunks: 0, error: privateHold.message, refusal: privateHold, skip_reason: privateHold.code };
   let slug = expectedSlug;
   if (!expectedSlug || parsed.slug !== expectedSlug) {
     if (!expectedSlug ? !parsed.slug : slugifyPath(parsed.slug) !== expectedSlug) {
@@ -349,8 +383,10 @@ async function importScanned(engine: BrainEngine, input: { file: FileHandle; bom
   const read = (start: number, end: number) => readChecked(file, bom, prefix, size, digests, drift, start, end);
   parsed.title = sanitizeText(parsed.title);
   delete parsed.frontmatter[QUARANTINE_OVERRIDE_KEY];
-  const writeGate = await ownerSourceGateInput(engine, sourceId, parsed.frontmatter);
-  stripGateOwnedMarkers(parsed, { preserveGateMarkers: true, writeGate });
+  const writer = opts.content?.writer;
+  const writeGate = writer ? await writer.gate(parsed.frontmatter) : await ownerSourceGateInput(engine, sourceId, parsed.frontmatter);
+  stripGateOwnedMarkers(parsed, { preserveGateMarkers: !writer, writeGate });
+  writer?.stamp(parsed.frontmatter);
   const sanity = await loadImportSanityConfig(engine);
   if (writeGateApplies(writeGate.tier, sanity.writeGate ?? DEFAULT_WRITE_GATE_CONFIG)) return hold(slug, size, `the write gate scans the whole body of a ${writeGate.tier} page`);
   const bodyBytes = scan.truthBytes + (scan.timelineBytes ? 1 + scan.timelineBytes : 0);
@@ -361,15 +397,21 @@ async function importScanned(engine: BrainEngine, input: { file: FileHandle; bom
     { slug, sourceId, stripped: false, writeGate, bodyBytes, defaultBytesBlock: input.policy.maxBytes });
   const existing = opts.coordinated ? opts.coordinated.snapshot?.page ?? null : await engine.getPage(slug, { sourceId, includeDeleted: true });
   if (existing?.deleted_at) return hold(slug, size, 'restoring a deleted page rewrites its body through the inline writer');
+  // A page write, unlike a file import, replaces the page: it keeps the labels its text leaves out.
+  if (existing && opts.content) keepLeftOutLabels(parsed, existing.frontmatter, !writer);
   if (existing) stabilizeSafetyAssessments(parsed.frontmatter, existing.frontmatter);
   const sourceRoot = resolve(input.filePath, ...relativePath.split(/[\\/]/).map(() => '..'));
-  const collisionOwner = collidingSlugOwner(existing, slug, sourceRoot, relativePath);
+  const collisionOwner = opts.content ? null : collidingSlugOwner(existing, slug, sourceRoot, relativePath);
   if (collisionOwner) {
     process.stderr.write(`[import] slug collision: ${relativePath} and ${collisionOwner} both map to ${slug} in source ${sourceId}; keeping ${collisionOwner}. Rename one file to import both.\n`);
     return { slug, status: 'skipped', chunks: 0, skip_reason: 'slug_collision' };
   }
   if (parsed.typeExplicit !== true && existing && !opts.coordinated?.moved) parsed.type = existing.type;
   resolveParsedSubtype(parsed, existing);
+  if (parsed.type === 'household' || (existing && !existing.deleted_at && existing.type === 'household') || parsed.frontmatter.household_role !== undefined || existing?.frontmatter?.household_role !== undefined) {
+    return hold(slug, size, 'household write admission reads the stored page and the whole incoming one');
+  }
+  if (parsed.type === 'rule' || (existing && !existing.deleted_at && existing.type === 'rule')) return hold(slug, size, 'standing rule admission reads the stored page and the whole incoming one');
   const typeClass = parsed.typeExplicit === true && opts.activePack ? classifyStoredType(parsed.type, opts.activePack) : null;
   const typeWarning = typeClass?.kind === 'alias_of' ? { kind: 'alias_of' as const, type: parsed.type, canonical: typeClass.canonical, directory: typeClass.directory }
     : typeClass?.kind === 'undeclared' ? { kind: 'undeclared' as const, type: parsed.type } : undefined;
@@ -385,7 +427,7 @@ async function importScanned(engine: BrainEngine, input: { file: FileHandle; bom
   if (opts.coordinated) owner = opts.coordinated.owner;
   else {
     const { principal } = await maintenanceAttribution(engine);
-    owner = { kind: 'import', principalKind: principal.kind, principalId: principal.id, baseRevision: existing?.knowledge_revision ?? null };
+    owner = { kind: opts.content ? 'put' : 'import', principalKind: principal.kind, principalId: principal.id, baseRevision: existing?.knowledge_revision ?? null };
   }
   const live = existing ? await segmentedLivePage(engine, Number(existing.id)) : null;
   let fenced = false;
@@ -418,25 +460,26 @@ async function importScanned(engine: BrainEngine, input: { file: FileHandle; bom
     return opts.coordinated ? opts.coordinated.prepare({ slug, observedRevision: opts.coordinated.snapshot?.revision ?? null, noop: true, result: skipped, frontmatter: parsed.frontmatter,
       validate: async () => {}, apply: async () => {} }) : skipped;
   }
-  const identity = opts.coordinated?.moved ? { kind: 'none' as const }
+  const identity = opts.coordinated?.moved || opts.content ? { kind: 'none' as const }
     : await decideImportIdentity(engine, { sourceId, slug, hash, frontmatterId: null, sourcePath: relativePath, sourceRoot, body: { title: parsed.title, compiled_truth: '', timeline: '' } });
   if (identity.kind === 'shared_hash') process.stderr.write(`[import] WARNING: ${relativePath} shares content_hash with ${identity.dupSlug} in source ${sourceId}. Indexing both.\n`);
   const nowDate = new Date();
   const { loadBrainTimeZone } = await import('../import-file.ts');
-  const filename = basename(relativePath, '.md');
+  const filename = opts.content ? slug.split('/').pop() ?? slug : basename(relativePath, '.md');
   const { date: effectiveDate, source: effectiveDateSource } = computeEffectiveDate({ slug, frontmatter: parsed.frontmatter, filename, timeZone: await loadBrainTimeZone(engine),
     updatedAt: existing?.updated_at ?? nowDate,
     createdAt: fallbackCreatedAt({ existing, fileTimes: { birthtime: input.stat.birthtime, mtime: input.stat.mtime, firstCommit: opts.firstCommitAt }, now: nowDate }) });
   const meta = { type: parsed.type, title: parsed.title, frontmatter: parsed.frontmatter as JsonObject, page_kind: 'markdown' as const,
-    effective_date: effectiveDate, effective_date_source: effectiveDateSource, import_filename: filename, source_path: relativePath,
-    source_kind: null, source_uri: fileOriginUri(existing?.source_uri, sourceRoot, relativePath), ingested_via: null };
+    effective_date: effectiveDate, effective_date_source: effectiveDateSource, import_filename: filename,
+    ...(opts.content ? { source_path: null, source_kind: null, source_uri: null, ingested_via: null, ...opts.content.provenance }
+      : { source_path: relativePath, source_kind: null, source_uri: fileOriginUri(existing?.source_uri, sourceRoot, relativePath), ingested_via: null }),
+    content_author: opts.content_author !== undefined ? opts.content_author : opts.content?.provenance?.ingested_via ?? null };
   const refs = prepared.body.body_flags.has_protected ? [] : [...codeRefs.refs.values()];
   const apply = async (tx: BrainEngine, preimage?: PageSnapshot | null) => {
-    if (existing) await tx.createVersion(slug, preimage ? { sourceId, preimage } : { sourceId });
+    if (existing) await tx.createVersion(slug, preimage ? { sourceId, ...opts.history, preimage } : { sourceId, ...opts.history });
     const result = await applySegmentedBody(tx, { slug, sourceId, pageId: live?.id ?? null, prepared, meta, promotion: live?.storage === 'inline', retireMaxRows: input.policy.flipRetireMaxRows });
     await tx.updatePageContextualRetrievalState(slug, sourceId, mode, corpusGeneration);
-    await tx.executeRaw(`DELETE FROM tags t USING pages p WHERE p.id = t.page_id AND p.source_id = $1 AND p.slug = $2
-      AND t.tag_source = 'frontmatter' AND NOT (t.tag = ANY($3::text[]))`, [sourceId, slug, parsed.tags]);
+    await tx.pruneFrontmatterTags(slug, parsed.tags, { sourceId });
     await addPageTags(tx, result.pageId, parsed.tags, 'frontmatter');
     await writePageAliases(tx, slug, sourceId, { ...parsed, compiled_truth: '', timeline: '' }, opts.activePack, mentionPolicy);
     if (result.complete) await sealSegmentedPage(tx, result.pageId);

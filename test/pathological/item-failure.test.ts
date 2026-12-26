@@ -7,6 +7,7 @@ import { CODES } from '../../src/core/error-registry.ts';
 import { classifyItemFailure, CONTENT_ITEM_CODES, ItemRun, RUN_SCOPED_CODES } from '../../src/core/item-failure.ts';
 import { OperationError } from '../../src/core/ops/contract.ts';
 import { PageSourceMissingError } from '../../src/core/page-state/guards.ts';
+import { ExtractorTruncatedError, ExtractorUnparseableError } from '../../src/core/cycle/propose-takes.ts';
 import { AIConfigError, AITransientError } from '../../src/core/ai/errors.ts';
 import { runScopedErrors } from './harness.ts';
 
@@ -39,6 +40,11 @@ describe('classifyItemFailure', () => {
   test('a missing page source (#6808, PageSourceMissingError) is a content failure of the item; an untyped error with its text is not', () => {
     expect(classifyItemFailure(new PageSourceMissingError('ghost-example'))).toMatchObject({ scope: 'item', class: 'content', code: 'unknown_source' });
     expect(classifyItemFailure(new Error('Page source does not exist: ghost-example'))).toMatchObject({ scope: 'item', class: 'transient', code: 'internal' });
+  });
+
+  test('propose_takes truncated and unparseable extractor errors (#13157) classify as content failures', () => {
+    expect(classifyItemFailure(new ExtractorTruncatedError('output truncated'))).toMatchObject({ scope: 'item', class: 'content', code: 'output_truncated' });
+    expect(classifyItemFailure(new ExtractorUnparseableError('no parseable takes JSON'))).toMatchObject({ scope: 'item', class: 'content', code: 'malformed' });
   });
 
   test('the cause chain is walked', () => {
@@ -121,6 +127,8 @@ describe('ItemRun breaker', () => {
 test('a provider refusal of one request\'s own input is the item\'s content failure; other provider 400s stay transient (A-25)', () => {
   const status = (error: Error, code: number) => Object.assign(error, { status: code });
   expect(classifyItemFailure(status(new AIConfigError('[chat(anthropic:claude-example)] prompt is too long: 250000 tokens > 200000 maximum'), 400)))
+    .toMatchObject({ code: 'request_too_large', scope: 'item', class: 'content' });
+  expect(classifyItemFailure(status(new AIConfigError('[chat(openai:qwen-example)] request (89808 tokens) exceeds the available context size (65536 tokens), try increasing it'), 400)))
     .toMatchObject({ code: 'request_too_large', scope: 'item', class: 'content' });
   expect(classifyItemFailure(status(new AIConfigError('[chat(openai:gpt-example)] Request Entity Too Large'), 413))).toMatchObject({ code: 'request_too_large', class: 'content' });
   const blocked = Object.assign(new Error('Bad Request'), { statusCode: 400, responseBody: JSON.stringify({ error: { code: 'content_policy_violation' } }) });

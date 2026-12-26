@@ -12,12 +12,19 @@ import { gbrainPath as gbrainHomePath, loadConfig, loadConfigFileOnly } from '..
 import { join } from 'path';
 import { loadPreferences } from '../core/preferences.ts';
 import { registerCleanup } from '../core/process-cleanup.ts';
-import { dispatchAutopilotTick } from './autopilot-dispatch.ts';
+import { dispatchAutopilotTick, sleepWatchingHeads } from './autopilot-dispatch.ts';
+import { readTickHealth } from './autopilot-health.ts';
+import type { BrainHealth } from '../core/types.ts';
+import { databaseUrlFingerprint, writeAutopilotHeartbeat, type AutopilotHeartbeatEngine } from '../core/autopilot-heartbeat.ts';
+import { canonicalFilesystemPath } from '../core/persistence/root-registry.ts';
+import { startAutopilotWatch, type AutopilotWatch } from './autopilot-watch.ts';
 import { runNightlyQualityProbeStep, runParserProbeStep } from './autopilot-probes.ts';
 import { resolveChildCliInvocation } from '../core/minions/job-isolation.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
+import { OwnerShutdown } from '../core/abort-signals.ts';
 import {
   attemptAutopilotSelfUpgrade,
+  computeAutopilotIdle,
   autopilotEngineIdentity,
   chatBootWarning,
   classifyReconnectError,
@@ -29,6 +36,7 @@ import {
   resolveGbrainCliPath,
   shouldSpawnAutopilotWorker,
 } from './autopilot.ts';
+import { restartServeAfterSelfUpgrade } from './upgrade-restart.ts';
 
 /**
  * Mutable daemon state shared by the tick loop, the shutdown path and the tick
@@ -63,6 +71,54 @@ export interface AutopilotDaemonState {
   lastFullCycleAt: number;
   /** Log the pause/resume transition once each, not every poll. */
   pausedAnnounced: boolean;
+  /** GBRA-133 2a.4: per source, the checkout HEAD this daemon last dispatched (or decided) a freshness sync for. */
+  freshnessHeads: Map<string, string>;
+}
+
+async function resolveHeartbeatTarget(
+  engine: BrainEngine,
+  cfg: ReturnType<typeof loadConfig>,
+): Promise<{ engine: AutopilotHeartbeatEngine; brain_id: string | null; db_url_sha256: string | null }> {
+  let brainId: string | null = null;
+  try {
+    brainId = await engine.readPersistenceBrainId();
+  } catch { // silent-read-ok: heartbeat stays usable if persistence_brain is unavailable
+  }
+  let activeUrl: string | null;
+  switch (engine.kind) {
+    case 'postgres':
+      activeUrl = (engine as { connectedDatabaseUrl?: string }).connectedDatabaseUrl ?? cfg?.database_url ?? null;
+      break;
+    case 'pglite':
+    case 'rust':
+      activeUrl = null;
+      break;
+    default: {
+      const unreachable: never = engine.kind;
+      void unreachable;
+      activeUrl = null;
+    }
+  }
+  return {
+    engine: engine.kind,
+    brain_id: brainId,
+    db_url_sha256: databaseUrlFingerprint(activeUrl, process.env),
+  };
+}
+
+function canonicalRepoPath(repoPath: string): string {
+  try { return canonicalFilesystemPath(repoPath); } catch { return repoPath; }
+}
+
+/**
+ * The daemon is in a cycle and it moves: at the top of each tick, and while a cycle in this process finishes items, so one
+ * that outlasts the 6 x interval `--status` allows does not read stale.
+ */
+function beatCycle(lockPath: string, repoPath: string, baseInterval: number, target: Awaited<ReturnType<typeof resolveHeartbeatTarget>>): void {
+  // Refresh the lock mtime so another cron-fired autopilot doesn't
+  // declare the instance stale after 10 minutes (Codex C).
+  try { utimesSync(lockPath, new Date(), new Date()); } catch { /* best-effort */ }
+  writeAutopilotHeartbeat({ phase: 'cycle', interval_s: null, base_interval_s: baseInterval, next_tick_at: null, repo_path: canonicalRepoPath(repoPath), ...target });
 }
 
 export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): Promise<void> {
@@ -141,6 +197,7 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
     noWorkerConsecutiveIdle: 0,
     lastFullCycleAt: 0,
     pausedAnnounced: false,
+    freshnessHeads: new Map(),
   };
   let childSupervisor: ChildWorkerSupervisor | null = null;
   const processingState = spawnManagedWorker ? new OwnerProcessingState('autopilot', 'default') : null;
@@ -164,8 +221,13 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
   // a second call is a no-op (disconnect snapshots + nulls the handle), so
   // both paths firing is safe.
   const shutdownAbort = new AbortController();
+  // GBRA-133 PR 2a.4: the daemon is a resident; its notifier syncs this host's sources on commit (sync.on_commit) and
+  // drains wanted markers, between the wall-clock cycles. Stopped before the engine closes.
+  const { startResidentNotifier } = await import('../core/notifier/resident.ts');
+  const notifier = startResidentNotifier(engine, { resident: 'autopilot', log: line => console.log(line) });
   const closeEngine = async () => {
-    shutdownAbort.abort(new Error('autopilot shutdown'));
+    shutdownAbort.abort(new OwnerShutdown('autopilot shutdown'));
+    await notifier?.stop().catch(() => undefined);
     if (state.inflightInlineCycle) {
       // ponytail: 2s cap keeps us inside process-cleanup's 3s deadline; a
       // between-phase abort resolves instantly, a mid-phase one may not.
@@ -228,13 +290,14 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
     1,
     Number(process.env.GBRAIN_AUTOPILOT_MAX_RECONNECT_FAILS) || 30,
   );
+  let heartbeatTarget = await resolveHeartbeatTarget(engine, cfg);
+
+  const beat = () => beatCycle(lockPath, repoPath, baseInterval, heartbeatTarget);
+  const watch = startAutopilotWatch({ onMoved: beat });
 
   while (!state.stopping) {
     const cycleStart = Date.now();
-
-    // Refresh the lock mtime so another cron-fired autopilot doesn't
-    // declare the instance stale after 10 minutes (Codex C).
-    try { utimesSync(lockPath, new Date(), new Date()); } catch { /* best-effort */ }
+    beat();
 
     if (processingState && !processingState.snapshot.processing_ready) {
       await new Promise(r => setTimeout(r, 250));
@@ -309,21 +372,29 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
     if (configurationBlocked()) continue;
     await attemptAutopilotSelfUpgrade(engine, engineType, lockPath, () => !configurationBlocked());
     if (configurationBlocked()) continue;
+    await restartServeAfterSelfUpgrade(() => computeAutopilotIdle(engine, engineType));
+    if (configurationBlocked()) continue;
 
     // --no-worker peer-liveness probe (v0.19.1). Runs every cycle, cheap
     // (single SELECT). See the NO_WORKER_WARN_TICKS comment for caveats.
     if (noWorker && useMinionsDispatch) await probeNoWorkerPeer(engine, state, baseInterval);
 
-    const cycleOk = useMinionsDispatch
+    if (!(await (await import('../core/persistence/automatic-sync-policy.ts')).automaticGitPullDisabled(engine))) {
+      const reconciled = await (await import('./autopilot-git-reconcile.ts')).autopilotReconcile(engine);
+      for (const line of reconciled.lines) (reconciled.ok ? console.log : console.error)(`[autopilot] git-reconcile: ${line}`);
+      if (configurationBlocked()) continue;
+    }
+
+    const tick = useMinionsDispatch
       ? await dispatchAutopilotTick(engine, state, { repoPath, baseInterval, jsonMode })
-      : await runInlineCycle(engine, state, repoPath, shutdownAbort, jsonMode);
+      : { cycleOk: await runInlineCycle(engine, state, repoPath, shutdownAbort, jsonMode, watch) };
 
     if (configurationBlocked()) continue;
-    // 4. Health check + adaptive interval (same for both paths)
-    const interval = await adaptiveInterval(engine, baseInterval, cycleStart, jsonMode);
+    // 4. Adaptive interval; a dispatch tick hands over the health it routed on (#7236), the inline path reads it now.
+    const interval = await adaptiveInterval(engine, baseInterval, cycleStart, jsonMode, tick.health);
 
     if (configurationBlocked()) continue;
-    if (cycleOk) {
+    if (tick.cycleOk) {
       state.consecutiveErrors = 0;
     } else {
       state.consecutiveErrors++;
@@ -338,9 +409,14 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
     await runNightlyQualityProbeStep(engine, cfg);
     await runParserProbeStep(engine, cfg);
 
-    // Wait for next cycle
-    await new Promise(r => setTimeout(r, interval * 1000));
+    // Refresh target identity after reconnect/cycle so DB recreations or transient boot reads converge.
+    heartbeatTarget = await resolveHeartbeatTarget(engine, cfg);
+    // Wait for next cycle; #7003: --status grades staleness from this daemon's own next tick.
+    writeAutopilotHeartbeat({ phase: 'sleep', interval_s: interval, base_interval_s: baseInterval, next_tick_at: new Date(Date.now() + interval * 1000).toISOString(), repo_path: canonicalRepoPath(repoPath), ...heartbeatTarget });
+    if (useMinionsDispatch) await sleepWatchingHeads(engine, state, { sleepMs: interval * 1000, baseInterval, jsonMode }, { notifierActive: () => notifier !== null });
+    else await new Promise(r => setTimeout(r, interval * 1000));
   }
+  watch.dispose();
 }
 
 /** Take the single-instance lock file (#14): exit when a live holder owns it, take over a stale one. Best-effort. */
@@ -598,8 +674,10 @@ async function runInlineCycle(
   repoPath: string,
   shutdownAbort: AbortController,
   jsonMode: boolean,
+  watch: AutopilotWatch,
 ): Promise<boolean> {
   let cycleOk = true;
+  watch.cycleStarted();
     // Inline fallback — delegate to runCycle so lint + backlinks +
     // orphan sweep run too (previously this path only did sync +
     // extract + embed, which didn't match the Minions-dispatch
@@ -636,22 +714,26 @@ async function runInlineCycle(
         const t = report.totals;
         console.log(`[cycle-inline ${report.status}] lint=${t.lint_fixes} backlinks=${t.backlinks_added} synced=${t.pages_synced} extracted=${t.pages_extracted} embedded=${t.pages_embedded} orphans=${t.orphans_found}`);
       }
-    } catch (e) { logError('cycle-inline', e); cycleOk = false; }
+    } catch (e) { logError('cycle-inline', e); cycleOk = false; } finally { watch.cycleDone(); }
   return cycleOk;
 }
 
-/** 4. Health check + adaptive interval (same for both paths); returns the next interval in seconds. */
-async function adaptiveInterval(engine: BrainEngine, baseInterval: number, cycleStart: number, jsonMode: boolean): Promise<number> {
+/**
+ * 4. Adaptive interval; returns the next interval in seconds. Routes on `tickHealth` when the tick already read it
+ * (#7236), else reads it once; an unknown score (degraded read) keeps the base interval.
+ */
+export async function adaptiveInterval(engine: BrainEngine, baseInterval: number, cycleStart: number, jsonMode: boolean, tickHealth?: BrainHealth | null): Promise<number> {
   let interval = baseInterval;
   try {
-    const health = await engine.getHealth();
-    const score = (health as any).brain_score ?? 50;
-    interval = score >= 90 ? baseInterval * 2
+    const health = tickHealth === undefined ? await readTickHealth(engine, jsonMode) : tickHealth;
+    const score = health?.brain_score ?? null;
+    interval = score === null ? baseInterval
+             : score >= 90 ? baseInterval * 2
              : score < 70 ? Math.max(Math.floor(baseInterval / 2), 60)
              : baseInterval;
 
     const elapsed = ((Date.now() - cycleStart) / 1000).toFixed(0);
-    const line = `[cycle] score=${score} elapsed=${elapsed}s next=${interval}s`;
+    const line = `[cycle] score=${score ?? 'unknown'} elapsed=${elapsed}s next=${interval}s`;
     if (jsonMode) {
       process.stderr.write(JSON.stringify({ event: 'cycle', brain_score: score, elapsed_s: Number(elapsed), next_s: interval }) + '\n');
     } else {

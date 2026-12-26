@@ -56,7 +56,7 @@ function projectionFix(backlog: Required<ProjectionBacklog>, opts: { remote?: bo
   }
   if (!backlog.reimport) return {};
   if (!isMultimodalEnabled()) return { blocked: 'GBRAIN_EMBEDDING_MULTIMODAL' };
-  return { fix: { argv: ['gbrain', 'embed', '--stale', '--images', '--max-usd', '<USD>'], preview_argv: IMAGES_PREVIEW, consent: ['paid', 'egress'], actor, ask_user: true,
+  return { fix: { argv: ['gbrain', 'embed', '--stale', '--images', '--max-usd', '<USD>'], preview_argv: IMAGES_PREVIEW, consent: ['paid'], actor, ask_user: true,
     requires_exclusive: false, inputs: [{ name: 'USD', how: 'a dollar cap the user approves after reading the dry run' }],
     user_message: `${backlog.reimport} image page(s) can be sealed only by a fresh import (OCR and one multimodal embedding per image, paid)${backlog.ocr_required
       ? `; ${backlog.ocr_required} of them need OCR enabled (GBRAIN_EMBEDDING_IMAGE_OCR=true) and a successful fresh OCR pass` : ''}. The dry run counts them; may I run the paid sweep with a cap you choose?`,
@@ -101,7 +101,8 @@ export async function checkProjectionReadiness(engine: BrainEngine, scope: PageR
   const heldText = held.length ? `${held.length} page(s) holding a private key failed their credential-safe re-chunk and stay withheld from search${opts.remote ? '' : ` (${held.slice(0, 3)
     .map(hold => `${hold.source_id}:${hold.slug} ${hold.code}`).join(', ')}${held.length > 3 ? ', ...' : ''})`}; retry them with ${[...new Set(held.map(hold => `\`${hold.fix.argv!.join(' ')}\``))].join(', ')}.` : '';
   const text = backlog.pending || (work === 0 && readiness.status === 'projection_pending')
-    ? `Visible pages have missing or stale text projections${backlog.pending ? ` (${backlog.pending} queued Markdown/code page(s)${backlog.failed ? `, ${backlog.failed} last failed` : ''})` : ''}; search and code results may be incomplete. ${opts.resident
+    ? `Visible pages have missing or stale text projections${backlog.pending ? ` (${backlog.pending} queued Markdown/code page(s)${backlog.failed ? `, ${backlog.failed} last failed` : ''})` : ''}; ${readiness.status === 'projection_pending'
+      ? 'search and code results may be incomplete.' : 'search keeps answering from the index these pages had before the upgrade until each is rebuilt.'} ${opts.resident
       ? 'The resident gbrain process that holds this PGLite brain is rebuilding queued Markdown and code projections (up to 100 pages per pass, fewer while writes wait). On the brain host, `gbrain doctor --only text_projection_readiness --json` shows the counts and how to drain faster.'
       : 'Run `gbrain projections drain` to rebuild queued Markdown and code projections now; it is safe while `gbrain serve` runs on Postgres.'}${segmentedNote} ${CODE_REPAIR}`
     : '';
@@ -159,10 +160,14 @@ export function residentProjectionReadiness(pid: number | undefined, status: Per
   };
 }
 
+function residentApplies(ctx: DoctorContext): boolean {
+  return !ctx.engine && !ctx.fastMode;
+}
+
 async function runProjectionResident(ctx: DoctorContext): Promise<Check[]> {
   const checks: Check[] = [];
-  if (ctx.engine || ctx.fastMode) return checks;
-  const { loadConfig } = await import('../../../core/config.ts');
+  if (!residentApplies(ctx)) return checks;
+  const { tryLoadConfig } = await import('../../../cli/safe-config.ts');
   const { getCliOptions } = await import('../../../core/cli-options.ts');
   const { resolveBrainId } = await import('../../../core/brain-resolver.ts');
   const { loadMounts } = await import('../../../core/brain-registry.ts');
@@ -174,10 +179,11 @@ async function runProjectionResident(ctx: DoctorContext): Promise<Check[]> {
   let brainId: string;
   try {
     brainId = resolveBrainId(getCliOptions().brain, process.cwd());
-    config = persistenceConfigForBrain(loadConfig(), brainId, brainId === 'host' ? [] : loadMounts());
+    config = persistenceConfigForBrain(tryLoadConfig(), brainId, brainId === 'host' ? [] : loadMounts());
   } catch { return checks; }
-  if (config?.engine !== 'pglite' || !config.database_path || config.database_url) return checks;
-  const holder = inspectLockHolder(config.database_path);
+  const { inspectPgliteDatabasePath } = await import('../../../core/pglite-path-inspect.ts');
+  if (config?.engine !== 'pglite' || typeof config.database_path !== 'string' || config.database_url || inspectPgliteDatabasePath(config.database_path) !== null) return checks;
+  const holder = inspectLockHolder(config.database_path.trim());
   if (!holder.held) return checks;
   const socketPath = persistenceSocketPathForConfig(config);
   let status: PersistenceProjectionStatus | null = null;
@@ -197,5 +203,6 @@ async function runProjectionResident(ctx: DoctorContext): Promise<Check[]> {
 export const projectionResidentEntry: DoctorEntry = {
   name: 'text_projection_readiness',
   emits: ['text_projection_readiness'],
+  appliesTo: residentApplies,
   run: runProjectionResident,
 };

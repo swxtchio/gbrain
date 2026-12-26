@@ -33,7 +33,6 @@ import { importFromContent } from '../../src/core/import-file.ts';
 import { runExtractFacts } from '../../src/core/cycle/extract-facts.ts';
 import { runMaintenanceSweep } from '../../src/core/sweep.ts';
 import { factsFenceView, FACTS_FENCE_BEGIN, FACTS_FENCE_END } from '../../src/core/facts-fence.ts';
-import { readFactsReconcilePage, sameFactsReconcileBody } from '../../src/core/facts/reconcile-pages.ts';
 import { segmentedBodyMatchesFile, segmentedFactsFenceView } from '../../src/core/page-body/segment-facts.ts';
 import { materializedPage } from '../../src/core/persistence/segmented-apply.ts';
 import { parseMarkdown } from '../../src/core/markdown.ts';
@@ -182,19 +181,18 @@ describe('fence reconcile of a segmented page (full-pass mode)', () => {
       expect(await importFromContent(engine, slug, page(VARIANTS.body!), { sourceId, noEmbed: true }))
         .toMatchObject({ status: 'imported' });
 
-      const planned = await readFactsReconcilePage(engine, sourceId, slug);
+      const planned = await engine.getPage(slug, { sourceId });
       expect(planned).toMatchObject({ slug, source_id: sourceId, body_storage: 'segmented' });
-      const sameBody = await readFactsReconcilePage(engine, sourceId, slug);
+      const sameBody = await engine.getPage(slug, { sourceId });
       expect(sameBody).not.toBeNull();
-      expect(sameFactsReconcileBody(sameBody!, planned!)).toBe(true);
+      expect(sameBody!.content_hash).toBe(planned!.content_hash);
 
       const replacement = page(VARIANTS.body!.replace('Works at Beta Example', 'Works at Zeta Example'));
       expect(await importFromContent(engine, slug, replacement, { sourceId, noEmbed: true }))
         .toMatchObject({ status: 'imported' });
-      const current = await readFactsReconcilePage(engine, sourceId, slug);
+      const current = await engine.getPage(slug, { sourceId });
       expect(current).toMatchObject({ body_storage: 'segmented', body_bytes: planned!.body_bytes });
       expect(current!.content_hash).not.toBe(planned!.content_hash);
-      expect(sameFactsReconcileBody(current!, planned!)).toBe(false);
     }
   }, 300_000);
 

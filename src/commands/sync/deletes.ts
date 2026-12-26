@@ -3,10 +3,13 @@
  * un-syncable-modified sweep that runs before the checkpoint opens, and the
  * batched removed-file drain. Both SOFT-delete (#4587).
  */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { softDeleteSyncPages } from '../../core/company-brain/profile.ts';
 import { serr, slog } from '../../core/console-prefix.ts';
 import { DELETE_BATCH_SIZE } from '../../core/engine-constants.ts';
 import type { BrainEngine } from '../../core/engine.ts';
+import { broughtBackAfterDelete } from '../../core/persistence/detached-pages.ts';
 import { resumeFilter } from '../../core/op-checkpoint.ts';
 import {
   resolveRemovedPathSlug,
@@ -17,6 +20,7 @@ import { unsyncableReason, isPoisonedPath, DEFAULT_SOURCE_ID } from '../../core/
 import type { SyncResult } from '../sync.ts';
 import { partial, markCompleted, maybeYield } from './sync-run.ts';
 import type { SyncPlan, SyncRun, SyncProgress } from './sync-run.ts';
+import { noteCommittedProgress } from '../../core/forward-progress.ts';
 
 export async function sweepUnsyncableModified(
   engine: BrainEngine,
@@ -46,7 +50,10 @@ export async function sweepUnsyncableModified(
   // delete the page. That's the same pre-fix behavior — removing the
   // page requires `gbrain pages purge-deleted` or a direct MCP delete.
   // Filed as v0.42+ follow-up for a `gbrain pages remove <slug>` surface.
-  const unsyncableModified = manifest.modified.filter(p => inScope(p) && !isSelectedForRun(p, syncOpts));
+  // #10649: a one-off --strategy narrows what this run imports; a page the source's stored strategy still selects is
+  // not stale, so it keeps its row.
+  const persisted = opts.persistedStrategy !== undefined ? { ...syncOpts, strategy: opts.persistedStrategy } : null;
+  const unsyncableModified = manifest.modified.filter(p => inScope(p) && !isSelectedForRun(p, syncOpts) && !(persisted && isSelectedForRun(p, persisted)));
   // v0.18.0+ multi-source: scope getPage + deletePage to opts.sourceId so
   // unsyncable cleanup in source A doesn't accidentally sweep same-slug
   // pages in sources B/C/D.
@@ -98,7 +105,7 @@ export async function sweepUnsyncableModified(
 /** The removed-file drain. Returns a partial result when the run aborts mid-drain. */
 export async function runDeletesPhase(
   run: SyncRun,
-  plan: Pick<SyncPlan, 'opts' | 'filtered' | 'lastCommit' | 'pin'>,
+  plan: Pick<SyncPlan, 'opts' | 'filtered' | 'lastCommit' | 'pin' | 'syncImportRoot'>,
   progress: SyncProgress,
 ): Promise<SyncResult | undefined> {
   const { engine, completed, pagesAffected, deletedSlugs, failedFiles } = run;
@@ -153,7 +160,7 @@ export async function runDeletesPhase(
   // v0.42.x (#1794): resume-filter the delete set so a resumed run skips paths
   // already drained in a prior run (deletes are idempotent, but skipping avoids
   // re-resolving + re-deleting tens of thousands of already-gone pages).
-  const deletesToDo = resumeFilter(filtered.deleted, [...completed]);
+  const deletesToDo = [...resumeFilter(filtered.deleted, [...completed])];
   if (deletesToDo.length > 0) {
     progress.start('sync.deletes', deletesToDo.length);
     if (opts.sourceId) {
@@ -174,7 +181,16 @@ export async function runDeletesPhase(
           // Deliberately handled — checkpoint so a resume doesn't re-refuse.
           await markCompleted(run, r.path);
         }
-        const deletable = batch.filter(p => resolution.slugs.has(p));
+        // #13816: a page brought back after its delete has a file again that the commit doesn't hold yet; it stays.
+        const onDisk = batch.filter(p => resolution.slugs.has(p) && existsSync(join(plan.syncImportRoot, p)));
+        const back = await broughtBackAfterDelete(engine, sid, onDisk.map(p => resolution.slugs.get(p)!));
+        const kept = new Set(onDisk.filter(p => back.has(resolution.slugs.get(p)!)));
+        for (const p of kept) {
+          serr(`  Kept ${resolution.slugs.get(p)}: it was brought back after ${p} was deleted. Commit the file so the next sync reads it from Git.`);
+          await markCompleted(run, p);
+          filtered.deleted.splice(filtered.deleted.indexOf(p), 1);
+        }
+        const deletable = batch.filter(p => resolution.slugs.has(p) && !kept.has(p));
         const slugs = deletable.map(p => resolution.slugs.get(p) as string);
 
         // Phase B: batch soft-delete (1 round-trip per batch). #4587: the
@@ -189,6 +205,7 @@ export async function runDeletesPhase(
           // lookups.
           pagesAffected.push(...deleted);
           for (const s of deleted) deletedSlugs.add(s);
+          if (deleted.length) noteCommittedProgress();
           // v0.42.x (#1794): the whole batch is handled (soft-deleted,
           // already gone, or refused above); checkpoint every path so a
           // resume skips it.
@@ -203,6 +220,7 @@ export async function runDeletesPhase(
           for (let j = 0; j < slugs.length; j++) {
             try {
               await softDeleteSyncPages(engine, [slugs[j]], deleteScopedOpts);
+              noteCommittedProgress();
               pagesAffected.push(slugs[j]);
               deletedSlugs.add(slugs[j]);
               await markCompleted(run, deletable[j]);
@@ -240,6 +258,7 @@ export async function runDeletesPhase(
           // optional-opts deletePage call applied on this legacy lane
           // (opts.sourceId is undefined here by construction).
           await softDeleteSyncPages(engine, [slug], { sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID });
+          noteCommittedProgress();
           pagesAffected.push(slug);
           deletedSlugs.add(slug);
           await markCompleted(run, path);

@@ -10,8 +10,8 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { installFixtureChunks } from './helpers/page-projection.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
-import type { SqlExecutor } from '../src/core/engine-sql/executor.ts';
-import { renderFragment } from '../src/core/engine-sql/fragment.ts';
+import type { QueryOpts, SqlExecutor } from '../src/core/engine-sql/executor.ts';
+import { type SqlFragment, renderFragment } from '../src/core/engine-sql/fragment.ts';
 import { importCodeFile } from '../src/core/import-file.ts';
 import { resolveSymbolEdgesIncremental } from '../src/core/chunkers/symbol-resolver.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
@@ -24,7 +24,7 @@ function observeEngineSql(engine: BrainEngine): { statements: Array<{ text: stri
   const statements: Array<{ text: string; params: unknown[] }> = [];
   const observed: SqlExecutor = {
     ...executor,
-    run: async <R>(fragment, opts) => {
+    run: async <R>(fragment: SqlFragment, opts?: QueryOpts) => {
       const rendered = renderFragment(fragment);
       statements.push({ text: rendered.text, params: [...rendered.params] });
       return executor.run<R>(fragment, opts);
@@ -162,6 +162,26 @@ describe('Layer 5 (A1) — code-edges engine methods', () => {
     expect(outgoing.length).toBeGreaterThanOrEqual(1);
     const incoming = await engine.getEdgesByChunk(chunkB, { direction: 'in' });
     expect(incoming.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test('getEdgesByChunk both: the edge-type filter covers every arm and each table keeps its own limit (Postgres parity)', async () => {
+    await engine.addCodeEdges([{
+      from_chunk_id: chunkA,
+      to_chunk_id: chunkB,
+      from_symbol_qualified: 'run',
+      to_symbol_qualified: 'helper',
+      edge_type: 'imports',
+    }]);
+    const typed = await engine.getEdgesByChunk(chunkA, { direction: 'both', edgeType: 'imports' });
+    expect(typed.length).toBe(1);
+    expect(typed.every(e => e.edge_type === 'imports')).toBe(true);
+
+    const capped = await engine.getEdgesByChunk(chunkA, { direction: 'both', limit: 1 });
+    expect(capped.filter(e => e.resolved && e.to_chunk_id === chunkB).length).toBe(1);
+    expect(capped.filter(e => e.to_chunk_id === null).length).toBe(1);
+
+    const quoted = await engine.getEdgesByChunk(chunkA, { direction: 'both', edgeType: "calls' OR '1'='1" });
+    expect(quoted).toEqual([]);
   });
 
   test('deleteCodeEdgesForChunks removes rows in both directions', async () => {

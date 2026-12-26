@@ -10,6 +10,27 @@ export type GoogleService = 'gmail' | 'calendar' | 'contacts';
 
 export const ALL_GOOGLE_SERVICES: readonly GoogleService[] = ['gmail', 'calendar', 'contacts'];
 
+/** The Google Cloud API behind each service: the name the console enables and its title. */
+export const GOOGLE_SERVICE_API: Record<GoogleService, { api: string; title: string }> = {
+  gmail: { api: 'gmail.googleapis.com', title: 'Gmail API' },
+  calendar: { api: 'calendar-json.googleapis.com', title: 'Google Calendar API' },
+  contacts: { api: 'people.googleapis.com', title: 'People API' },
+};
+
+/**
+ * #7073: a service the credential cannot reach because its API is disabled
+ * for the OAuth client's project (`api_not_enabled`, with the project and the
+ * enable link Google returned) or its scope was not granted (`scope_missing`).
+ */
+export interface GoogleApiProblem {
+  service: GoogleService;
+  code: 'api_not_enabled' | 'scope_missing';
+  api: string;
+  api_title: string;
+  project: string | null;
+  enable_url: string | null;
+}
+
 /** The account's primary calendar — the Calendar API's own alias, and the default a google source sweeps. */
 /** Where a Google source renders its contact pages unless `g_contacts_dir` says otherwise. */
 export const DEFAULT_CONTACTS_DIR = 'people';
@@ -58,10 +79,22 @@ export interface GoogleSourceConfig {
    *                gcloud, a credential gateway's mint command).
    *  - 'env'     — read a live token from the env var named `tokenEnv`
    *                (refreshed by something outside gbrain).
+   *  - 'gbrainio' — read mail through a gbrain.io terminal by running
+   *                `gbrainioCommand` (gbrainio-gmail.ts); Gmail only, by date
+   *                window, with no Google token held by gbrain.
    */
-  access: 'vault' | 'command' | 'env';
+  access: 'vault' | 'command' | 'env' | 'gbrainio';
   tokenCommand?: string;
   tokenEnv?: string;
+  /** The gbrainio command line for `access: 'gbrainio'` (`g_gbrainio_command`, default `gbrainio`). */
+  gbrainioCommand?: string;
+  /**
+   * One address or @domain per line (`g_private_senders_file`): threads with
+   * one of them become owner-only pages no model reads (ingest-tiers.ts).
+   */
+  privateSendersFile?: string;
+  /** Sort threads into full / record / none tiers (`g_ingest_tiers`; on by default for gbrainio sources). */
+  ingestTiers?: boolean;
 }
 
 /** Cursor state persisted at <dir>/.google-source.json. */
@@ -99,6 +132,21 @@ export interface GoogleSourceState {
   /** Bookmark for the history-expired fallback: newest internalDate imported. */
   gmail_newest_ms: number | null;
   /**
+   * Window mode (a reader with no change feed, such as gbrain.io): each thread
+   * landed in the last three days and the newest message id it had, so a
+   * re-listed window skips threads that did not change.
+   */
+  gmail_window_seen?: Record<string, { v: string; ms: number }>;
+  /**
+   * #10630: per floor walk (backfill or gap), the threads it landed below its floor, each with the newest listed message
+   * id it landed at and that message's time. A walk listed again at that version counts the thread as settled without
+   * fetching it, so a second holding more threads than one sweep reaches still passes. Threads the floor passes are
+   * dropped, at most 5,000 are kept, and the walk's entry is removed once it is done.
+   */
+  gmail_floor_settled?: Partial<Record<'gmail_backfill_floor_ms' | 'gmail_gap_floor_ms', Record<string, { v: string; ms: number }>>>;
+  /** Short hashes of the private-senders entries the pages were last tiered against. */
+  private_senders_hashes?: string[];
+  /**
    * Pre-wave-4 poison-thread ledger (consecutive failures per thread id). Read
    * once and carried into `item_holds`; never written again.
    */
@@ -130,6 +178,12 @@ export interface GoogleSourceState {
    * list. `gbrain doctor` and `gbrain google status --no-probe` read it.
    */
   calendar_unreadable?: CalendarUnreadable | null;
+  /**
+   * #7073: services the last sweep could not reach (API disabled, scope not
+   * granted). A service leaves it when its sweep reaches the API again.
+   * `gbrain doctor` (google_api_access) reads it with no network call.
+   */
+  api_access?: { problems: GoogleApiProblem[]; at: string } | null;
   calendar_sync_token: string | null;
   /**
    * Calendar id `calendar_sync_token` was minted for. A token is only valid
@@ -156,6 +210,13 @@ export interface GoogleSourceState {
    * fully. Absent on state saved before the mask grew (legacy = the old mask).
    */
   contacts_person_fields?: string | null;
+  /**
+   * #8906: the full contacts re-list in progress: the `pageToken` of its next
+   * page and the `personFields` mask it was started under, checkpointed after
+   * each page lands so a run stopped by its deadline or page budget resumes
+   * there. Cleared when the list completes; one under another mask is ignored.
+   */
+  contacts_relist?: { page_token: string; person_fields: string; blocked?: boolean } | null;
   /**
    * #6324: contact-group directory cache (resource name → display name) from
    * the last successful `contactGroups` read; the fallback when the directory
@@ -266,6 +327,10 @@ export interface GmailMessageMeta {
   calendarMethod?: string | null;
   /** Extracted, HTML-stripped, quote-trimmed, capped body text. */
   bodyText: string;
+  /** True when the message body was truncated to the render cap during ingestion. */
+  bodyTruncated?: boolean;
+  /** True when the connector omitted this message's body (e.g. conversation cut to fit). */
+  omitted?: boolean;
   attachmentInspection?: GmailAttachmentInspection;
 }
 
@@ -307,6 +372,10 @@ export interface GmailThreadData {
   account: string;
   /** Chronological (oldest first). */
   messages: GmailMessageMeta[];
+  /** Number of unsent DRAFT / TRASH / SPAM messages stripped by the reader, when > 0. */
+  excludedMessageCount?: number;
+  /** Earliest non-draft message date + subject so page slugs stay stable if earlier messages are trashed/spammed. */
+  pathAnchor?: { internalDateMs: number; subject: string };
 }
 
 export interface CalendarEventData {
@@ -326,6 +395,8 @@ export interface CalendarEventData {
   htmlLink: string | null;
   status: string;
   account: string;
+  /** Google marks the event `private` or `confidential`: its page is `visibility: private`. */
+  private?: boolean;
 }
 
 export interface ContactData {
@@ -373,4 +444,44 @@ export function splitAddressList(raw: string): string[] {
     .split(',')
     .map((part) => bareAddress(part))
     .filter((a) => a.includes('@'));
+}
+
+/** Whether a Gmail message's labels mark an unsent draft (DRAFT without SENT). */
+export function isUnsentGmailDraft(labelIds: Iterable<string>): boolean {
+  let hasDraft = false;
+  for (const label of labelIds) {
+    if (label === 'SENT') return false;
+    if (label === 'DRAFT') hasDraft = true;
+  }
+  return hasDraft;
+}
+
+/**
+ * Whether a Gmail message must be excluded from thread ingestion, rendering,
+ * and open-loop detection: any TRASH or SPAM message, or any unsent DRAFT
+ * (DRAFT without SENT).
+ */
+export function isExcludedGmailMessage(labelIds: Iterable<string>): boolean {
+  let hasDraft = false;
+  let hasSent = false;
+  for (const label of labelIds) {
+    if (label === 'TRASH' || label === 'SPAM') return true;
+    if (label === 'DRAFT') hasDraft = true;
+    else if (label === 'SENT') hasSent = true;
+  }
+  return hasDraft && !hasSent;
+}
+
+/**
+ * Whether a stored email page's merged frontmatter `labels` array carries any
+ * excluded Gmail label (`DRAFT`, `TRASH`, or `SPAM`). Unlike per-message
+ * labels, a page's `labels` is the union across all messages, so a pre-fix
+ * mixed thread with both a SENT message and an unsent DRAFT carries both
+ * labels and must still be treated as excluded/stale until re-rendered.
+ */
+export function hasExcludedGmailPageLabel(labelIds: Iterable<string>): boolean {
+  for (const label of labelIds) {
+    if (label === 'DRAFT' || label === 'TRASH' || label === 'SPAM') return true;
+  }
+  return false;
 }

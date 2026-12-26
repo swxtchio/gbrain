@@ -11,7 +11,8 @@
 import type { BrainEngine } from '../../core/engine.ts';
 import { setCliExitVerdict } from '../../core/cli-force-exit.ts';
 import { connectorProviders, getConnectorProvider } from '../../core/connectors/registry.ts';
-import { credentialMode, resolveCredential } from '../../core/connectors/credentials.ts';
+import { credentialMode, resolveApiToken, resolveCredential } from '../../core/connectors/credentials.ts';
+import { isTokenProviderName } from '../../core/connectors/types.ts';
 import {
   authErrorAtKey,
   autoSyncKey,
@@ -19,11 +20,19 @@ import {
   readConnectorState,
   sourceIdKey,
 } from '../../core/connectors/config-keys.ts';
-import { fullSyncArgv, readFailedLedger } from '../../core/connectors/failed-ledger.ts';
+import { fullSyncArgv, readFailedLedger, toolResultsNote } from '../../core/connectors/failed-ledger.ts';
 
 export async function runConnectorStatus(engine: BrainEngine, args: string[]): Promise<void> {
   const json = args.includes('--json');
   const only = args.find((a) => !a.startsWith('-'));
+  if (only && isTokenProviderName(only)) {
+    const key = resolveApiToken(only);
+    const row = { provider: only, credential_present: !!key, credential_source: key?.source ?? null, credential_file_mode: credentialMode(only) };
+    if (json) console.log(JSON.stringify({ providers: [row] }, null, 2));
+    else console.log(key ? `${only}  credential: ${key.source}` : `${only}  no credential (gbrain connectors auth ${only} --token -)`);
+    if (!key) setCliExitVerdict(1);
+    return;
+  }
   const providers = only
     ? [getConnectorProvider(only)].filter(Boolean)
     : [...connectorProviders];
@@ -38,7 +47,8 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
   for (const prov of providers) {
     if (!prov) continue;
     const resolved = resolveCredential(prov.name);
-    const unresolved = Object.entries(await readFailedLedger(engine, prov.name, sourceId)).map(([id, e]) => ({
+    const ledger = await readFailedLedger(engine, prov.name, sourceId);
+    const unresolved = Object.entries(ledger).map(([id, e]) => ({
       id,
       attempts: e.attempts,
       updated_at: e.updatedAt,
@@ -60,6 +70,7 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
       auth_error_at: (await engine.getConfig(authErrorAtKey(prov.name))) || null,
       watermark_iso: await readConnectorState(engine, prov.name, sourceId, 'watermark_iso'),
       unresolved,
+      tool_results_note: toolResultsNote(Object.values(ledger)),
     });
   }
 
@@ -79,6 +90,7 @@ export async function runConnectorStatus(engine: BrainEngine, args: string[]): P
     const needsFull = r.unresolved.filter((u) => u.needs_full_sync).length;
     console.log(
       `  ⚠ archive incomplete: ${r.unresolved.length} conversation(s) not archived yet; sync retries them automatically` +
+        (r.tool_results_note ? `; ${r.tool_results_note}` : '') +
         (needsFull ? `; ${needsFull} need one full re-sync (re-downloads the whole history; ask first): ${fullSyncArgv(r.provider, r.source_id).join(' ')}` : ''),
     );
   }

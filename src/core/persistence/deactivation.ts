@@ -26,26 +26,31 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DATABASE_ONLY_SOURCES_KEY } from './unbound-source.ts';
+import { CLAIM_ORIGINS_KEY } from './claim-origins.ts';
+import { NOT_PAGE_EMBEDDING_LEASE } from '../page-embedding-lease.ts';
 import { existsSync, lstatSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
-import { configDir } from '../config.ts';
+import { isReadOnlyEngine } from '../read-only-state.ts';
+import { configDir, type GBrainConfig } from '../config.ts';
 import { opError, OperationError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
 import { acquireWorktree, getWorktreeBinding, readPersistenceBrain, type PersistenceBrainRow } from './ownership.ts';
-import { existingLocalHostId } from './identity.ts';
+import { existingHostIdFor } from './identity.ts';
 import type { NativeLockHandle } from './native-lock.ts';
 import { assertWriterAdminState } from './admin-intent.ts';
 import { assertWriterAdminUnlocked, readWriterAdminLock, WRITER_ADMIN_LOCKED_DOCS } from './admin-lock.ts';
 import { managedFilesystemDatastorePath, refreshManagedFilesystemRoots } from './filesystem-guard.ts';
 import { recordTopologyChange } from './topology-receipts.ts';
 import { lockTopologyPrincipal, topologyPrincipal } from './topology-locks.ts';
-import { canonicalFilesystemPath } from './root-registry.ts';
+import { canonicalFilesystemPath, recordRelocatedRootProvenance } from './root-registry.ts';
 import { carryHoldsToClassicState, holdCarryBlocked, planHoldCarry, type HoldCarry } from '../connectors/item-holds-store.ts';
 import { assertPhysicalRoot, assertPhysicalRootReservation, PHYSICAL_ROOT_MARKER, physicalRootReservationPath } from './physical-root-record.ts';
 import { preActivationClaims, releasePreActivationClaims, type PreActivationClaim } from './pre-activation-release.ts';
+import { disposePersistenceConsumer, persistenceConsumerConfig, startPersistenceConsumer } from './service.ts';
 import { PARK_AFTER_FAILURES } from './effect-model.ts';
 import { EMBEDDING_ZERO_NORM } from '../ai/embedding-guard.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
 
 export const DEACTIVATE_DOCS = 'docs/architecture/topologies.md#deactivate-runbook';
 
@@ -106,17 +111,21 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
     exit: 'gbrain sources writer unlock' });
   const requests = await engine.executeRaw<{ request_id: string; source_id: string; slug: string; operation: string; state: string; recovering: boolean }>(
     `SELECT request_id::text AS request_id, source_id, slug, operation, state, recovery IS NOT NULL AS recovering FROM persistence_requests
-     WHERE state IN ('queued','running','recovering') OR recovery IS NOT NULL ORDER BY sequence LIMIT 50`);
+     WHERE state IN ('queued','deferred','running','recovering') OR recovery IS NOT NULL ORDER BY sequence LIMIT 50`);
   for (const r of requests) {
     blockers.push({ kind: 'request', id: r.request_id, source_id: r.source_id, detail: `${r.operation} ${r.state}${r.recovering ? ', recovering' : ''} (${r.source_id}:${r.slug})`,
       exit: r.state === 'queued' && !r.recovering ? `gbrain cancel-write-request ${r.request_id} (MCP: cancel_write_request), or wait for the owner to publish it`
         : r.state === 'running' && !r.recovering ? 'wait for the owner to finish publishing it, then rerun deactivate'
           : `gbrain sync --source ${r.source_id} --no-pull` });
   }
-  const topology = await engine.executeRaw<{ id: string; operation: string; source_id: string }>(
-    "SELECT id::text AS id, operation, source_id FROM persistence_topology_changes WHERE state='recovering' OR recovery IS NOT NULL ORDER BY created_at LIMIT 20");
-  for (const t of topology) blockers.push({ kind: 'topology_recovery', id: t.id, source_id: t.source_id, detail: `${t.operation} for ${t.source_id} is recovering`,
-    exit: `gbrain sources writer status ${t.source_id} --json, then let the owner finish recovery` });
+  const topology = await engine.executeRaw<{ id: string; operation: string; source_id: string; request_id: string; admission: boolean; automatic: boolean }>(
+    "SELECT id::text AS id, operation, source_id, request_id::text AS request_id, (state='recovering' AND recovery IS NULL) AS admission, COALESCE(outcome->>'expired_only','false')='true' AS automatic FROM persistence_topology_changes WHERE state='recovering' OR recovery IS NOT NULL ORDER BY created_at LIMIT 20");
+  for (const t of topology) blockers.push({ kind: 'topology_recovery', id: t.id, source_id: t.source_id,
+    detail: !t.admission ? `${t.operation} for ${t.source_id} is recovering`
+      : `${t.automatic ? 'automatic expired-archive purge' : t.operation} of ${t.source_id} (request ${t.request_id}) stopped before it finished`,
+    exit: t.admission && t.automatic ? `the next automatic expired-archive purge finishes it, or gbrain sources purge with no source id finishes it now (gbrain sources writer status --source ${t.source_id} --json lists the request), then rerun deactivate`
+      : t.admission ? `ask the user whether to finish it, because finishing deletes the rest of ${t.source_id}'s pages: to finish, rerun the same gbrain sources ${t.operation} command with all its original flags and --request-id ${t.request_id} (an automatic expired-archive purge finishes on its next run); to keep what is left, any other lifecycle change to the source (gbrain sources restore of an archived source, or archive then restore) abandons the request; then rerun deactivate`
+      : `gbrain sources writer status ${t.source_id} --json, then let the owner finish recovery` });
   // GBRA-130 A-15: only work that can still change blocks, as activation checks; terminal failures are failedEffectHistory's.
   const effects = await engine.executeRaw<EffectRow>(`${EFFECT_ROWS} WHERE e.state IN ('queued','running') OR e.recovery IS NOT NULL ORDER BY e.id LIMIT 50`);
   for (const e of effects) {
@@ -129,7 +138,7 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
   }
   // Managed connector holds live in the managed checkpoint, which classic mode does not read. Deactivation copies
   // them into each source's classic state file; only a source whose holds have nowhere to go blocks it.
-  for (const carry of await planHoldCarry(engine, existingLocalHostId())) {
+  for (const carry of await planHoldCarry(engine, existingHostIdFor(engine))) {
     if (!holdCarryBlocked(carry)) continue;
     const resolve = `gbrain sources status ${carry.source_id} names each item's error; fix its cause, then gbrain sources retry-held ${carry.source_id} and gbrain sync --source ${carry.source_id} (a successful re-attempt clears the hold)`;
     blockers.push({ kind: 'connector_holds', id: carry.source_id, source_id: carry.source_id,
@@ -143,7 +152,7 @@ export async function deactivationBlockers(engine: BrainEngine): Promise<Deactiv
         : carry.state_file ? `move ${carry.state_file} aside, then rerun deactivate; or ${resolve}` : resolve });
   }
   const leases = await engine.executeRaw<{ id: string; holder_host: string; holder_pid: number }>(
-    'SELECT id, holder_host, holder_pid FROM gbrain_cycle_locks WHERE ttl_expires_at > now() ORDER BY id');
+    `SELECT id, holder_host, holder_pid FROM gbrain_cycle_locks WHERE ttl_expires_at > now() AND ${NOT_PAGE_EMBEDDING_LEASE} ORDER BY id`);
   for (const l of leases) blockers.push({ kind: 'lease', id: l.id, detail: `held by host ${l.holder_host}, pid ${l.holder_pid}`,
     exit: 'wait for that connector sync or maintenance run to finish (gbrain doctor shows live locks), then rerun deactivate' });
   return blockers;
@@ -162,7 +171,7 @@ const EFFECT_ROWS = `SELECT e.id::text AS effect_id, e.kind, e.state, COALESCE(e
  * the same vector) or an effect whose source was archived, replaced or removed.
  */
 export async function failedEffectHistory(engine: BrainEngine): Promise<FailedEffectEntry[]> {
-  const rows = await engine.executeRaw<EffectRow>(`${EFFECT_ROWS} WHERE e.state='failed' AND e.recovery IS NULL ORDER BY e.id LIMIT 50`);
+  const rows = await engine.executeRaw<EffectRow>(`${EFFECT_ROWS} WHERE e.state='failed' AND e.recovery IS NULL AND NOT (e.data ? 'settled') ORDER BY e.id LIMIT 50`);
   return rows.map(e => {
     const retry = `gbrain sources writer retry-effects ${e.source_id} --request-id ${e.request_id} --dry-run`;
     const [exit, why] = !e.source_live ? [null, 'its source was archived, replaced or removed, so nothing can run it']
@@ -182,7 +191,7 @@ export async function failedEffectHistory(engine: BrainEngine): Promise<FailedEf
  * Each preview therefore lists what its own real run would refuse on.
  */
 export async function physicalRootBlockers(engine: BrainEngine, mode: 'managed' | 'classic'): Promise<DeactivationBlocker[]> {
-  const hostId = existingLocalHostId();
+  const hostId = existingHostIdFor(engine);
   const sources = mode === 'managed'
     ? await engine.executeRaw<{ id: string }>('SELECT source_id AS id FROM persistence_source_bindings ORDER BY source_id')
     : (await preActivationClaims(engine)).map(claim => ({ id: claim.source_id }));
@@ -233,7 +242,26 @@ async function keptSettings(engine: BrainEngine, brain: BrainRow): Promise<Deact
   return { skill_bundles_enabled: brain.skill_bundles_enabled === true, writer_protocol_floor: brain.writer_protocol_floor ?? 1, writer_protocol_registrations: Number(n) };
 }
 
-export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?: boolean; expectedState?: string; requestId?: string;
+/** How long the release waits for work a save left behind. */
+const RELEASE_DRAIN_MS = 30_000;
+/**
+ * #13375: a save leaves its Git commit and embedding queued for the next gbrain process, so a release right after it was
+ * refused `writer_not_quiesced`. The release finishes that work first; anything else that blocks is reported at once.
+ */
+async function classicBlockers(engine: BrainEngine, config: GBrainConfig | undefined): Promise<DeactivationBlocker[]> {
+  const read = async () => [...await deactivationBlockers(engine), ...await physicalRootBlockers(engine, 'classic')];
+  let blockers = await read();
+  const drains = () => blockers.length > 0 && blockers.every(blocker => blocker.kind === 'effect' || blocker.kind === 'request');
+  if (!config || !drains()) return blockers;
+  const running = persistenceConsumerConfig(engine) !== undefined;
+  if (!running) startPersistenceConsumer(engine, config);
+  try {
+    for (const deadline = Date.now() + RELEASE_DRAIN_MS; drains() && Date.now() < deadline; blockers = await read()) await new Promise(done => setTimeout(done, 100));
+  } finally { if (!running) await disposePersistenceConsumer(engine); }
+  return blockers;
+}
+
+export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?: boolean; expectedState?: string; requestId?: string; config?: GBrainConfig;
   hooks?: { afterLocks?: () => Promise<void> } } = {}): Promise<DeactivationReport> {
   const brain = await readBrain(engine);
   const topology = await retiredTopology(engine);
@@ -245,7 +273,7 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
     const claims = await preActivationClaims(engine);
     const classic = { ...base, mode: 'classic' as const, deactivated: false, mode_epoch: Number(brain.mode_epoch) };
     if (!claims.length) return { ...classic, retired_worktrees: [], blockers: [], ...(opts.dryRun ? {} : { local_markers: await cleanupRetiredManagedMarkers(engine) }) };
-    const blockers = [...await deactivationBlockers(engine), ...await physicalRootBlockers(engine, 'classic')];
+    const blockers = await classicBlockers(engine, opts.dryRun ? undefined : opts.config);
     if (opts.dryRun) return { ...classic, retired_worktrees: [], blockers, pre_activation_claims: claims };
     if (blockers.length) throw blockedError(blockers);
     const released = await releasePreActivationClaims(engine, { expectedState: opts.expectedState, requestId: opts.requestId,
@@ -256,13 +284,13 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
   }
   const blockers = [...await deactivationBlockers(engine), ...await physicalRootBlockers(engine, 'managed')];
   if (opts.dryRun) {
-    const carried_holds = (await planHoldCarry(engine, existingLocalHostId())).filter(c => c.items > 0 && !holdCarryBlocked(c));
+    const carried_holds = (await planHoldCarry(engine, existingHostIdFor(engine))).filter(c => c.items > 0 && !holdCarryBlocked(c));
     return { ...base, mode: 'managed', deactivated: false, mode_epoch: Number(brain.mode_epoch), blockers, carried_holds, failed_effects: await failedEffectHistory(engine) };
   }
   if (blockers.length) throw blockedError(blockers);
   const principal = await topologyPrincipal(engine);
   const requestId = opts.requestId ?? randomUUID();
-  const hostId = existingLocalHostId();
+  const hostId = existingHostIdFor(engine);
   const locks: NativeLockHandle[] = [];
   let report: DeactivationReport;
   try {
@@ -304,6 +332,7 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
       await tx.executeRaw('DELETE FROM persistence_source_bindings');
       await tx.executeRaw('DELETE FROM persistence_host_bindings');
       await tx.unsetConfig(DATABASE_ONLY_SOURCES_KEY);
+      await tx.unsetConfig(CLAIM_ORIGINS_KEY);
       const sourceRoots = (await tx.executeRaw<{ local_path: string }>('SELECT local_path FROM sources WHERE local_path IS NOT NULL')).map(r => r.local_path);
       const outcome = { brain_id: current.brain_id, retired_mode_epoch: Number(current.mode_epoch), mode_epoch: Number(epoch.mode_epoch),
         worktrees: retired.worktrees, source_roots: sourceRoots };
@@ -320,9 +349,11 @@ export async function deactivatePersistence(engine: BrainEngine, opts: { dryRun?
 
 interface RetiredRecord { epochs: Set<number>; worktrees: Set<string>; roots: Set<string> }
 
-async function readRetired(engine: BrainEngine, brainId: string): Promise<RetiredRecord> {
-  const rows = await engine.executeRaw<{ outcome: { brain_id?: string; retired_mode_epoch?: number; worktrees?: Array<{ id: string; roots: string[] }>; source_roots?: string[] } }>(
+/** GBRA-133: `brain` is awaited only after the read is sent, so the caller's persistence_brain read shares its round trip. */
+async function readRetired(engine: BrainEngine, brain: Promise<{ brain_id: string }>): Promise<RetiredRecord> {
+  const rowsRead = engine.executeRaw<{ outcome: { brain_id?: string; retired_mode_epoch?: number; worktrees?: Array<{ id: string; roots: string[] }>; source_roots?: string[] } }>(
     "SELECT outcome FROM persistence_topology_changes WHERE operation='writer_deactivate' AND state='committed'");
+  const [rows, { brain_id: brainId }] = await Promise.all([rowsRead, brain]);
   const retired: RetiredRecord = { epochs: new Set(), worktrees: new Set(), roots: new Set() };
   const canonical = (path: string) => { try { return canonicalFilesystemPath(path); } catch { return path; } };
   for (const { outcome } of rows) {
@@ -340,23 +371,170 @@ function readJson(path: string): Record<string, unknown> | null {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
 }
 
+function pathAbsentOnDisk(path: string): boolean {
+  try { lstatSync(path); return false; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
+function isStrictChildPath(base: string, candidate: string): boolean {
+  const rel = relative(base, candidate);
+  return rel !== '' && !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
+}
+
 /**
  * Remove this host's managed markers and registry records of retired epochs of
- * the connected brain. Runs on connect before any filesystem guard check, after
- * deactivate on the deactivating host, and on a rerun of deactivate. Each file
- * is re-read before unlinking; other brains' files and a newer prepared claim
- * are never touched; a filesystem error keeps the file and reports it pending.
+ * the connected brain, plus stale pre-relocation managed-root registry records
+ * whose worktree is now actively bound at a different path on this host (#12084).
+ * Runs on connect before any filesystem guard check, after deactivate on the
+ * deactivating host, and on a rerun of deactivate. Each file is re-read before
+ * unlinking; other brains' files and a newer prepared claim are never touched;
+ * a filesystem error keeps the file and reports it pending.
  */
 export async function cleanupRetiredManagedMarkers(engine: BrainEngine): Promise<LocalMarkerReport> {
   const report: LocalMarkerReport = { state: 'cleared', removed: [], pending: [] };
+  if (isReadOnlyEngine(engine)) return report;
+  // An engine without raw SQL (Rust, D18) has no topology-change table, so it has no retired epoch to clean up.
+  if (lacksRawSql(engine)) return report;
   const [present] = await engine.executeRaw<{ present: boolean }>("SELECT to_regclass('persistence_topology_changes') IS NOT NULL AS present");
   if (!present?.present) return report;
-  const brain = await readPersistenceBrain(engine);
+  const registry = join(configDir(), 'persistence', 'managed-roots');
+  let allRegistryFiles: string[] = [];
+  let registryListError: Error | null = null;
+  try { allRegistryFiles = readdirSync(registry).filter(file => file.endsWith('.json')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') registryListError = error as Error; }
+  let hostId: string | null = null;
+  if (allRegistryFiles.length) {
+    try { hostId = existingHostIdFor(engine); } catch { // silent-read-ok: engine without host.id skips host-scoped stale-relocation cleanup
+      hostId = null;
+    }
+  }
+  const brainRead = readPersistenceBrain(engine);
+  type ManagedBindings = Awaited<ReturnType<BrainEngine['listManagedRootBindings']>>;
+  const bindingsRead: Promise<{ rows: ManagedBindings; error: Error | null }> = allRegistryFiles.length && hostId
+    ? engine.listManagedRootBindings(hostId).then(
+      (rows) => ({ rows, error: null }),
+      (error) => ({ rows: [] as ManagedBindings, error: error instanceof Error ? error : new Error(String(error)) }), // silent-read-ok: transient binding read failure reports pending instead of failing deactivate/status
+    )
+    : Promise.resolve({ rows: [] as ManagedBindings, error: null });
+  const [brain, retired, { rows: managedBindings, error: bindingsReadError }] = await Promise.all([brainRead, readRetired(engine, brainRead), bindingsRead]);
   const current = Number(brain.mode_epoch ?? 1);
-  const retired = await readRetired(engine, brain.brain_id);
-  if (!retired.epochs.size && !retired.worktrees.size) return report;
+  const files = allRegistryFiles.filter(file => file.startsWith(`${brain.brain_id}.`));
+  const hasRetired = retired.epochs.size > 0 || retired.worktrees.size > 0;
+  const hostWorktreeRows = managedBindings.filter(row => typeof row.worktree_id === 'string' && row.local_path);
+  const canRetireRelocated = brain.enabled && files.length > 0 && hostWorktreeRows.length > 0;
+  if (!hasRetired && !canRetireRelocated) {
+    if (registryListError && brain.enabled) report.pending.push({ path: registry, reason: `unreadable: ${registryListError.message}` });
+    if (bindingsReadError && brain.enabled && files.length > 0) report.pending.push({ path: registry, reason: `bindings_unreadable: ${bindingsReadError.message}` });
+    if (report.pending.length) {
+      report.state = 'pending';
+      report.rerun = 'gbrain sources writer status (rerun on this host after fixing the named paths)';
+    }
+    return report;
+  }
+  const canonical = (path: string) => { try { return canonicalFilesystemPath(path); } catch { return resolve(path); } };
+  const removedPaths = new Set<string>();
+  const remove = (path: string, value: Record<string, unknown>): boolean => {
+    const again = readJson(path);
+    if (!again || JSON.stringify(again) !== JSON.stringify(value)) { report.pending.push({ path, reason: 'changed_while_cleaning' }); return false; }
+    unlinkSync(path);
+    removedPaths.add(path);
+    report.removed.push(path);
+    return true;
+  };
+  const safeRemove = (path: string, value: Record<string, unknown>): boolean => {
+    try { return remove(path, value); }
+    catch (error) {
+      report.pending.push({ path, reason: `unreadable: ${error instanceof Error ? error.message : String(error)}` });
+      return false;
+    }
+  };
+  const ours = (value: Record<string, unknown>) => value.brain_id === brain.brain_id || value.brainId === brain.brain_id;
+  // #12084: retire stale pre-relocation managed-root registry files left by an older build
+  // when this exact worktree is now actively bound elsewhere on this host and the old root
+  // and its reservation are gone. Runs regardless of whether the brain also has prior retired
+  // epochs, and unlinks matching child source records before unlinking their parent worktree
+  // record so a failed child unlink keeps the parent record for the next rerun.
+  const retireStaleRelocatedRegistryFiles = async (recordReadErrors: boolean) => {
+    if (!canRetireRelocated) return;
+    const pendingPaths = new Set(report.pending.map(item => item.path));
+    const hostWorktreePaths = new Map(hostWorktreeRows.map(row => [row.worktree_id!, canonical(row.local_path)]));
+    const activePaths = new Set(managedBindings.filter(row => row.local_path).map(row => canonical(row.local_path)));
+    const parentCandidates: Array<{ path: string; value: Record<string, unknown>; root: string; worktreeId: string; currentWorktreePath: string }> = [];
+    const childCandidates: Array<{ path: string; value: Record<string, unknown>; root: string }> = [];
+    for (const file of files) {
+      const path = join(registry, file);
+      if (removedPaths.has(path) || pendingPaths.has(path)) continue;
+      let value: Record<string, unknown> | null;
+      try { value = readJson(path); }
+      catch (error) {
+        if (recordReadErrors) report.pending.push({ path, reason: `unreadable: ${error instanceof Error ? error.message : String(error)}` });
+        continue;
+      }
+      if (!value || value.version !== 1 || !ours(value) || value.datastore === true || typeof value.root !== 'string' || !isAbsolute(value.root)) continue;
+      const epoch = value.mode_epoch === undefined ? null : Number(value.mode_epoch);
+      if (epoch !== null && (!Number.isFinite(epoch) || epoch > current)) continue;
+      const normRoot = canonical(value.root);
+      if (activePaths.has(normRoot) || !pathAbsentOnDisk(value.root)) continue;
+      if (typeof value.worktree_id === 'string') {
+        const currentWorktreePath = hostWorktreePaths.get(value.worktree_id);
+        const reservationAbsent = pathAbsentOnDisk(physicalRootReservationPath(value.root))
+          && (normRoot === value.root || pathAbsentOnDisk(physicalRootReservationPath(normRoot)));
+        if (currentWorktreePath && currentWorktreePath !== normRoot && reservationAbsent) {
+          parentCandidates.push({ path, value, root: normRoot, worktreeId: value.worktree_id, currentWorktreePath });
+        }
+      } else if (value.worktree_id == null) {
+        childCandidates.push({ path, value, root: normRoot });
+      }
+    }
+    if (!parentCandidates.length) return;
+    // Ensure every active target registry file exists on disk BEFORE recording provenance
+    // or unlinking any stale record (zero fencing gap, and guarantees target exists for relocated_from).
+    try {
+      await refreshManagedFilesystemRoots(engine);
+    } catch (error) {
+      for (const parent of parentCandidates) {
+        report.pending.push({ path: parent.path, reason: `target_refresh_failed: ${error instanceof Error ? error.message : String(error)}` });
+      }
+      return;
+    }
+    for (const parent of parentCandidates) {
+      let provenanceRecorded = false;
+      try {
+        provenanceRecorded = recordRelocatedRootProvenance(brain.brain_id, parent.currentWorktreePath, parent.worktreeId, parent.root, parent.value.relocated_from);
+      } catch (error) {
+        report.pending.push({ path: parent.path, reason: `relocated_provenance_failed: ${error instanceof Error ? error.message : String(error)}` });
+        continue;
+      }
+      if (!provenanceRecorded) {
+        report.pending.push({ path: parent.path, reason: 'relocated_provenance_pending' });
+        continue;
+      }
+      let allChildrenRemoved = true;
+      for (const child of childCandidates) {
+        if (child.path === parent.path || removedPaths.has(child.path)) continue;
+        if (child.root !== parent.root && !isStrictChildPath(parent.root, child.root)) continue;
+        if (!safeRemove(child.path, child.value)) allChildrenRemoved = false;
+      }
+      if (allChildrenRemoved && !removedPaths.has(parent.path)) {
+        safeRemove(parent.path, parent.value);
+      }
+    }
+  };
+  if (registryListError) report.pending.push({ path: registry, reason: `unreadable: ${registryListError.message}` });
+  if (bindingsReadError && brain.enabled && files.length > 0) report.pending.push({ path: registry, reason: `bindings_unreadable: ${bindingsReadError.message}` });
+  if (!hasRetired) {
+    await retireStaleRelocatedRegistryFiles(true);
+    if (report.pending.length) {
+      report.state = 'pending';
+      report.rerun = 'gbrain sources writer status (rerun on this host after fixing the named paths)';
+    }
+    return report;
+  }
   const activeRoots = new Set(brain.enabled ? (await engine.executeRaw<{ local_path: string }>('SELECT local_path FROM persistence_host_bindings'))
-    .map(row => { try { return canonicalFilesystemPath(row.local_path); } catch { return row.local_path; } }) : []);
+    .map(row => canonical(row.local_path)) : []);
   const known = retired.epochs.size > 0;
   /** removable, keep (normal), or a pending reason. */
   const judge = (value: Record<string, unknown>, root: string | null): 'remove' | 'keep' | string => {
@@ -372,12 +550,6 @@ export async function cleanupRetiredManagedMarkers(engine: BrainEngine): Promise
     if (root !== null && retired.roots.has(root) && !activeRoots.has(root)) return 'remove';
     return brain.enabled || !known ? 'keep' : 'unrecorded_pre_epoch_marker';
   };
-  const remove = (path: string, value: Record<string, unknown>) => {
-    const again = readJson(path);
-    if (!again || JSON.stringify(again) !== JSON.stringify(value)) { report.pending.push({ path, reason: 'changed_while_cleaning' }); return; }
-    unlinkSync(path);
-    report.removed.push(path);
-  };
   const visit = (path: string, root: string | null, owns: (value: Record<string, unknown>) => boolean) => {
     try {
       const value = readJson(path);
@@ -389,12 +561,7 @@ export async function cleanupRetiredManagedMarkers(engine: BrainEngine): Promise
       report.pending.push({ path, reason: `unreadable: ${error instanceof Error ? error.message : String(error)}` });
     }
   };
-  const ours = (value: Record<string, unknown>) => value.brain_id === brain.brain_id || value.brainId === brain.brain_id;
   const roots = new Set(retired.roots);
-  const registry = join(configDir(), 'persistence', 'managed-roots');
-  let files: string[] = [];
-  try { files = readdirSync(registry).filter(file => file.startsWith(`${brain.brain_id}.`) && file.endsWith('.json')); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') report.pending.push({ path: registry, reason: `unreadable: ${(error as Error).message}` }); }
   for (const file of files) {
     const path = join(registry, file);
     try {
@@ -403,6 +570,7 @@ export async function cleanupRetiredManagedMarkers(engine: BrainEngine): Promise
       visit(path, typeof value?.root === 'string' ? value.root : null, ours);
     } catch (error) { report.pending.push({ path, reason: `unreadable: ${(error as Error).message}` }); }
   }
+  await retireStaleRelocatedRegistryFiles(false);
   for (const root of roots) {
     // A prepared-claim reservation lives beside the checkout and fences it even when the checkout is gone.
     visit(physicalRootReservationPath(root), root, ours);

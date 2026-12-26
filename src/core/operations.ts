@@ -55,13 +55,15 @@ export {
 // `operations` array below at the clusters' original positions (order is
 // contractual — docs/TOOL_CATALOG.md is generated from it).
 
-import { pagesOperations } from './ops/pages.ts';
+import { pagesCoreOperations, pagesLifecycleOperations } from './ops/pages.ts'; import { listPagesOperations } from './ops/list-pages.ts';
 import { persistenceOperations } from './ops/persistence.ts';
 import { searchOperations } from './ops/search.ts';
+import { searchExactOperations } from './ops/search-exact.ts';
 import { takesOperations } from './ops/takes.ts';
 import { tagsOperations } from './ops/tags.ts';
 import { linksOperations } from './ops/links.ts';
 import { timelineOperations } from './ops/timeline.ts';
+import { viewsOperations } from './ops/views.ts';
 
 // MANAGED_LINK_SOURCES moved to ops/links.ts with the add_link op; re-exported
 // so every existing importer of operations.ts is unchanged.
@@ -77,18 +79,21 @@ export { MANAGED_LINK_SOURCES } from './ops/links.ts';
 // `operations` array below at the clusters' original positions (order is
 // contractual — docs/TOOL_CATALOG.md is generated from it).
 
-import { adminOperations } from './ops/admin.ts';
+import { statsOperations } from './ops/stats.ts'; import { adminOperations } from './ops/admin.ts';
 import { attributionOperations } from './ops/attribution.ts';
 import { skillsCatalogOperations } from './ops/skills-catalog.ts';
 import { brainMembershipOperations } from './ops/brain-membership.ts';
 import { syncStatusOperations } from './ops/sync-status.ts';
 import { rawDataOperations } from './ops/raw-data.ts';
 import { chunksOperations } from './ops/chunks.ts';
+import { whoisOperations } from './ops/whois.ts';
+import { knownNamesOperations } from './ops/known-names.ts';
 import { ingestLogOperations } from './ops/ingest-log.ts';
 import { usageOperations } from './ops/usage.ts';
 import { filesOperations } from './ops/files.ts';
 import { jobsOperations } from './ops/jobs.ts';
 import { orphansOperations } from './ops/orphans.ts';
+import { graphRankOperations } from './ops/graph-rank.ts';
 import { calibrationOperations } from './ops/calibration.ts';
 import { salienceOperations } from './ops/salience.ts';
 
@@ -104,26 +109,43 @@ import { salienceOperations } from './ops/salience.ts';
 
 import { volunteer_context, find_experts, find_contradictions, find_trajectory } from './ops/insights.ts';
 import { transcriptsOperations } from './ops/transcripts.ts';
+import { episodesOperations } from './ops/episodes.ts';
 import { connectorsOperations } from './ops/connectors.ts';
 import { sourcesOperations } from './ops/sources.ts';
 import { factsOperations } from './ops/facts.ts';
+import { qmMemoryOperations } from './ops/qm-memory.ts';
 import { purgeOperations } from './ops/purge.ts';
 import { codeIntelOperations } from './ops/code-intel.ts';
 import { embeddingMigrationOperations } from './ops/embedding-migration.ts';
 import { imageOperations } from './ops/image.ts';
 import { schemaPacksOperations } from './ops/schema-packs.ts';
 import { skilloptOperations } from './ops/skillopt.ts';
+import { libraryOperations } from './ops/libraries.ts';
 import { loopsOperations } from './ops/loops.ts';
+import { householdOperations } from './ops/household.ts';
+import { learnedOperations } from './ops/learned.ts';
+import { onboardingOperations } from './ops/onboarding.ts'; import { proposeOperations } from './ops/propose.ts'; import { continuityOperations } from './ops/continuity.ts';
 import { questionsOperations } from './ops/questions.ts';
 import { chronicleOperations } from './ops/chronicle.ts';
 import { extractionOperations } from './ops/extraction.ts';
 import { entityIdentityOperations } from './ops/entity-identity.ts';
 import { requestToolsOperations } from './ops/request-tools.ts';
 import { noticesOperations } from './ops/notices.ts';
+import { memorySettingsOperations } from './ops/memory-settings.ts';
 import { pageEditOperations } from './ops/page-edit.ts';
+import { pageAppendOperations } from './ops/page-append.ts';
 import { pageBatchOperations } from './ops/page-batch.ts';
+import { pageUploadOperations } from './ops/page-upload.ts';
 import { feedbackOperations } from './ops/feedback.ts';
 import { trustOperations } from './ops/trust.ts';
+import { wakeshiftOperations } from './ops/wakeshift.ts';
+import { findPagesOperations } from './ops/find-pages.ts';
+import { storageManifestOperations } from './ops/storage-manifest.ts';
+import { secretsOperations } from './ops/secrets.ts';
+import { claimsOperations } from './ops/claims.ts';
+import { correctOperations } from './ops/correct.ts';
+import { policyOperations } from './ops/policy.ts';
+import { ledgerOperations } from './ops/ledger.ts';
 
 // parseTtlParam moved to ops/facts.ts with the facts cluster; the `remember`
 // verb (verbs.ts) loads it from THIS module at runtime — re-exported so every
@@ -141,10 +163,10 @@ export const operations: Operation[] = [
   ...verbOperations,
   // Page CRUD (get_page, put_page, delete_page, list_pages + the v0.26.5
   // destructive-guard ops restore_page, purge_deleted_pages) — ops/pages.ts
-  ...pagesOperations, ...pageEditOperations, ...pageBatchOperations,
+  ...pagesCoreOperations, ...listPagesOperations, ...pagesLifecycleOperations, ...findPagesOperations, ...pageEditOperations, ...pageAppendOperations, ...pageBatchOperations, ...pageUploadOperations,
   ...persistenceOperations,
-  // Search (search, query) — ops/search.ts
-  ...searchOperations,
+  // Search (search, query) — ops/search.ts; search_exact — ops/search-exact.ts
+  ...searchOperations, ...searchExactOperations,
   ...feedbackOperations,
   // v0.36 Phase 2: image-as-query (search_by_image) — ops/image.ts
   ...imageOperations,
@@ -155,9 +177,10 @@ export const operations: Operation[] = [
   ...linksOperations,
   // Timeline (add_timeline_entry, get_timeline) — ops/timeline.ts
   ...timelineOperations,
+  ...viewsOperations,
   // Admin (get_stats, get_health, run_doctor, get_versions, revert_version
   // + get_brain_identity) — ops/admin.ts; get_write_attribution — ops/attribution.ts; confirm_memory — ops/trust.ts
-  ...adminOperations, ...attributionOperations, ...trustOperations,
+  ...statsOperations, ...adminOperations, ...attributionOperations, ...trustOperations,
   // PR1: skill catalog over MCP (list_skills, get_skill, list_brain_skillpack,
   // advisor) + v0.41.19.0 get_status_snapshot — ops/skills-catalog.ts
   ...skillsCatalogOperations,
@@ -166,20 +189,20 @@ export const operations: Operation[] = [
   ...syncStatusOperations,
   // Raw data (put_raw_data, get_raw_data) — ops/raw-data.ts
   ...rawDataOperations,
-  // Resolution & chunks (resolve_slugs, get_chunks) — ops/chunks.ts
-  ...chunksOperations,
+  // Resolution & chunks (resolve_slugs, get_chunks) — ops/chunks.ts; whois — ops/whois.ts
+  ...chunksOperations, ...whoisOperations, ...knownNamesOperations,
   // Ingest log (log_ingest, get_ingest_log) — ops/ingest-log.ts
   ...ingestLogOperations,
   // Usage accounting (get_usage, #4218) — ops/usage.ts
   ...usageOperations,
   // Files (file_list, file_upload, file_url) — ops/files.ts
-  ...filesOperations,
+  ...filesOperations, ...storageManifestOperations, ...secretsOperations, ...claimsOperations, ...correctOperations, ...policyOperations, ...ledgerOperations,
   // Jobs (Minions: submit_job, get_job, list_jobs, cancel_job, retry_job,
   // get_job_progress, pause_job, resume_job, replay_job, send_job_message)
-  // + v0.38 Slice 3 agent lane (submit_agent, get_agent_job) — ops/jobs.ts
-  ...jobsOperations,
-  // Orphans (find_orphans) — ops/orphans.ts
-  ...orphansOperations,
+  // + v0.38 Slice 3 agent lane (submit_agent, get_agent_job) — ops/jobs.ts; Wakeshift watches (watch_job, watch_write_request, watch_cron, list_watches, unwatch, accept_wakeshift_terms) — ops/wakeshift.ts
+  ...jobsOperations, ...wakeshiftOperations,
+  // Orphans (find_orphans) — ops/orphans.ts; rank_entities — ops/graph-rank.ts
+  ...orphansOperations, ...graphRankOperations,
   // v0.36.1.0 (T7) — Hindsight calibration wave (get_calibration_profile) —
   // ops/calibration.ts
   ...calibrationOperations,
@@ -193,7 +216,7 @@ export const operations: Operation[] = [
   ...requestToolsOperations,
   // v0.29: Salience + anomalies (get_recent_salience, find_anomalies —
   // ops/salience.ts) + recent transcripts (ops/transcripts.ts)
-  ...salienceOperations, ...transcriptsOperations, ...connectorsOperations,
+  ...salienceOperations, ...transcriptsOperations, ...episodesOperations, ...connectorsOperations,
   // v0.42.x (#2390): Life Chronicle timeline reads + ontology +
   // volunteer_chronicle/backfill — ops/chronicle.ts
   ...chronicleOperations,
@@ -207,7 +230,7 @@ export const operations: Operation[] = [
   ...entityIdentityOperations,
   // v0.31: hot memory (extract_facts, recall, context_pack, delta,
   // forget_fact) — ops/facts.ts
-  ...factsOperations, ...purgeOperations,
+  ...factsOperations, ...purgeOperations, ...qmMemoryOperations, ...memorySettingsOperations, // + GST-359 QM memory pair — ops/qm-memory.ts; GBRA-219 memory settings — ops/memory-settings.ts
   // v0.32.6: contradiction probe MCP surface (M3) — ops/insights.ts
   find_contradictions,
   // v0.33: expertise + relationship-proximity routing — ops/insights.ts
@@ -225,9 +248,10 @@ export const operations: Operation[] = [
   // ops/schema-packs.ts
   ...schemaPacksOperations,
   // v0.41.18.0 run_onboard + v0.41.20.0 run_skillopt — ops/skillopt.ts
-  ...skilloptOperations,
+  ...skilloptOperations, ...libraryOperations,
   // v0.47: open-loop engine (who is waiting on you) — ops/loops.ts
-  ...loopsOperations, ...questionsOperations, ...noticesOperations, // + agent contract v1 A6 mute_notice — ops/notices.ts
+  ...loopsOperations, ...householdOperations, ...questionsOperations, ...noticesOperations, ...learnedOperations, // + agent contract v1 A6 mute_notice — ops/notices.ts; nightly learning — ops/learned.ts
+  ...onboardingOperations, ...proposeOperations, ...continuityOperations, // onboarding PR 2, O2 job proposals, HARNESS-287038 continuity
 ];
 
 // Area taxonomy + output redaction: one finalize step shared with the CLI's

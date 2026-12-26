@@ -3,6 +3,7 @@
  * renames with an observed fallback to add + reconcile (#3056), guarded by
  * the tracked-file liveness index (#3583) and `<rename:…>` sentinels.
  */
+import { carryContextFacts } from '../../core/persistence/context-facts.ts';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { softDeleteSyncPages } from '../../core/company-brain/profile.ts';
@@ -11,6 +12,7 @@ import { DELETE_BATCH_SIZE } from '../../core/engine-constants.ts';
 import { importFile, isImageFilePath as isImageImportPath, importImageFile } from '../../core/import-file.ts';
 import { maintenanceTransaction } from '../../core/persistence/attribution.ts';
 import type { BrainEngine } from '../../core/engine.ts';
+import { renewSlugAlias } from '../../core/engine-sql/links-fence-targets.ts';
 import { movePageIdReferences, moveSlugBindings, recordRenameAlias } from '../../core/page-state/rename-alias.ts';
 import { renamePageOntoSlug } from './rename-collision.ts';
 import { workingTreeIdentityHead } from '../../core/sync-rename-identity.ts';
@@ -31,13 +33,17 @@ import {
 import type { SyncResult } from '../sync.ts';
 import { trackedSlugIndex, activeSlugsBySourcePath } from './rename-reconcile.ts';
 import type { TrackedSlugIndex } from './rename-reconcile.ts';
-import { clearLegacyHold, holdRefusedImport, holdRenameDestination, noteScreenedImport } from './holds.ts';
+import { classifyClassicFile } from '../../core/classic-file-holds.ts';
+import { clearLegacyHold, holdRefusedImport, holdRenameDestination, noteScreenedImport, recordLegacyHold, type LegacyHolds } from './holds.ts';
+import { classifyItemFailure } from '../../core/item-failure.ts';
 import { partial, noteTypeWarning, markCompleted } from './sync-run.ts';
+import { fileHistory } from './reasons.ts';
 import type { SyncPlan, SyncRun, SyncProgress } from './sync-run.ts';
+import { noteCommittedProgress } from '../../core/forward-progress.ts';
 import { recordFallbackRename } from '../../core/belief/identity.ts';
 import { markBeliefCommits } from '../../core/belief/append.ts';
 
-type RenamePlan = Pick<SyncPlan, 'opts' | 'filtered' | 'manifest' | 'lastCommit' | 'pin' | 'gitContextRoot' | 'modePath' | 'syncImportRoot' | 'syncActivePack' | 'holds'>;
+type RenamePlan = Pick<SyncPlan, 'opts' | 'filtered' | 'manifest' | 'lastCommit' | 'pin' | 'gitContextRoot' | 'modePath' | 'syncImportRoot' | 'syncActivePack' | 'holds' | 'reasons'>;
 
 type RenameContext = {
   renameOpts: { sourceId: string } | undefined;
@@ -164,7 +170,7 @@ export async function runRenamesPhase(
     const fromSlugByPath = new Map<string, string>();
     if (opts.sourceId) {
       const sid = opts.sourceId;
-      const fromPaths = renamesToDo.map(r => r.from);
+      const fromPaths = renamesToDo.map(r => r.from).filter(from => !outsideSource(from));
       for (let i = 0; i < fromPaths.length; i += DELETE_BATCH_SIZE) {
         if (opts.signal?.aborted) {
           progress.finish();
@@ -199,6 +205,9 @@ export async function runRenamesPhase(
   return undefined;
 }
 
+/** #12406: a from-path outside the source's folder (preflight.ts spells it `../…`) names no page of the source. */
+const outsideSource = (from: string): boolean => from.startsWith('../');
+
 /** One rename: cheap updateSlug, destination re-import, reconcile, sentinel and checkpoint bookkeeping. */
 async function applyRename(
   run: SyncRun,
@@ -210,7 +219,7 @@ async function applyRename(
   identityHead?: string,
 ): Promise<SyncResult | undefined> {
   const { engine, failedFiles, succeededPaths, pagesAffected, deletedSlugs } = run;
-  const { opts, gitContextRoot, syncImportRoot, syncActivePack, holds } = plan;
+  const { opts, gitContextRoot, syncImportRoot, syncActivePack, holds, reasons } = plan;
   const { renameOpts, fromSlugByPath, noEmbed } = ctx;
   // v0.41.13.0 (T2 / D-V4-2): per-iteration abort check. Renames call
   // importFile() at line 1173-style sites which can be slow on big files;
@@ -231,7 +240,7 @@ async function applyRename(
   // could otherwise return a DIFFERENT source's row sharing this
   // source_path, licensing the wrong (or a foreign) slug for a
   // default-scoped rename.
-  const oldSlug = opts.sourceId
+  const oldSlug = outsideSource(from) ? undefined : opts.sourceId
     ? fromSlugByPath.get(from)
     : await resolveRemovedPathSlug(engine, from, DEFAULT_SOURCE_ID, serr);
   // The new path doesn't yet have a row, so resolve from path only.
@@ -246,9 +255,15 @@ async function applyRename(
     progress.tick(1, newSlug);
     return undefined;
   }
-  // #5988 (E13): a destination the import would refuse is screened before the
-  // old page's slug or origin moves; it is held and the old page stays whole.
-  if (isPathSafe(filePath, gitContextRoot) && await holdRenameDestination(engine, holds, { from, to, filePath, oldSlug, activePack: syncActivePack })) {
+  const classicDest = holds?.active ? classifyClassicFile(syncImportRoot, to, gitContextRoot) : null;
+  // #5988 (E13) / #13029: a destination the import would refuse (content refusal,
+  // sparse skip-worktree, symlink, symlinked ancestor, non-regular, or unreadable)
+  // is screened before the old page's slug or origin moves; it is held with its
+  // pending rename origin and revision guard intact, and the old page stays whole.
+  if (await holdRenameDestination(engine, holds, {
+    from, to, filePath, oldSlug, activePack: syncActivePack,
+    classicDest, isPathSafe: isPathSafe(filePath, gitContextRoot),
+  })) {
     await markCompleted(run, to);
     progress.tick(1, newSlug);
     return undefined;
@@ -302,7 +317,7 @@ async function applyRename(
       // through importFile threw UTF-8 errors). Same gate as import.ts.
       const result = isImageImportPath(to) && process.env.GBRAIN_EMBEDDING_MULTIMODAL === 'true'
         ? await importImageFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId })
-        : await importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack });
+        : await importFile(engine, filePath, to, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack, history: fileHistory(reasons, filePath), beforeCommit: run.owed?.record });
       importResult = result;
       noteTypeWarning(run, result.type_warning);
       noteScreenedImport(holds, to, result);
@@ -352,7 +367,7 @@ async function applyRename(
   // banking `to` would make the resume filter skip this rename on the
   // retry run — a permanent duplicate (reconcile) or a permanently
   // unimported target (import error) — the exact bug class being fixed.
-  if (!reconcileFailed && !importErrored) await markCompleted(run, to);
+  if (!reconcileFailed && !importErrored) { await markCompleted(run, to); noteCommittedProgress(); }
   progress.tick(1, newSlug);
   return undefined;
 }
@@ -361,10 +376,10 @@ async function applyRename(
  * #5431: the stale old row's identity follows the page to the row now live at
  * `newSlug`, in one transaction: `old -> new` is recorded as a slug alias so
  * `[[old]]` keeps resolving, slug-keyed rows (facts, withdrawals, declared
- * aliases) move, and page-id-keyed rows (edges, timeline, versions) move with
- * duplicates on their unique keys dropped from the stale side.
+ * aliases) move, and every other record of the page moves (engine-sql/page-move.ts).
+ * Returns both rows' ids once the records have moved.
  */
-export async function carryRenameIdentity(engine: BrainEngine, sourceId: string, staleSlug: string, newSlug: string): Promise<void> {
+export async function carryRenameIdentity(engine: BrainEngine, sourceId: string, staleSlug: string, newSlug: string): Promise<{ from: number; to: number } | undefined> {
   const rows = await engine.executeRaw<{ slug: string; id: number | string }>(
     'SELECT slug, id FROM pages WHERE source_id = $1 AND slug = ANY($2::text[])', [sourceId, [staleSlug, newSlug]]);
   const from = rows.find(r => r.slug === staleSlug), to = rows.find(r => r.slug === newSlug);
@@ -372,12 +387,39 @@ export async function carryRenameIdentity(engine: BrainEngine, sourceId: string,
   const publication = await maintenanceTransaction(engine, async tx => {
     await tx.lockPageKeys([{ sourceId, slug: staleSlug }, { sourceId, slug: newSlug }]);
     return recordFallbackRename(tx, { sourceId, staleSlug, newSlug, fromPageId: Number(from.id), toPageId: Number(to.id) }, async () => {
+      await carryContextFacts(tx, sourceId, staleSlug, newSlug);
+      await renewSlugAlias(tx, sourceId, staleSlug);
       await recordRenameAlias(tx, sourceId, staleSlug, newSlug);
       await moveSlugBindings(tx, sourceId, staleSlug, newSlug);
       await movePageIdReferences(tx, Number(from.id), Number(to.id));
     });
   });
   if (publication) await markBeliefCommits(engine, [publication]).catch(() => undefined);
+  return { from: Number(from.id), to: Number(to.id) };
+}
+
+/** The reconcile's own "cannot prove the old row stale" verdict: the one throw that keeps the `<rename:…>` sentinel by design. */
+class RenameStalenessUnprovable extends Error {}
+
+/**
+ * GBRA-133 S-67: holds `to` as `rename_reconcile_failed` when finding the stale rows threw something other than the
+ * unprovable verdict or a transient database error (a connection, a timeout, a lock), which a later run retries. The hold records
+ * the cause's class and code only, never its message (it can quote content). False when it does not apply.
+ */
+async function holdUnexpectedReconcileFailure(engine: BrainEngine, holds: LegacyHolds | null, input: { from: string; to: string; error: unknown }): Promise<boolean> {
+  if (!holds?.active || input.error instanceof RenameStalenessUnprovable) return false;
+  const classified = classifyItemFailure(input.error);
+  if (classified.scope === 'run' || classified.code === 'statement_timeout' || classified.code === 'lock_timeout') return false;
+  const name = input.error instanceof Error ? input.error.name : typeof input.error;
+  const code = (input.error as { code?: unknown } | null)?.code;
+  const cause = `${name}${typeof code === 'string' && /^[\w.-]{1,40}$/.test(code) ? ` ${code}` : ''}`;
+  try {
+    await recordLegacyHold(engine, holds, { path: input.to, upstreamVersion: null, refusal: { code: 'rename_reconcile_failed',
+      message: `${input.to} was renamed from ${input.from} and imported, but removing the old page failed unexpectedly (${cause}), so the old page was kept and may be a duplicate.` } });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -388,7 +430,7 @@ export async function carryRenameIdentity(engine: BrainEngine, sourceId: string,
  */
 async function reconcileRenameFallback(
   run: SyncRun,
-  plan: Pick<SyncPlan, 'opts'>,
+  plan: Pick<SyncPlan, 'opts' | 'holds'>,
   ctx: Pick<RenameContext, 'slugLiveness' | 'renameOldSlugs' | 'renameSentinelAlreadyOpen'>,
   from: string,
   to: string,
@@ -445,6 +487,7 @@ async function reconcileRenameFallback(
       // review) — so `staleSlug` below (and the sentinel/remedy text it
       // feeds) can only ever name a genuinely-stale row.
       let staleSlug: string | undefined;
+      let deleting = false;
       try {
         const active = await activeSlugsBySourcePath(
           engine, [from], opts.sourceId ?? DEFAULT_SOURCE_ID,
@@ -504,6 +547,7 @@ async function reconcileRenameFallback(
           }
         }
         if (staleSlugs.length > 0) {
+          deleting = true;
           // Delete every genuinely-stale active row still carrying the
           // old path — with a non-unique source_path there can be more
           // than one, and the rename is checkpointed after this loop, so
@@ -528,13 +572,13 @@ async function reconcileRenameFallback(
             // edges, timeline and versions move to the row that materialized
             // at the destination (deduplicated on the links key) before the
             // row itself is soft-deleted.
-            await carryRenameIdentity(engine, opts.sourceId ?? DEFAULT_SOURCE_ID, s, newSlug);
+            const movedOn = await carryRenameIdentity(engine, opts.sourceId ?? DEFAULT_SOURCE_ID, s, newSlug);
             // #4587: soft-delete the stale claimant (72h recovery) —
             // candidates come from activeSlugsBySourcePath, so every s
             // is an ACTIVE row and the flip always applies. Same scope
             // fallback updateSlug/renameOpts use ('default' when the
             // caller threads no sourceId).
-            await softDeleteSyncPages(engine, [s], { sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID });
+            await softDeleteSyncPages(engine, [s], { sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID, movedOn });
             deletedSlugs.add(s); // never hand a deleted slug to auto-embed
             serr(`  [sync] rename reconciled: soft-deleted stale row ${s} (recoverable 72h; ${from} -> ${to} fell back to add).`);
           }
@@ -561,7 +605,7 @@ async function reconcileRenameFallback(
           // actionable slug an earlier failure had recorded. `undefined`
           // renders as `?`, which is the truth: not known.
           staleSlug = undefined;
-          throw new Error(
+          throw new RenameStalenessUnprovable(
             `staleness unprovable for ${unprovable.length} row(s) ` +
             `(${unprovable.join(', ')}): the tracked-file slug index is ` +
             `incomplete, so no index miss proves a row stale, and this ` +
@@ -570,6 +614,10 @@ async function reconcileRenameFallback(
           );
         }
       } catch (e: unknown) {
+        // GBRA-133 S-67: a failed delete keeps the sentinel (#3056/#3479: it converges, or `gbrain delete` is its exit), as do
+        // the unprovable verdict and a transient database error; any other throw while finding the stale rows is
+        // deterministic, so this rename is held and the rest of the source syncs.
+        if (!deleting && await holdUnexpectedReconcileFailure(engine, plan.holds, { from, to, error: e })) return false;
         reconcileFailed = true;
         failedFiles.push({
           path: renameSentinelPath(to),

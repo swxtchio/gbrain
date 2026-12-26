@@ -6,11 +6,12 @@
 import type { BrainEngine } from '../../core/engine.ts';
 import type { Check } from '../doctor.ts';
 import type { MisroutedResult } from '../../core/multi-source-drift.ts';
+import { boundUnknownDetails } from './bounded-unknown.ts';
 import { statSync } from 'node:fs';
 import { redactConnectionInfo } from '../../core/audit/redact-connection-info.ts';
 import { formatPackBytes, OVERSIZED_PACK_RUNBOOK, schemaPackMaxBytes } from '../../core/schema-pack/loader.ts';
 import { loadActivePackForLocalEngine } from '../../core/schema-pack/best-effort.ts';
-import { sanitizeTypeForDisplay, storedTypeMissesPack } from '../../core/schema-pack/type-usage.ts';
+import { WRITER_OWNED_PAGE_SQL, sanitizeTypeForDisplay, storedTypeMissesPack } from '../../core/schema-pack/type-usage.ts';
 
 // =================================================================
 // v0.39 T7 + T9 — schema-pack doctor checks
@@ -103,7 +104,8 @@ interface SourceConformance {
  * #5879: pages match the active pack only when their stored type is a
  * declared page type or an alias of one (`storedTypeMissesPack`, the same
  * classification as `schema lint --with-db`). Each source is graded against
- * its own resolved pack. Any undeclared type warns; untyped pages warn at
+ * its own resolved pack. Any undeclared type warns, except on pages gbrain's
+ * own writers wrote (`WRITER_OWNED_PAGE_SQL`, #8815); untyped pages warn at
  * >= 10% of a source.
  */
 export async function checkSchemaPackConsistency(
@@ -111,14 +113,14 @@ export async function checkSchemaPackConsistency(
   opts: { sourceIds?: string[] } = {},
 ): Promise<Check> {
   const scoped = opts.sourceIds !== undefined;
-  let rows: Array<{ src: string; type: string | null; n: string }>;
+  let rows: Array<{ src: string; type: string | null; own: boolean; n: string }>;
   try {
     rows = await engine.executeRaw(
-      `SELECT COALESCE(source_id, 'default') AS src, type, COUNT(*)::text AS n
-         FROM pages
-        WHERE deleted_at IS NULL${scoped ? ' AND source_id = ANY($1::text[])' : ''}
-        GROUP BY source_id, type
-        ORDER BY source_id`,
+      `SELECT COALESCE(p.source_id, 'default') AS src, p.type, ${WRITER_OWNED_PAGE_SQL} AS own, COUNT(*)::text AS n
+         FROM pages p
+        WHERE p.deleted_at IS NULL${scoped ? ' AND p.source_id = ANY($1::text[])' : ''}
+        GROUP BY p.source_id, p.type, own
+        ORDER BY p.source_id`,
       scoped ? [opts.sourceIds] : [],
     );
   } catch (e) {
@@ -127,10 +129,10 @@ export async function checkSchemaPackConsistency(
   if (rows.length === 0) {
     return { name: 'schema_pack_consistency', status: 'ok', message: 'No pages in any source — schema consistency N/A.' };
   }
-  const bySource = new Map<string, Array<{ type: string | null; n: number }>>();
+  const bySource = new Map<string, Array<{ type: string | null; own: boolean; n: number }>>();
   for (const r of rows) {
     const list = bySource.get(r.src) ?? [];
-    list.push({ type: r.type, n: Number(r.n) });
+    list.push({ type: r.type, own: r.own === true, n: Number(r.n) });
     bySource.set(r.src, list);
   }
   const graded: SourceConformance[] = [];
@@ -139,7 +141,7 @@ export async function checkSchemaPackConsistency(
     const pack = await loadActivePackForLocalEngine(engine, { sourceId: src });
     if (!pack) { unresolved.push(src); continue; }
     const undeclaredTypes = types
-      .filter((t): t is { type: string; n: number } => !!t.type && storedTypeMissesPack(t.type, pack.manifest))
+      .filter((t): t is { type: string; own: boolean; n: number } => !!t.type && !t.own && storedTypeMissesPack(t.type, pack.manifest))
       .map((t) => ({ type: t.type, count: t.n }))
       .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type));
     graded.push({
@@ -181,13 +183,20 @@ export async function checkSchemaPackConsistency(
   };
 }
 
-export async function checkSchemaPackSourceDrift(engine: BrainEngine): Promise<Check> {
+export async function checkSchemaPackSourceDrift(engine: BrainEngine, opts: { sourceIds?: string[] } = {}): Promise<Check> {
   try {
     // Compare per-source schema_pack overrides (tier 3 DB config) to detect
     // multi-source brains where different sources point at conflicting packs.
-    const rows = await engine.executeRaw<{ key: string; value: string }>(
-      `SELECT key, value FROM config WHERE key LIKE 'schema_pack.source.%'`,
-    );
+    // A remote caller's grant confines the comparison to its own sources'
+    // override keys, so it never counts another source's override.
+    const rows = opts.sourceIds
+      ? await engine.executeRaw<{ key: string; value: string }>(
+        `SELECT key, value FROM config WHERE key = ANY($1::text[])`,
+        [opts.sourceIds.map((id) => `schema_pack.source.${id}`)],
+      )
+      : await engine.executeRaw<{ key: string; value: string }>(
+        `SELECT key, value FROM config WHERE key LIKE 'schema_pack.source.%'`,
+      );
     if (rows.length === 0) {
       return { name: 'schema_pack_source_drift', status: 'ok', message: 'No per-source pack overrides — drift N/A.' };
     }
@@ -205,21 +214,21 @@ export async function checkSchemaPackSourceDrift(engine: BrainEngine): Promise<C
   }
 }
 
+const FULL_SYNC_DELETES = `A full sync also deletes the pages of files that are gone from the source's folder, so check first that it holds every file you want to keep.`;
+
 /**
  * #1123 — multi_source_drift remediation advice. Exported so the regression
  * test can pin that it only references CLI surfaces that actually exist
  * (the pre-fix text pointed at 'gbrain sources rehome', which was never
- * built, and at 'gbrain delete <slug>' without explaining that delete
- * targets the ACTIVE source — following it literally on a multi-source
- * brain deletes the correctly-routed row).
+ * built). It names no delete command: the re-synced page holds only what the
+ * file holds, so the purge after deleting the default page would take that
+ * page's own text, links, timeline, facts and history for good.
  */
 export function multiSourceDriftAdvice(count: number, sampleStr: string, managed = false): string {
-  // #4490: cause (3) + the --include-gitignored pointer must precede the
-  // delete step — an operator whose file is simply not git-tracked would
-  // otherwise re-sync (which imports nothing for that file) and then delete
-  // a row nothing will recreate. A managed brain's sync refuses a git pull
-  // and --include-gitignored, so its advice names `--no-pull` and drops the
-  // ignored-file walk.
+  // #4490: cause (3) + the --include-gitignored pointer cover a file that is
+  // not git-tracked, for which a re-sync imports nothing. A managed brain's
+  // sync refuses a git pull and --include-gitignored, so its advice names
+  // `--no-pull` and drops the ignored-file walk.
   return (
     `${count} page slug(s) appear at 'default' but NOT at the intended source ` +
     `(e.g., ${sampleStr}). Three possible causes: (1) pre-v0.30.3 putPage misroutes; ` +
@@ -227,15 +236,15 @@ export function multiSourceDriftAdvice(count: number, sampleStr: string, managed
     `(3) the file behind the slug is not git-tracked in the source repo — the sync walker ` +
     `reads through git objects, so a re-sync imports nothing for it. ` +
     `Verify with 'gbrain sources status', then re-sync with ` +
-    `'gbrain sync --source <id>${managed ? ' --no-pull' : ''} --full' (reconciles drift without deleting data); ` +
+    `'gbrain sync --source <id>${managed ? ' --no-pull' : ''} --full' to add the missing pages. ${FULL_SYNC_DELETES} ` +
     (managed
-      ? `for cause (3), commit the file (managed sync imports only committed files). `
-      : `for cause (3), commit the file or use 'gbrain sync --source <id> --include-gitignored' ` +
+      ? `For cause (3), commit the file (managed sync imports only committed files). `
+      : `For cause (3), commit the file or use 'gbrain sync --source <id> --include-gitignored' ` +
         `(full filesystem walk that also picks up ignored/untracked syncable files). `) +
-    `Only if a misrouted default-source row remains after that, remove it with ` +
-    `'GBRAIN_SOURCE=default gbrain delete <slug> --force' — delete targets the active source, ` +
-    `so pin it to 'default' explicitly (--force: page writes are revisioned, and a delete ` +
-    `naming neither --force nor --expected-revision is refused with revision_conflict).`
+    `The page at 'default' stays, and the re-synced page has only what is in the file. ` +
+    `Do not delete the 'default' page because of this check: once a deleted page is purged, after 72 hours by default, its text, links, timeline, facts and history are gone for good. ` +
+    `Compare the two pages, once with --source-id default and once with --source-id <id> ` +
+    `(gbrain get <slug> --source-id <id>, gbrain backlinks <slug> --source-id <id>, gbrain timeline <slug> --source-id <id>), and ask the user which one to keep.`
   );
 }
 
@@ -244,7 +253,7 @@ export function multiSourceDriftAdvice(count: number, sampleStr: string, managed
  * slug_root_mode='git-root' (#4342) were left out because git could not
  * place their local_path in a work tree, so the prefix their slugs carry is
  * unknown. They are unverified, not drifted: checking them against
- * local_path-relative slugs would invent drift and delete advice.
+ * local_path-relative slugs would invent drift.
  */
 export function multiSourceDriftGitRootSkipNote(skippedIds: string[]): string {
   return (
@@ -284,15 +293,24 @@ export function multiSourceDriftCheck(
       `. Fix the path or permissions (\`gbrain sources status\`), then re-run \`gbrain doctor\`.`
     : '';
   if (result.walk_truncated) {
+    // #7145: a walk stopped at its bound did not compare every file, so drift is unknown, not detected and not clear;
+    // slugs already found before the bound are a floor, kept so the bound does not hide them.
+    const bound = result.truncated_by === 'time' ? 'time' : 'files';
+    const which = bound === 'files'
+      ? `its file limit (${result.limit} files per source, GBRAIN_DRIFT_LIMIT)`
+      : `its time limit (${result.timeout_ms} ms, GBRAIN_DRIFT_TIMEOUT_MS)`;
+    const found = result.count > 0
+      ? ` At least ${result.count} misrouted slug(s) were already found before it stopped (e.g., ${result.sample.map((s) => `${s.slug} (intended=${s.intended_source})`).join(', ')}).`
+      : '';
     return {
       name: 'multi_source_drift',
       status: 'warn',
       message:
-        `Multi-source drift not verified — the FS walk hit its bound (${result.limit} files / ${result.timeout_ms} ms)` +
-        (host === 'remote' ? ' on the brain server' : '') +
-        `. Re-run with a larger bound: \`GBRAIN_DRIFT_LIMIT=<files> GBRAIN_DRIFT_TIMEOUT_MS=<ms> gbrain doctor\`.` +
+        `Multi-source drift unknown: the FS walk stopped at ${which}` + (host === 'remote' ? ' on the brain server' : '') +
+        ` before comparing every file, so health is unknown, not clear (bounds: ${result.limit} files / ${result.timeout_ms} ms).${found}` +
+        ` Re-run with a larger bound: \`GBRAIN_DRIFT_LIMIT=<files> GBRAIN_DRIFT_TIMEOUT_MS=<ms> gbrain doctor --only multi_source_drift\`.` +
         unreadableNote,
-      details: { ...details, code: 'not_verified', verified: false },
+      details: { ...details, ...boundUnknownDetails(bound), code: 'not_verified', verified: false, drift_found_so_far: result.count },
     };
   }
   if (result.count > 0) {
@@ -301,7 +319,7 @@ export function multiSourceDriftCheck(
       ? multiSourceDriftAdvice(result.count, sampleStr, managed)
       : `${result.count} page slug(s) appear at 'default' but NOT at the intended source ` +
         `(e.g., ${sampleStr}). Likely pre-v0.30.3 misroutes OR an incomplete initial sync. ` +
-        `Verify on the brain host: \`gbrain sources status\` then \`gbrain sync --source <id>${managed ? ' --no-pull' : ''} --full\`.`;
+        `Verify on the brain host: \`gbrain sources status\` then \`gbrain sync --source <id>${managed ? ' --no-pull' : ''} --full\`. ${FULL_SYNC_DELETES}`;
     return { name: 'multi_source_drift', status: 'warn', message: advice + skipNote + unreadableNote, details: { ...details, code: 'drift_detected' } };
   }
   if (unreadable.length > 0) {

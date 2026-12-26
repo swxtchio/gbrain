@@ -15,7 +15,11 @@ import { readFileSync, readdirSync, existsSync, statSync, mkdtempSync, mkdirSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
-import { REGISTRATION_SURFACE } from '../src/core/mcp-registration.ts';
+import { PLUGIN_PROFILE, PLUGIN_SURFACE } from '../src/core/mcp-registration.ts';
+import { operations } from '../src/core/operations.ts';
+import { parseSkillFrontmatter } from '../src/core/skill-frontmatter.ts';
+import { advertisedOps } from '../src/mcp/surface.ts';
+import { LOAD_SENTENCE, withoutLoadSentence } from './helpers/plugin-skill-copy.ts';
 
 const ROOT = join(import.meta.dir, '..');
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
@@ -32,6 +36,7 @@ const lanes = json('skills/plugin-lanes.json');
 
 const LAUNCHER = './.agents/gbrain-launcher';
 const EXPECTED_ARGS = ['serve', '--surface', 'full', '--source-guard'];
+const CLAUDE_ARGS = ['serve', '--surface', 'full', '--advertise', 'verbs', '--source-guard'];
 
 describe('version lockstep (the merge-drift catcher)', () => {
   test('every plugin manifest ships at the repo version', () => {
@@ -57,7 +62,7 @@ describe('codex plugin.json', () => {
     expect(i.longDescription.length).toBeGreaterThan(100);
     // The longDescription is the recovery path's storefront: it must carry
     // the pinned install ref and the init requirement.
-    expect(i.longDescription).toContain('github:garrytan/gbrain#latest-stable');
+    expect(i.longDescription).toContain('github:garrytan/gbrain#stable');
     expect(i.longDescription).toContain('gbrain init');
   });
 });
@@ -119,7 +124,7 @@ describe('claude plugin.json', () => {
     const server = claudePlugin.mcpServers?.gbrain;
     expect(Object.keys(claudePlugin.mcpServers)).toEqual(['gbrain']);
     expect(server.command).toBe('${CLAUDE_PLUGIN_ROOT}/.agents/gbrain-launcher');
-    expect(server.args).toEqual(EXPECTED_ARGS);
+    expect(server.args).toEqual(CLAUDE_ARGS);
     // cwd pinned to the plugin root for guard-premise parity with codex —
     // both lanes' serve cwd is the (source-routing-meaningless) snapshot dir,
     // so --source-guard's "cwd is meaningless" premise holds identically.
@@ -190,7 +195,7 @@ describe('persona variant trees (committed, generated, self-contained)', () => {
         // mcp__gbrain__*) — docs say install exactly one gbrain plugin.
         expect(Object.keys(claudeVariant.mcpServers)).toEqual(['gbrain']);
         expect(claudeVariant.mcpServers.gbrain.command).toBe('${CLAUDE_PLUGIN_ROOT}/.agents/gbrain-launcher');
-        expect(claudeVariant.mcpServers.gbrain.args).toEqual(EXPECTED_ARGS);
+        expect(claudeVariant.mcpServers.gbrain.args).toEqual(CLAUDE_ARGS);
       });
 
       test('mcp.json is byte-identical to the root lane manifest', () => {
@@ -231,7 +236,7 @@ describe('launcher (static)', () => {
   });
 
   test('carries the sanctioned install ref, never the squatted npm name', () => {
-    expect(text).toContain('github:garrytan/gbrain#latest-stable');
+    expect(text).toContain('github:garrytan/gbrain#stable');
     expect(text).not.toMatch(/npm install -g gbrain(?!['\w-])(?![^\n]*unrelated)/);
   });
 
@@ -279,7 +284,7 @@ describe('launcher (behavioral — every resolver branch, hermetic HOME)', () =>
     try {
       const r = run({}, ['serve'], home);
       expect(r.status).toBe(127);
-      expect(r.stderr).toContain('bun install -g github:garrytan/gbrain#latest-stable');
+      expect(r.stderr).toContain('bun install -g github:garrytan/gbrain#stable');
       expect(r.stderr).toContain('setup');
       expect(r.stderr).toContain('GBRAIN_BIN');
     } finally {
@@ -317,6 +322,19 @@ describe('launcher (behavioral — every resolver branch, hermetic HOME)', () =>
     try {
       const r = run({ GBRAIN_BIN: stub, GBRAIN_SURFACE: 'starter' }, EXPECTED_ARGS, dir);
       expect(r.stdout.trim().split('\n')).toEqual(['serve', '--surface', 'starter', '--source-guard']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('(d2) GBRAIN_SURFACE also drops --advertise in both forms; without it the argv passes through', () => {
+    const { dir, stub } = stubDir();
+    try {
+      const argv = (env: Record<string, string>, args: string[]) => run({ GBRAIN_BIN: stub, ...env }, args, dir).stdout.trim().split('\n');
+      expect(argv({}, CLAUDE_ARGS)).toEqual(CLAUDE_ARGS);
+      for (const surface of ['full', 'starter', 'core', 'verbs']) expect(argv({ GBRAIN_SURFACE: surface }, CLAUDE_ARGS)).toEqual(['serve', '--surface', surface, '--source-guard']);
+      expect(argv({ GBRAIN_SURFACE: 'full' }, ['serve', '--advertise=verbs', '--source-guard', '--surface', 'full'])).toEqual(['serve', '--source-guard', '--surface', 'full']);
+      expect(argv({ GBRAIN_SURFACE: 'full' }, ['serve', '--advertise', 'verbs'])).toEqual(['serve', '--surface', 'full']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -394,18 +412,43 @@ describe('curated tree membership + scanner guard', () => {
 
   // #5858: the generator's only frontmatter change is one `when_to_use:` line built from triggers.
   const withoutWhenToUse = (text: string) => text.replace(/^when_to_use: .*\n/m, '');
-  // S0: the plugin serves REGISTRATION_SURFACE (full), so no bundled skill names
-  // an MCP op beyond it: the gap snapshot is empty and every lane skill ships
-  // byte-identical to its source (no "Tools outside your MCP surface" note).
-  test('F6 under the full registration surface: no starter gaps; every lane skill is byte-identical', () => {
-    expect(REGISTRATION_SURFACE).toBe('full');
+  // The plugin serves PLUGIN_SURFACE (full), so no bundled skill names
+  // an MCP op beyond it: the gap snapshot is empty and no lane skill gets the
+  // "Tools outside your MCP surface" note. The Claude Code plugin lists fewer
+  // tools than it serves, so a skill that names an unlisted one carries one
+  // sentence under its frontmatter; everything else ships byte-identical.
+  test('F6 under the full plugin surface: no starter gaps; every lane skill is byte-identical apart from the load sentence', () => {
+    expect(PLUGIN_SURFACE).toBe('full');
     expect(lanes.starter_gaps).toEqual({});
     expect(laneSet.size).toBeGreaterThan(0);
     for (const slug of laneSet) {
-      const generated = withoutWhenToUse(read(`plugin/skills/${slug}/SKILL.md`));
+      const generated = withoutLoadSentence(withoutWhenToUse(read(`plugin/skills/${slug}/SKILL.md`)));
       expect({ slug, identical: generated === read(`skills/${slug}/SKILL.md`) }).toEqual({ slug, identical: true });
       expect(generated).not.toContain('## Tools outside your MCP surface');
     }
+  });
+
+  test('the load sentence is in every skill that declares a tool the Claude Code plugin does not list, once, and in no skill that names none', () => {
+    const listed = new Set(advertisedOps(operations, PLUGIN_PROFILE['claude-code'].surface, PLUGIN_PROFILE['claude-code'].advertise).map(o => o.name));
+    const unlisted = new Set(operations.map(o => o.name).filter(n => !listed.has(n)));
+    let declaring = 0;
+    for (const slug of laneSet) {
+      const generated = read(`plugin/skills/${slug}/SKILL.md`);
+      const count = generated.split(LOAD_SENTENCE).length - 1;
+      const declares = (parseSkillFrontmatter(read(`skills/${slug}/SKILL.md`))?.tools ?? []).some(t => unlisted.has(t.replace(/^mcp:/, '')));
+      if (declares) declaring++;
+      expect({ slug, ok: declares ? count === 1 : count <= 1 }).toEqual({ slug, ok: true });
+      if (count) expect(generated).toMatch(/\n---\n\nIf a gbrain tool this skill names/);
+    }
+    expect(declaring).toBeGreaterThan(20);
+    expect(read('plugin/skills/ask-user/SKILL.md')).not.toContain(LOAD_SENTENCE);
+    expect(read('skills/query/SKILL.md')).not.toContain(LOAD_SENTENCE);
+  });
+
+  test('no bundled skill offers request_tools {surface: "full"} alone: on a session that already serves full it lists nothing new', () => {
+    const files = (readdirSync(join(ROOT, 'plugin/skills'), { recursive: true }) as string[]).filter(f => f.endsWith('.md') && !f.startsWith('conventions/'));
+    const alone = files.flatMap(f => [...read(`plugin/skills/${f}`).matchAll(/(?:widen\w*|call)[^.]{0,40}request_tools\(?\s?\{\s*"?surface"?:\s*"full"\s*\}/gi)].map(m => `${f}: ${m[0]}`));
+    expect(alone).toEqual([]);
   });
 
   test('non-skill dirs carry no SKILL.md (the scanner never grows a surprise skill)', () => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Engine-sql ratchet (refactor wave 1, goal (a); docs/TESTING.md#engine-sql-ratchet).
+ * Engine-sql ratchet (refactor wave 1, goal (a); docs/ci-guards.md#engine-sql-ratchet).
  *
  * Each storage domain's SQL lives once, in src/core/engine-sql/<domain>.ts,
  * and both engines delegate to it. This guard keeps SQL from growing back
@@ -44,13 +44,14 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import ts from 'typescript';
+import { shownLine } from './lib/check-shown.ts';
 
 /** `ts.getTokenAtPosition` is exported at runtime but absent from typescript's public declarations. */
 const tsInternal = ts as typeof ts & { getTokenAtPosition(sourceFile: ts.SourceFile, position: number): ts.Node };
 
 const ROOT = process.env.GBRAIN_GUARD_ROOT ?? join(import.meta.dir, '..');
 const BASELINE_REL = 'scripts/engine-sql-baseline.tsv';
-const ANCHOR = 'docs/TESTING.md#engine-sql-ratchet';
+const ANCHOR = 'docs/ci-guards.md#engine-sql-ratchet';
 const FACADES = ['src/core/pglite-engine.ts', 'src/core/postgres-engine.ts'];
 const MODULE_DIRS = ['src/core/pglite-engine', 'src/core/postgres-engine'];
 const MARKER = 'engine-sql-ok';
@@ -307,6 +308,7 @@ if (import.meta.main) {
     console.error('Why:  each storage domain\'s SQL lives once in src/core/engine-sql/; engine SQL only shrinks (goal (a)).');
     console.error(`See:  ${ANCHOR}`);
     console.error(`check-engine-sql-ratchet: ${violations.length} violation(s)`);
+    if (!rows.some((r) => r.kind === 'malformed')) console.error(shownLine('move new SQL to src/core/engine-sql/, or bun scripts/check-engine-sql-ratchet.ts --prune for stale rows'));
     process.exit(1);
   }
   const methods = rows.filter((r) => r.kind === 'method').length;

@@ -47,6 +47,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { shownLine } from './lib/check-shown.ts';
 
 const FIXTURE_ROOT = process.env.GBRAIN_GUARD_ROOT;
 const ROOT = FIXTURE_ROOT ?? gitOut(['rev-parse', '--show-toplevel'], process.cwd())?.trim() ?? process.cwd();
@@ -253,6 +254,7 @@ function baseBaselineText(): { text: string | null; source: string } {
   return { text, source: text === null ? `${source}: no baseline yet (seed)` : source };
 }
 
+const repoRelative = (abs: string) => relative(ROOT, abs).replace(/\\/g, '/');
 const keyOf = (path: string, name: string) => `${path}\t${name}`;
 const normalized = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -265,7 +267,7 @@ const normalized = (s: string) => s.replace(/\s+/g, ' ').trim();
  */
 function moveNormalized(text: string, path: string): string {
   const resolved = text.replace(/(['"])(\.\.?\/[^'"\n]*)\1/g, (_m, q: string, spec: string) =>
-    `${q}@${relative(ROOT, resolve(dirname(join(ROOT, path)), spec))}${q}`);
+    `${q}@${repoRelative(resolve(dirname(join(ROOT, path)), spec))}${q}`);
   return normalized(resolved).replace(/^export /, '');
 }
 
@@ -286,7 +288,7 @@ function preambleOf(text: string): string {
 function main(): number {
   const t0 = performance.now();
   const args = process.argv.slice(2);
-  const measured = srcFiles(ROOT).flatMap((f) => measureSource(relative(ROOT, f), readFileSync(f, 'utf8')));
+  const measured = srcFiles(ROOT).flatMap((f) => measureSource(repoRelative(f), readFileSync(f, 'utf8')));
   const byKey = new Map(measured.map((m) => [keyOf(m.path, m.name), m]));
   const problems: string[] = [];
   if (!existsSync(BASELINE)) {
@@ -388,6 +390,7 @@ function main(): number {
     console.error(`      a justified exception edits ${BASELINE_REL} with an issue/TODO id in the justification.`);
     console.error(`See:  ${ANCHOR}`);
     console.error(`function-size: ${problems.length} violation(s); ${overLimit} over-limit function(s), ${rows.length} baseline row(s), base: ${base.source}, ${seconds}s`);
+    if (!problems.some((p) => / malformed row | is missing the header /.test(p))) console.error(shownLine(`split the function or edit its row in ${BASELINE_REL}, then bun run check:function-size`));
     return 1;
   }
   console.log(`OK: function sizes within ${BASELINE_REL} (${overLimit} over-limit function(s) baselined, ${raises.length} raise(s), base: ${base.source}, ${seconds}s)`);

@@ -11,7 +11,8 @@ import { readDecideConfig, providerKind } from '../ai/decide/config.ts';
 import { hasTypesafeKey } from '../ai/decide/index.ts';
 import { CONFLICT_MIN_COSINE } from '../ai/decide/conflict.ts';
 import { REVIEW_WITHDRAW_KEY, reviewWithdrawOn } from './withdrawal.ts';
-import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { privateProvenanceFilterUnderPolicy } from '../search/private-visibility.ts';
 
 export const SIMILAR_ACTIVE_LIMIT = 5;
 
@@ -60,8 +61,9 @@ export async function similarActiveAfterForget(engine: BrainEngine, opts: {
          ON c.source_id = n.source_id AND c.entity_slug IS NOT DISTINCT FROM n.entity_slug AND c.visibility = n.visibility AND c.id <> n.id
       WHERE n.id = $1 AND n.source_id = $2
         AND c.expired_at IS NULL AND (c.valid_until IS NULL OR c.valid_until > now())
+        AND ${projectionEligibleSql('facts', 'c', undefined)}
         AND c.embedding IS NOT NULL AND c.embedding_model = n.embedding_model
-        AND ($3::boolean = false OR c.visibility = 'world')${opts.excludePrivate ? ` AND ${privateProvenanceFilterFragment('c')}` : ''}
+        AND ($3::boolean = false OR c.visibility = 'world')${opts.excludePrivate ? ` AND ${privateProvenanceFilterUnderPolicy('c')}` : ''}
         AND (1 - (c.embedding <=> n.embedding)) >= $4
       ORDER BY c.embedding <=> n.embedding, c.id
       LIMIT $5`,

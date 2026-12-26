@@ -7,7 +7,7 @@
  * the loud warning) and the read half (configAllowsUnverifiedRemote).
  */
 import { describe, test, expect } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,23 +39,21 @@ async function captureLog(fn: () => Promise<void>): Promise<string> {
 }
 
 describe('config set — file-plane bootstrap hook-lane keys [D18]', () => {
-  test('push.allow_unverified_remote: set true → file plane + loud warning; read half sees it; set false unsets', async () => {
+  test('push.allow_unverified_remote: set true → file plane, and says what stops; read half sees it; set false unsets', async () => {
     const parent = mkdtempSync(join(tmpdir(), 'gb-cfg-plane-'));
     await withEnv({ GBRAIN_HOME: parent }, async () => {
       const out = await captureLog(() => runConfig(noEngine, ['set', 'push.allow_unverified_remote', 'true']));
       expect(out).toContain('file plane');
-      // Every enable warns loudly — the override trusts the remote on the user's word.
-      expect(out).toContain('WARNING');
-      expect(out).toContain('SKIP repo-visibility verification');
+      expect(out).toContain('no longer check whether the remote is public');
       const cfgPath = join(parent, '.gbrain', 'config.json');
       const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as { push?: { allow_unverified_remote?: boolean } };
       expect(cfg.push?.allow_unverified_remote).toBe(true);
       // The engine-free read half (detached push children) sees the same file.
       expect(configAllowsUnverifiedRemote()).toBe(true);
 
-      // set false → off, and no warning banner.
+      // set false → off, and nothing more to say.
       const out2 = await captureLog(() => runConfig(noEngine, ['set', 'push.allow_unverified_remote', 'false']));
-      expect(out2).not.toContain('WARNING');
+      expect(out2).not.toContain('no longer check');
       expect(configAllowsUnverifiedRemote()).toBe(false);
     });
   });
@@ -254,9 +252,10 @@ describe('config set — vendor API keys are FILE-plane canonical', () => {
  * Enabling requires the gbrain-authored disclosure stamp (a separate 0600
  * file the external memorable CLI has never written — it full-file-rewrites
  * config.json, so a config-key stamp could be forged by habit, lost to a
- * rewrite race, or resurrected after revocation). Under bun test stdin is not
- * a TTY, so the non-interactive posture is what these tests exercise:
- * refuse without --yes, consent with it.
+ * rewrite race, or resurrected after revocation). captureAll pins stdin to
+ * non-TTY, so the non-interactive posture is what these tests exercise:
+ * refuse without --yes, consent with it. Under a terminal the gate would
+ * otherwise prompt on stdin and the test would wait for an answer.
  */
 import {
   memorableConsentPath,
@@ -268,9 +267,11 @@ async function captureAll(fn: () => Promise<void>): Promise<{ out: string; err: 
   const origLog = console.log;
   const origErr = console.error;
   const origExit = process.exit;
+  const origStdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   let out = '';
   let err = '';
   let exitCode: number | null = null;
+  Object.defineProperty(process.stdin, 'isTTY', { value: false, configurable: true });
   console.log = (...a: unknown[]) => { out += a.map(String).join(' ') + '\n'; };
   console.error = (...a: unknown[]) => { err += a.map(String).join(' ') + '\n'; };
   process.exit = ((code?: number) => { exitCode = code ?? 0; throw new Error(`__exit_${code}`); }) as never;
@@ -282,6 +283,8 @@ async function captureAll(fn: () => Promise<void>): Promise<{ out: string; err: 
     console.log = origLog;
     console.error = origErr;
     process.exit = origExit;
+    if (origStdinTTY) Object.defineProperty(process.stdin, 'isTTY', origStdinTTY);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
   }
   return { out, err, exitCode };
 }
@@ -413,6 +416,8 @@ describe('config set — self_upgrade.* keys are FILE-plane canonical (#5489)', 
   const VALID_CASES: ReadonlyArray<{ leaf: string; raw: string; stored: unknown }> = [
     { leaf: 'mode', raw: 'auto', stored: 'auto' },
     { leaf: 'mode', raw: 'off', stored: 'off' },
+    { leaf: 'channel', raw: 'stable', stored: 'stable' },
+    { leaf: 'channel', raw: 'latest', stored: 'latest' },
     { leaf: 'mode_prompted', raw: 'false', stored: false },
     { leaf: 'mode_prompted', raw: 'yes', stored: true },
     { leaf: 'quiet_hours', raw: '{"start":1,"end":5,"tz":"UTC"}', stored: { start: 1, end: 5, tz: 'UTC' } },
@@ -425,6 +430,9 @@ describe('config set — self_upgrade.* keys are FILE-plane canonical (#5489)', 
     { leaf: 'failed_versions', raw: '0.57.1, v0.57.1.0', stored: ['0.57.1.0'] },
     { leaf: 'last_check_ts', raw: '1790000000000', stored: 1790000000000 },
     { leaf: 'last_applied_version', raw: '0.57.1.0', stored: '0.57.1.0' },
+    { leaf: 'autopilot_launcher', raw: 'external', stored: 'external' },
+    { leaf: 'serve_launcher', raw: 'external', stored: 'external' },
+    { leaf: 'worker_launcher', raw: 'external', stored: 'external' },
   ];
 
   test('the cases cover every registered self_upgrade.* key', async () => {
@@ -448,6 +456,19 @@ describe('config set — self_upgrade.* keys are FILE-plane canonical (#5489)', 
       });
     });
   }
+
+  test('self_upgrade.worker_launcher rejects values other than external', async () => {
+    const parent = mkdtempSync(join(tmpdir(), 'gb-cfg-selfup-worker-'));
+    try {
+      await withEnv({ GBRAIN_HOME: parent }, async () => {
+        const result = await captureAll(() => runConfig(noEngine, ['set', 'self_upgrade.worker_launcher', 'systemd']));
+        expect(result.exitCode).toBe(1);
+        expect(result.err).toContain('must be external');
+      });
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
 
   test('the readers see the new mode: startup check, doctor, and unset restores the notify default', async () => {
     const parent = mkdtempSync(join(tmpdir(), 'gb-cfg-selfup-read-'));
@@ -554,6 +575,8 @@ describe('config set — self_upgrade.* keys are FILE-plane canonical (#5489)', 
   const INVALID_CASES: ReadonlyArray<{ leaf: string; raw: string }> = [
     { leaf: 'mode', raw: 'yes' },
     { leaf: 'mode', raw: 'Auto' },
+    { leaf: 'channel', raw: 'beta' },
+    { leaf: 'channel', raw: 'Stable' },
     { leaf: 'mode_prompted', raw: 'maybe' },
     { leaf: 'quiet_hours', raw: 'not-json' },
     { leaf: 'quiet_hours', raw: '[1,5]' },

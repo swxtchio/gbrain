@@ -17,13 +17,14 @@ import { assertManagedFilesystemWrite } from './persistence/filesystem-guard.ts'
  */
 import { execFileSync } from './spawn.ts';
 import { lstatSync, existsSync, readdirSync } from 'fs';
-import { isAbsolute, join } from 'path';
+import { dirname, isAbsolute, join } from 'path';
 import { isInternalUrl } from './url-safety.ts';
 import { execFileBounded } from './bounded-child-exec.ts';
 import { gitChildEnv } from './git-env.ts';
 import { GIT_SSRF_FLAGS, GIT_SSRF_SUBCOMMAND_FLAGS, GIT_ENV, GIT_ENV_AUTH, durableSsrfFlags } from './git-transport.ts';
 export { GIT_SSRF_FLAGS, GIT_SSRF_SUBCOMMAND_FLAGS, buildGitEnv, GIT_ENV, GIT_ENV_AUTH, durableSsrfFlags } from './git-transport.ts';
 import { pullShared, acquireCommitLockAsync } from './git/commit-push.ts';
+import { adoptSameContent, blockedFiles, blockedNextStep, blockedReason, FAST_FORWARD, sparseRefusal, type BlockedFiles } from './git/fast-forward.ts';
 
 export type RemoteUrlErrorCode =
   | 'invalid_url'
@@ -97,13 +98,24 @@ export interface CloneOpts {
   depth?: number; // default 1; 0 means full clone
   branch?: string;
   timeoutMs?: number; // default 600_000 (10 min)
+  /**
+   * Keep git-lfs from downloading, in this clone and every later git command in it: the repository's own .lfsconfig
+   * picks the LFS endpoint, outside the URL gate. Written to the clone's .git/config, which outranks .lfsconfig;
+   * hooks are off too, so git-lfs's pre-push hook never asks that endpoint on a push.
+   */
+  skipLfs?: boolean;
 }
+
+/** `git clone` options that write the skipLfs lock-down into the clone's own .git/config. */
+export const LFS_OFF_CLONE_CONFIG = ['--config', 'lfs.fetchexclude=*', '--config', 'core.hooksPath=/dev/null', '--config', 'lfs.locksverify=false'] as const;
 
 export class GitOperationError extends Error {
   constructor(
     public op: 'clone' | 'pull' | 'fetch' | 'remote_get_url',
     message: string,
     public cause?: unknown,
+    /** The local files that kept a fetched pull from moving the checkout. */
+    public blocked?: BlockedFiles,
   ) {
     super(message);
     this.name = 'GitOperationError';
@@ -163,6 +175,7 @@ export function cloneRepo(url: string, destDir: string, opts: CloneOpts = {}): v
   if (opts.branch) {
     args.push('--branch', opts.branch);
   }
+  if (opts.skipLfs) args.push(...LFS_OFF_CLONE_CONFIG);
   args.push(url, destDir);
 
   try {
@@ -215,14 +228,54 @@ export async function pullRepo(repoPath: string, opts: { timeoutMs?: number; sig
     return fail((e as Error).message, opts.signal?.aborted ? Object.assign(new Error('pull stopped'), { code: 'ABORT_ERR' }) : e);
   }
   try {
-    const merge = await execFileBounded('git', ['-C', repoPath, '-c', 'core.hooksPath=/dev/null', '-c', 'merge.autoStash=false', 'merge', '--ff-only', '--quiet', '@{upstream}'], {
+    const move = () => execFileBounded('git', ['-C', repoPath, '-c', 'core.hooksPath=/dev/null', '-c', 'merge.autoStash=false', ...FAST_FORWARD, '--quiet', '@{upstream}'], {
       timeout: opts.timeoutMs ?? 300_000,
       env: gitChildEnv({ ...GIT_ENV }),
       signal: opts.signal,
     });
-    if (merge.error) fail(merge.stderr.trim() || merge.error.message, merge.error);
+    const kept = sparseRefusal(repoPath, '@{upstream}');
+    let merge = kept ? { error: new Error('git pull refused'), stdout: '', stderr: kept } : await move();
+    const undo = merge.error && !kept && !opts.signal?.aborted ? adoptSameContent(repoPath, merge.stderr, '@{upstream}') : null;
+    if (undo) {
+      merge = await move();
+      if (merge.error) undo();
+    }
+    if (merge.error) {
+      const blocked = blockedFiles(repoPath, merge.stderr, '@{upstream}');
+      if (!blocked) fail(merge.stderr.trim() || merge.error.message, merge.error);
+      else throw new GitOperationError('pull', `git pull did not move ${repoPath}: ${blockedReason(blocked)}. ${blockedNextStep(blocked)}`, merge.error, blocked);
+    }
   } finally {
     await lock.release();
+  }
+}
+
+/**
+ * Deepen a shallow clone with the same SSRF-defensive flags and no-prompt env
+ * as `pullRepo` (`durableSsrfFlags()`, `GIT_SSRF_SUBCOMMAND_FLAGS`, `GIT_ENV`).
+ * Throws `GitOperationError('fetch', ...)` on failure (abort/timeout recognized
+ * by `isStoppedGitPull`).
+ */
+export async function deepenShallowRepo(
+  repoPath: string,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  assertManagedFilesystemWrite(repoPath);
+  const fetch = await execFileBounded(
+    'git',
+    ['-C', repoPath, ...durableSsrfFlags(), 'fetch', ...GIT_SSRF_SUBCOMMAND_FLAGS, '--unshallow'],
+    {
+      timeout: opts.timeoutMs ?? 300_000,
+      env: gitChildEnv({ ...GIT_ENV }),
+      signal: opts.signal,
+    },
+  );
+  if (fetch.error) {
+    throw new GitOperationError(
+      'fetch',
+      `git fetch --unshallow failed in ${repoPath}: ${fetch.stderr.trim() || fetch.error.message}`,
+      fetch.error,
+    );
   }
 }
 
@@ -341,6 +394,20 @@ export function validateRepoState(
  * `addSource` (#2707) to validate `--path` at registration time instead of
  * deferring the failure to the first sync.
  */
+/** Whether `dir` or any directory above it has a `.git` entry (read from the filesystem, no Git process). */
+export function underGitCheckout(dir: string): boolean {
+  for (let current = dir; ; current = dirname(current)) {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the second segment is the fixed name '.git'; this only checks for its existence while walking up from a registered source root.
+    if (existsSync(join(current, '.git'))) return true;
+    if (current === dirname(current)) return false;
+  }
+}
+
+/** GST-2732: a path counts as a plain folder only when neither Git nor the filesystem places it in a checkout, the test sync applies. */
+export function inGitCheckout(path: string): boolean {
+  return underGitCheckout(path) || isInsideGitRepo(path);
+}
+
 export function isInsideGitRepo(path: string): boolean {
   try {
     execFileSync('git', ['-C', path, 'rev-parse', '--show-toplevel'], {
@@ -487,6 +554,7 @@ export type PullOutcome =
   | { status: 'advanced'; from: string; to: string }
   | { status: 'skipped_dirty' }
   | { status: 'skipped_busy' }
+  | { status: 'blocked'; blocked: BlockedFiles; detail: string }
   | { status: 'conflict_aborted'; detail: string };
 
 /** How `divergenceSafePull` reconciles local commits with origin (#5429): `sources.config.pull_strategy`, default `rebase`. */
@@ -509,6 +577,8 @@ export function pullStrategyOf(config: Record<string, unknown> | null | undefine
  *
  *  - Any local edit → `skipped_dirty` (the unattended rule: never move files
  *    under a writer mid-edit), checked before and again under the lock.
+ *  - The incoming commits hold a file where this machine has its own ignored
+ *    one → `blocked`, with the file named; nothing changed.
  *  - Another writer holds the lock → `skipped_busy`; the next run catches up.
  *  - Both sides changed a file → `conflict_aborted`; nothing changed.
  *
@@ -525,6 +595,9 @@ export function divergenceSafePull(
   try {
     const r = pullShared(repoPath, { requireClean: true, remoteBranch: branch, fetchTimeoutMs: opts.timeoutMs ?? 300_000 });
     if (r.status === 'advanced') return { status: 'advanced', from: r.from!, to: r.to! };
+    if (r.status === 'lagging' && r.blocked_files?.local_only.length) {
+      return { status: 'blocked', blocked: r.blocked_files, detail: `pull on ${branch} did not move ${repoPath}: ${r.reason}. ${blockedNextStep(r.blocked_files)}` };
+    }
     if (r.status === 'skipped_dirty' || r.status === 'lagging') return { status: 'skipped_dirty' };
     return { status: 'up_to_date' };
   } catch (e) {

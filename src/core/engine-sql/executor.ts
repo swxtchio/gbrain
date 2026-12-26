@@ -39,6 +39,9 @@ import type { SqlFragment } from './fragment.ts';
 
 export type Row = Record<string, unknown>;
 
+/** What a read that master ran as `engine.executeRaw` needs: the raw path alone, so an engine can pass itself (instance wrappers, request abort and retry stay with it). */
+export type RawQuery = Pick<SqlExecutor, 'executeRaw'>;
+
 /** EO18 result envelope. `affectedRows` is 0 when the driver reports no count. */
 export interface ExecResult<R = Row> {
   rows: R[];
@@ -49,6 +52,10 @@ export interface QueryOpts {
   signal?: AbortSignal;
 }
 
+export interface RawQueryOpts extends QueryOpts {
+  jitOff?: boolean;
+}
+
 /**
  * Engine differences a domain must branch on, stated as capabilities rather
  * than `if (dialect === ...)` (docs/designs/refactor-wave-1/w1-inventory.md).
@@ -57,8 +64,9 @@ export interface DialectCapabilities {
   /**
    * Upper bound on bind parameters one batched write statement may carry.
    * PGLite's parameter bridge corrupts the session past the signed int16
-   * ceiling (32,767), so PGLite batches below 30,000. Postgres never batched
-   * on master: `Infinity` keeps one statement per write.
+   * ceiling (32,767), so PGLite batches below 30,000. Postgres's wire protocol
+   * counts binds in a uint16 and the driver refuses 65,534 or more
+   * (MAX_PARAMETERS_EXCEEDED), so Postgres batches at 65,533.
    */
   readonly maxBindParamsPerStatement: number;
   /**
@@ -84,7 +92,7 @@ export interface SqlExecutor {
   /** `query` over a composed fragment. */
   run<R = Row>(fragment: SqlFragment, opts?: QueryOpts): Promise<ExecResult<R>>;
   /** Master's `engine.executeRaw` path (Postgres counts the `raw` gauge). Rows only. */
-  executeRaw<R = Row>(sql: string, params?: unknown[], opts?: QueryOpts): Promise<R[]>;
+  executeRaw<R = Row>(sql: string, params?: unknown[], opts?: RawQueryOpts): Promise<R[]>;
   /** Master's direct `conn.unsafe(sql, params)` path (default driver options, no gauge). */
   unsafe<R = Row>(sql: string, params: readonly unknown[]): Promise<ExecResult<R>>;
   /** BEGIN on a root handle, a savepoint inside a transaction. */

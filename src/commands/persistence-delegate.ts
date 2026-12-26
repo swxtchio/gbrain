@@ -5,11 +5,12 @@ import type { EngineConnectOptions } from '../core/engine-connect.ts';
 import { OperationError } from '../core/ops/contract.ts';
 import { finishCliTeardown, noteRenderedErrorCode, setCliExitVerdict, writeStdoutFinal } from '../core/cli-force-exit.ts';
 import { maybeDelegateLocalOperation } from '../core/persistence/local-client.ts';
-import { PersistenceIpcTransportError } from '../core/persistence/ipc.ts';
+import { isPersistenceIpcMutation, PersistenceIpcTransportError } from '../core/persistence/ipc.ts';
+import { DEFAULT_READ_WALLCLOCK_MS } from '../core/cli-socket/protocol.ts';
 import { RemoteMcpError } from '../core/remote-mcp-error.ts';
 import { getCliOptions } from '../core/cli-options.ts';
 import { PENDING_WRITE_EXIT_CODE } from '../core/exit-codes.ts';
-import { acceptPendingRequested, pendingReceiptOf, pollCommand, WRITE_EXIT_DOCS, writeErrorExitCode } from '../core/persistence/write-wait.ts';
+import { acceptPendingCovers, acceptPendingRequested, pendingReceiptOf, pollCommand, WRITE_EXIT_DOCS, writeErrorExitCode } from '../core/persistence/write-wait.ts';
 import { cliRenderContext, toAgentError } from '../core/agent-output.ts';
 import { cliCommandOf } from '../cli/cli-error.ts';
 
@@ -45,6 +46,7 @@ export async function reportPersistenceCliError(error: unknown, json = false,
   if (pending) {
     console.error(`Poll: ${poll}`);
     if (!acceptPending) console.error(`Exit ${PENDING_WRITE_EXIT_CODE}: accepted, not yet committed. Wait longer with --wait <seconds>, or pass --accept-pending to exit 0 (${WRITE_EXIT_DOCS}).`);
+    else if (!acceptPendingCovers(pending)) console.error(`Exit ${PENDING_WRITE_EXIT_CODE}: accepted, but queued for an owner host that runs no consumer and has been quiet past the stale window (the receipt's diagnostic.owner); --accept-pending does not cover it. Run gbrain doctor --only owner_host_stale --json (${WRITE_EXIT_DOCS}).`);
   }
   setCliExitVerdict(writeErrorExitCode(error, acceptPending));
   return true;
@@ -55,20 +57,44 @@ export async function runDelegatedCliOperation(
   operation: string,
   params: Record<string, unknown>,
   config: GBrainConfig | null,
-  options: { brain?: string | null; timeoutMs?: number },
+  options: { brain?: string | null; timeoutMs?: number; room?: string; emitResponseMeta?: (key: string, value: unknown) => void },
   render: (operation: string, result: unknown, params: Record<string, unknown>) => string,
 ): Promise<boolean> {
   try {
-    const delegated = await maybeDelegateLocalOperation(operation, params, config, options);
+    const delegated = await maybeDelegateLocalOperation(operation, params, config, { ...options, refuseEnvMismatch: true,
+      ...(options.timeoutMs === undefined && !isPersistenceIpcMutation(operation) ? { timeoutMs: DEFAULT_READ_WALLCLOCK_MS } : {}) });
     if (!delegated.handled) return false;
-    const output = render(operation, delegated.result, params);
+    if (options.room !== undefined) return await printDelegatedRoom(operation, delegated, options.room, params, render);
+    if (delegated.meta?.retrieval) options.emitResponseMeta?.('retrieval', delegated.meta.retrieval);
+    const { result, stderr } = delegated.meta
+      ? (await import('../cli/op-notices.ts')).withDelegatedMeta(operation, delegated.result, delegated.meta, params.json === true) : { result: delegated.result };
+    const output = (await import('../cli/guest-lines.ts')).withGuestLines(operation, result, params, render(operation, result, params));
     if (output) await writeStdoutFinal(output);
+    if (stderr) process.stderr.write(stderr);
     if ((delegated.result as { status?: unknown } | null)?.status === 'error') setCliExitVerdict(1);
+    if (operation === 'delete_page') (await import('../cli/cli-error.ts')).markUnfinishedPurge(delegated.result);
+    if (operation === 'entity') (await import('../cli/entity-format.ts')).markEntityMiss(operation, delegated.result);
     return true;
   } catch (error) {
     if (await reportPersistenceCliError(error, params.json === true)) return true;
     throw error;
   }
+}
+
+/** GBRA-498: a delegated answer for --room: the owner's marks (or every item unknown), the notices, then the room summary. */
+async function printDelegatedRoom(operation: string, delegated: { result: unknown; room?: { meta: unknown; notices: unknown[]; call_notices?: unknown } }, room: string,
+  params: Record<string, unknown>, render: (operation: string, result: unknown, params: Record<string, unknown>) => string): Promise<true> {
+  const roomCli = await import('../cli/room.ts');
+  const marked = await roomCli.delegatedRoom(operation, delegated, room);
+  const { applyCliOpNotices, withRenderedNotices } = await import('../cli/op-notices.ts');
+  const own = applyCliOpNotices(roomCli.cliRoomResult(marked, params.json === true), params.json === true, { op: operation, retrieval: null });
+  const { result, stderr } = withRenderedNotices(own, delegated.room?.call_notices, params.json === true);
+  const output = (await import('../cli/guest-lines.ts')).withGuestLines(operation, result, params, render(operation, result, params));
+  if (output) await writeStdoutFinal(output);
+  if (stderr) process.stderr.write(stderr);
+  if (params.json !== true) process.stderr.write(roomCli.roomSummaryLine(marked.meta));
+  if ((marked.result as { status?: unknown } | null)?.status === 'error') setCliExitVerdict(1);
+  return true;
 }
 
 export async function runDeferredPersistenceCommand(
@@ -78,7 +104,9 @@ export async function runDeferredPersistenceCommand(
 ): Promise<void> {
   // A3: refusing to remove or archive the default source is invalid input (exit 2), as on
   // the unmanaged lane; the write lane's verdict would be 1.
-  if (command === 'sources' && ['remove', 'archive', 'purge'].includes(args[0] ?? '') && args[1] === 'default') {
+  const { firstPositionalArg } = await import('./dry-run-args.ts');
+  const lifecycleValued = new Set(['--request-id', '--expected-incarnation', '--brain']);
+  if (command === 'sources' && ['remove', 'archive', 'purge'].includes(args[0] ?? '') && firstPositionalArg(args.slice(1), lifecycleValued) === 'default') {
     const { exitCliError, usageError } = await import('../cli/cli-error.ts');
     exitCliError(usageError('The default source cannot be removed or archived.',
       'The default source holds the brain\'s primary pages and always stays registered; remove or archive a named source instead.',

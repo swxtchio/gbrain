@@ -9,6 +9,7 @@ import type { BrainEngine } from '../engine.ts';
 import { readJournalLimits } from './limits.ts';
 import { beforeStageCopyPath, hashDescriptor, streamingStagePath, validateBeforeStagePath } from './large-file.ts';
 import { declarePersistenceProtocol } from './protocol.ts';
+import { assertRecoveryVersion } from './recovery-version.ts';
 
 export interface RecoveryStagingFile { path: string; hash: string; bytes: number }
 /**
@@ -112,14 +113,17 @@ export function cleanupRecoveryStaging(record: StagedRecovery, opts: { keepBefor
 }
 
 /**
- * Recovery's restoration of a version 3 record: the verified copy of the prior file is renamed over the canonical
+ * Recovery's restoration of a file record whose prior is staged (`staging.before`, a prior over the single-string
+ * ceiling): the verified copy of the prior file is renamed over the canonical
  * path with its recorded mode. A missing copy refuses (`unexpected_staging_bytes`): the bytes cannot be guessed.
+ * `beforeRename` runs once the copy is verified, right before the rename, and stops it by throwing.
  */
-export function restoreBeforeStage(record: StagedRecovery & { mode: number | null }, boundary?: (phase: 'file_replaced' | 'directory_flushed') => void): void {
+export function restoreBeforeStage(record: StagedRecovery & { mode: number | null }, boundary?: (phase: 'file_replaced' | 'directory_flushed') => void, beforeRename?: () => void): void {
   const stage = record.staging?.before;
   if (!stage || !stages(record).includes(stage)) throw blocked();
   const restored = withVerifiedStage(stage, fd => {
     if (record.mode !== null) fchmodSync(fd, record.mode);
+    beforeRename?.();
     renameSync(stage.path, record.path);
   });
   if (!restored) throw blocked();
@@ -140,11 +144,12 @@ export function discardStreamingStage(record: StagedRecovery): void {
 /**
  * A version 2 mirror record's forward publication (effect-recovery.ts): its verified publication stage, streamed from
  * the page's segments, is renamed over the canonical path. A missing stage refuses (`unexpected_staging_bytes`).
+ * `beforeRename` runs once the stage is verified, right before the rename, and stops it by throwing.
  */
-export function publishStreamedStage(record: StagedRecovery): void {
+export function publishStreamedStage(record: StagedRecovery, beforeRename?: () => void): void {
   const stage = record.staging?.publication;
   if (!stage || !stages(record).includes(stage)) throw blocked();
-  if (!withVerifiedStage(stage, () => renameSync(stage.path, record.path))) throw blocked();
+  if (!withVerifiedStage(stage, () => { beforeRename?.(); renameSync(stage.path, record.path); })) throw blocked();
   flushDirectory(dirname(record.path));
 }
 
@@ -181,7 +186,7 @@ function upgradeFileStaging(record: StoredFileRecovery, mode: 'restore' | 'forwa
   return changed ? { ...record, staging } : record;
 }
 
-/** Old records remain readable; reserve new names before an old recovery writes. */
+/** Old records remain readable; reserve new names before an old recovery writes. A newer record is refused unchanged (recovery-version.ts). */
 export async function upgradeRecoveryStaging(engine: BrainEngine, table: 'persistence_requests' | 'persistence_effects',
   id: string | number, worktreeId: string, mode: 'restore' | 'forward'): Promise<void> {
   const limits = await readJournalLimits(engine);
@@ -190,9 +195,10 @@ export async function upgradeRecoveryStaging(engine: BrainEngine, table: 'persis
     await declarePersistenceProtocol(tx);
     await tx.executeRaw("SELECT set_config('synchronous_commit','on',true),set_config('lock_timeout','1s',true),set_config('statement_timeout','5s',true)");
     const counters = await lockCounters(tx, ['brain', `worktree:${worktreeId}`]);
-    const [row] = await tx.executeRaw<{ recovery_bytes: number | string; recovery: StoredRecovery | null }>(
-      `SELECT recovery,recovery_bytes FROM ${table} WHERE id=$1 FOR UPDATE`, [id]);
+    const [row] = await tx.executeRaw<{ recovery_bytes: number | string; recovery: StoredRecovery | null; source_id: string }>(
+      `SELECT recovery,recovery_bytes,source_id FROM ${table} WHERE id=$1 FOR UPDATE`, [id]);
     if (!row?.recovery) return;
+    assertRecoveryVersion(table, row.recovery, row.source_id);
     const record = row.recovery;
     const prior = 'files' in record ? record.files : [record];
     const files = prior.map(file => upgradeFileStaging(file, mode));

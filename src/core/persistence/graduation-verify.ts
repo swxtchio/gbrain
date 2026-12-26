@@ -8,6 +8,7 @@
  */
 import type { BrainEngine } from '../engine.ts';
 import { OperationError } from '../ops/contract.ts';
+import { sqlEngineKind } from '../sql-engine-kind.ts';
 import { admitWriteInTransaction, type WriteAdmission } from './journal.ts';
 import type { Principal, WriteAuthority } from './model.ts';
 import { readManagedMode } from './managed-mode.ts';
@@ -256,7 +257,7 @@ export async function replayProbe(target: BrainEngine, requestId: string, caller
     });
   } catch (error) {
     if (error instanceof ReplayRollback) return error.result;
-    if (error instanceof OperationError && error.code === 'permission_denied') return { status: 'not_available', reason: 'revoked_principal' };
+    if (error instanceof OperationError && (error.code === 'permission_denied' || error.code === 'access_member_disabled')) return { status: 'not_available', reason: 'revoked_principal' };
     if (error instanceof OperationError && error.code === 'source_changed') return { status: 'not_available', reason: 'source_changed' };
     return { status: 'failed', requestId, detail: `Admission refused the replay: ${message(error)}` };
   }
@@ -279,7 +280,7 @@ async function chooseReplay(e: GraduationEngines, ctx: VerifyContext): Promise<R
 export async function verifyGraduation(e: GraduationEngines, ctx: VerifyContext): Promise<VerifyResult> {
   const failures: VerifyFailure[] = [];
   const batchRows = ctx.batchRows ?? DEFAULT_DIGEST_BATCH_ROWS;
-  for (const [engine, kind] of [[e.source, e.source.kind], [e.target, e.target.kind]] as const) {
+  for (const [engine, kind] of [[e.source, sqlEngineKind(e.source.kind, 'graduation verify')], [e.target, sqlEngineKind(e.target.kind, 'graduation verify')]] as const) {
     try { await assertRelationSet(engine, kind, ctx.inventory); }
     catch (error) { failures.push({ relation: `(${kind} schema)`, kind: 'relation_set', detail: message(error) }); }
   }

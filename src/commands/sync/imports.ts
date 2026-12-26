@@ -7,7 +7,6 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { AbortError } from '../../core/abort-check.ts';
 import { importCompanyBrainFile } from '../../core/company-brain/profile.ts';
-import { loadConfig } from '../../core/config.ts';
 import { serr } from '../../core/console-prefix.ts';
 import { createNoopPacer, createDbPacer, observed } from '../../core/db-pacer.ts';
 import type { DbPacer } from '../../core/db-pacer.ts';
@@ -21,6 +20,7 @@ import {
   resolveMaxConnections,
   clampWorkersForConnectionBudget,
   shouldRunParallel,
+  workerDatabaseUrl,
 } from '../../core/sync-concurrency.ts';
 import { isPathSafe } from '../../core/sync-git.ts';
 import { resolveStallAbortSeconds, composeAbortSignals } from '../../core/sync-reconcile.ts';
@@ -30,11 +30,15 @@ import { isWindowsColonTarget } from '../../core/persistence/native-file-target.
 import { ERROR_CATALOGUE } from '../../core/error-catalogue.ts';
 import { enginePoolStats } from '../../core/postgres-engine/pool-stats.ts';
 import type { SyncOpts, SyncResult } from '../sync.ts';
-import { clearLegacyHold, holdRefusedImport, noteScreenedImport, type LegacyHolds } from './holds.ts';
+import { clearLegacyHold, holdClassicFile, holdRefusedImport, noteScreenedImport, type LegacyHolds } from './holds.ts';
+import { classifyClassicFile } from '../../core/classic-file-holds.ts';
 import { partial, markCompleted, noteTypeWarning, maybeYield } from './sync-run.ts';
+import { fileHistory } from './reasons.ts';
 import type { SyncPlan, SyncProgress, SyncRun } from './sync-run.ts';
+import { noteCommittedProgress } from '../../core/forward-progress.ts';
+import { wrapShadowSibling } from '../../shadow/state.ts';
 
-type ImportPlan = Pick<SyncPlan, 'opts' | 'filtered' | 'lastCommit' | 'pin' | 'company' | 'gitContextRoot' | 'syncImportRoot' | 'syncActivePack' | 'holds'>;
+type ImportPlan = Pick<SyncPlan, 'opts' | 'filtered' | 'lastCommit' | 'pin' | 'company' | 'gitContextRoot' | 'syncImportRoot' | 'syncActivePack' | 'holds' | 'reasons'>;
 
 type ImportContext = {
   opts: SyncOpts;
@@ -47,6 +51,7 @@ type ImportContext = {
   progressAt: { last: number };
   progress: SyncProgress;
   holds: LegacyHolds | null;
+  reasons: SyncPlan['reasons'];
 };
 
 /** The add/modify drain. Returns a partial result when the run aborts. */
@@ -57,7 +62,7 @@ export async function runImportsPhase(
   noEmbed: boolean,
 ): Promise<SyncResult | undefined> {
   const { engine, completed } = run;
-  const { filtered, company, gitContextRoot, syncImportRoot, syncActivePack, holds } = plan;
+  const { filtered, company, gitContextRoot, syncImportRoot, syncActivePack, holds, reasons } = plan;
   let { opts } = plan;
   // Process adds and modifies.
   //
@@ -115,7 +120,7 @@ export async function runImportsPhase(
     opts = watchdog.opts;
     const { stallTimer, progressAt } = watchdog;
 
-    const ctx: ImportContext = { opts, company, gitContextRoot, syncRepoPath, syncActivePack, noEmbed, pacer, progressAt, progress, holds };
+    const ctx: ImportContext = { opts, company, gitContextRoot, syncRepoPath, syncActivePack, noEmbed, pacer, progressAt, progress, holds, reasons };
     const aborted = await drainImports(run, plan, ctx, importsToDo, effectiveConcurrency, runParallel, stallTimer);
     if (aborted) return aborted;
 
@@ -265,7 +270,7 @@ export function poolLine(engine: unknown): string {
 /** Core import logic shared by the serial and parallel paths. */
 async function importOnePath(run: SyncRun, ctx: ImportContext, eng: BrainEngine, path: string): Promise<void> {
   const { failedFiles, succeededPaths, pagesAffected, deletedSlugs } = run;
-  const { opts, company, gitContextRoot, syncRepoPath, syncActivePack, noEmbed, pacer, progressAt, progress, holds } = ctx;
+  const { opts, company, gitContextRoot, syncRepoPath, syncActivePack, noEmbed, pacer, progressAt, progress, holds, reasons } = ctx;
   // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- `path` is a git-diff path from the synced repo (repo content can be hostile), but the joined path is checked by isPathSafe(filePath, gitContextRoot) realpath containment below before any read
   const filePath = join(syncRepoPath, path);
   // #5032: Windows cannot store ':' in a file name (it names an alternate data
@@ -276,6 +281,16 @@ async function importOnePath(run: SyncRun, ctx: ImportContext, eng: BrainEngine,
       + `Rename it without ':' on a macOS or Linux checkout and commit, then run gbrain sync${opts.sourceId ? ` --source ${opts.sourceId}` : ''} (${ERROR_CATALOGUE.colon_slug_windows_write_through.docs}).` });
     progressAt.last = Date.now();
     progress.tick(1, `skip:${path}`);
+    return;
+  }
+  // GBRA-133: a symlink, a permission error or a committed file missing from
+  // the working tree is held (re-screened every run), never failed: it stays
+  // out of failedFiles and the auto-skip streak, so it never gates the bookmark.
+  const unreadable = holds?.active && !company ? classifyClassicFile(syncRepoPath, path, gitContextRoot) : null;
+  if (unreadable && await holdClassicFile(eng, holds!, path, unreadable)) {
+    await markCompleted(run, path);
+    progressAt.last = Date.now();
+    progress.tick(1, `held:${path}`);
     return;
   }
   if (!company && !existsSync(filePath)) {
@@ -341,7 +356,7 @@ async function importOnePath(run: SyncRun, ctx: ImportContext, eng: BrainEngine,
     const result = await observed(pacer, () =>
       isImageImportPath(path) && process.env.GBRAIN_EMBEDDING_MULTIMODAL === 'true'
         ? importImageFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId })
-        : company ? importCompanyBrainFile(eng, filePath, opts.sourceId!) : importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack }));
+        : company ? importCompanyBrainFile(eng, filePath, opts.sourceId!) : importFile(eng, filePath, path, { noEmbed, sourceId: opts.sourceId, activePack: syncActivePack, history: fileHistory(reasons, filePath), beforeCommit: run.owed?.record }));
     noteTypeWarning(run, result.type_warning);
     noteScreenedImport(holds, path, result);
     if (await holdRefusedImport(eng, holds, path, filePath, result)) {
@@ -360,6 +375,7 @@ async function importOnePath(run: SyncRun, ctx: ImportContext, eng: BrainEngine,
       // much actually landed before --timeout fired.
       run.filesImported++;
       run.itemRun.succeed();
+      noteCommittedProgress();
       await clearLegacyHold(eng, holds, path);
       // v0.42.x (#1794): checkpoint this path so a kill banks it.
       await markCompleted(run, path);
@@ -381,6 +397,9 @@ async function importOnePath(run: SyncRun, ctx: ImportContext, eng: BrainEngine,
       // status 'skipped' with no error == content_hash short-circuit
       // (already imported, unchanged). It IS done for checkpoint purposes,
       // so mark it completed (matches import-checkpoint's posture).
+      // #12922: retain slug so recovery after an unreadable-tree partial
+      // still extracts any page left stale from the prior aborted run.
+      if (result.slug && !result.skip_reason) run.unchangedSlugs.push(result.slug);
       await clearLegacyHold(eng, holds, path);
       await markCompleted(run, path);
     }
@@ -428,12 +447,8 @@ async function drainImports(
   const importOne = (eng: BrainEngine, path: string) => importOnePath(run, ctx, eng, path);
     try {
     if (runParallel) {
-      // A1 (v0.22.13): use engine.kind discriminator instead of config?.engine
-      // string compare or constructor.name sniff. Q3: belt-and-suspenders fall
-      // back to serial when database_url is unset, so we never crash on a null
-      // assertion if config is missing.
-      const config = loadConfig();
-      if (engine.kind === 'pglite' || !config?.database_url) {
+      const databaseUrl = workerDatabaseUrl(engine);
+      if (!databaseUrl) {
         for (const path of importsToDo) {
           // v0.41.13.0 (T2 / D-V3-2): per-iteration abort check. PGLite
           // serial fallback inside the parallel branch (database_url unset).
@@ -445,10 +460,10 @@ async function drainImports(
         }
       } else {
         const { PostgresEngine } = await import('../../core/postgres-engine.ts');
-        const { connectWithRetry, resolvePoolSize } = await import('../../core/db.ts');
+        const { connectWithRetry: connect, resolvePoolSize } = await import('../../core/db.ts');
+        const connectWithRetry = (await import('../../core/postgres-engine/worker-database.ts')).connectWorkersOf(engine, connect);
         const workerPoolSize = Math.min(2, resolvePoolSize(2));
         const workerCount = Math.min(effectiveConcurrency, importsToDo.length);
-        const databaseUrl = config.database_url;
 
         // Q4 (v0.22.13): banner on stderr so stdout stays clean for --json.
         serr(`  Parallel sync: ${workerCount} workers for ${importsToDo.length} files`);
@@ -462,26 +477,35 @@ async function drainImports(
           for (let i = 0; i < workerCount; i++) {
             const eng = new PostgresEngine();
             await connectWithRetry(eng, { database_url: databaseUrl, poolSize: workerPoolSize }, { retryConnectTimeout: true });
-            workerEngines.push(eng);
+            workerEngines.push(wrapShadowSibling(engine, eng)); // shadow mode samples, follows and observes a worker's writes as the primary's
           }
 
           // Atomic queue index — JS is single-threaded; the read-then-increment
           // happens between awaits, so no lock is needed.
           let queueIndex = 0;
-          await Promise.all(
+          let stopWorkers = false;
+          // Every worker finishes its file before any pool closes, even when one fails (runImport does the same): a failed worker stops the others taking new files.
+          const outcomes = await Promise.allSettled(
             workerEngines.map(async (eng) => {
-              while (true) {
-                // v0.41.13.0 (T2 / D-V3-2): per-iteration abort check.
-                // Each worker exits its while loop cleanly when --timeout
-                // fires. In-flight importOnePath() calls complete
-                // naturally (no mid-transaction kill).
-                if (opts.signal?.aborted || run.checkpointDead) break;
-                const idx = queueIndex++;
-                if (idx >= importsToDo.length) break;
-                await importOne(eng, importsToDo[idx]);
+              try {
+                while (true) {
+                  // v0.41.13.0 (T2 / D-V3-2): per-iteration abort check.
+                  // Each worker exits its while loop cleanly when --timeout
+                  // fires. In-flight importOnePath() calls complete
+                  // naturally (no mid-transaction kill).
+                  if (opts.signal?.aborted || run.checkpointDead || stopWorkers) break;
+                  const idx = queueIndex++;
+                  if (idx >= importsToDo.length) break;
+                  await importOne(eng, importsToDo[idx]);
+                }
+              } catch (error) {
+                stopWorkers = true;
+                throw error;
               }
             }),
           );
+          const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+          if (failed?.status === 'rejected') throw failed.reason;
         } finally {
           // A2 (v0.22.13): try/finally guarantees connection cleanup even when
           // the worker loop throws (partial connect failure, OOM, mid-import

@@ -119,13 +119,14 @@ describe('loops ops', () => {
 });
 
 describe('think', () => {
-  test('an unusable explicit model is a caller error naming `model`, not --model', async () => {
-    const env = await envelopeOf('think', ctx('http'), { question: 'q', model: 'bogusprovider:foo' });
+  test('an unusable explicit model is a caller error on the local CLI naming --model', async () => {
+    const env = await envelopeOf('think', ctx('cli'), { question: 'q', model: 'bogusprovider:foo' });
     expect(env.code).toBe('invalid_params');
     expect(env.message).toMatch(/not usable.*unknown_provider/);
-    expect(`${env.message} ${env.suggestion}`).not.toMatch(/--model/);
-    expect(env.suggestion).toContain('`model`');
+    expect(env.suggestion).toMatch(/--model/);
   });
+  // GBRA-437 (#9050): a remote caller's unusable model is never an error; the host model answers
+  // with MODEL_OVERRIDE_IGNORED:unusable, pinned on real engines in test/think-remote-model.test.ts.
 });
 
 describe('add_timeline_entry', () => {
@@ -179,6 +180,13 @@ describe('get_write_attribution', () => {
     const cli = await envelopeOf('get_write_attribution', ctx('cli'), { slug: 'notes/x', fact: 1, take: 2 });
     expect(cli.message).toBe('Pass at most one of --fact, --take or --timeline.');
     expect(cli.fix?.argv).toEqual(['gbrain', 'attribution', 'notes/x', '--fact', '1']);
+  });
+
+  test('#11636: the suggestion does not promise a row the fix may not pick', async () => {
+    const cli = await envelopeOf('get_write_attribution', ctx('cli'), { slug: 'notes/x', take: 7, fact: 3 });
+    expect(cli.fix?.argv).toEqual(['gbrain', 'attribution', 'notes/x', '--fact', '3']);
+    expect(cli.suggestion).toContain('attributes one of the rows you named');
+    expect(cli.suggestion).not.toContain('first');
   });
 
   test('a non-positive row id names the param on MCP', async () => {

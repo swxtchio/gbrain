@@ -13,17 +13,21 @@ import {
   runReferenceAll,
   runReferenceApply,
 } from '../../core/skillpack/reference.ts';
+import { movedSkillNotices } from '../../core/skillpack/moved.ts';
 import { findGbrainOrDie, resolveWorkspace } from './shared.ts';
 import { strictArgsRefusal } from '../../cli/strict-args.ts';
 import { exitCliError } from '../../cli/cli-error.ts';
 
 const REFERENCE_HELP =
   'gbrain skillpack reference <name> [--workspace PATH] [--apply-clean-hunks [--dry-run]] [--json]\n' +
-  'gbrain skillpack reference --all [--workspace PATH] [--since <version>] [--json]\n\n' +
+  'gbrain skillpack reference --all [--workspace PATH] [--since <version>] [--json]\n' +
+  'gbrain skillpack reference <name>|--all --update-untouched [--dry-run] ...   (see --update-untouched --help)\n\n' +
   '  <name>              Read-only diff of gbrain\'s bundle against your local copy.\n' +
-  '  --apply-clean-hunks Two-way merge: align non-conflicting hunks of ONE skill to\n' +
-  '                      gbrain. Local edits in those hunks are overwritten; pass the\n' +
-  '                      exact --dry-run flag to preview without writing.\n' +
+  '  --update-untouched  Replace whole skills you never edited with gbrain\'s version,\n' +
+  '                      journaled and restorable (gbrain skillpack restore <id>).\n' +
+  '  --apply-clean-hunks Two-way merge: align each file of ONE skill to gbrain.\n' +
+  '                      Local edits are overwritten; a file with a conflict is left\n' +
+  '                      as it was. Pass the exact --dry-run flag to preview.\n' +
   '  --all               Sweep over every bundled skill (read-only; never applies).\n' +
   '  --since <version>   With --all, restrict the sweep to skills whose source\n' +
   '                      changed in gbrain between <version> and HEAD. Useful\n' +
@@ -39,6 +43,12 @@ const ALL_APPLY_REFUSAL =
   '  3. gbrain skillpack reference <name> --apply-clean-hunks   (add --dry-run to preview first)';
 
 export async function cmdReference(args: string[]): Promise<void> {
+  // Safe whole-skill update of untouched installs (its own help, flags and exit codes).
+  if (args.includes('--update-untouched')) {
+    const { cmdUpdateUntouched } = await import('./update.ts');
+    await cmdUpdateUntouched(args);
+    return;
+  }
   // Harness lane (cathedral-7): diff a harness install (stub-aware,
   // three-way local_edit vs upstream_drift) instead of a workspace.
   if (args.some(a => a === '--harness' || a.startsWith('--harness='))) {
@@ -85,6 +95,7 @@ export async function cmdReference(args: string[]): Promise<void> {
 
   const gbrainRoot = findGbrainOrDie();
   const targetWorkspace = resolveWorkspace({ workspace });
+  for (const notice of movedSkillNotices(name && !all ? [name] : [])) console.error(notice);
 
   try {
     if (apply) {
@@ -120,7 +131,7 @@ export async function cmdReference(args: string[]): Promise<void> {
         }
         if (result.summary.totalHunksConflicted > 0) {
           console.log(
-            '\nConflicts left in place. Run `gbrain skillpack reference ' + name + '` to inspect\nthe unified diffs and patch by hand. The conflict_missing / conflict_ambiguous\nlabels above indicate WHY the hunk could not be applied automatically.',
+            '\nA file with a conflict was not changed at all. Run `gbrain skillpack reference ' + name + '` to inspect\nthe unified diffs and patch by hand. The conflict_missing / conflict_ambiguous\nlabels above indicate WHY the hunk could not be applied automatically.',
           );
         }
       }

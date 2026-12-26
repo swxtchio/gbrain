@@ -14,7 +14,7 @@ import type { SearchResult } from '../../src/core/types.ts';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
 import { importFromContent } from '../../src/core/import-file.ts';
 import { serializeMarkdown } from '../../src/core/markdown.ts';
-import { cosineReScore, cosineSimilarity } from '../../src/core/search/cosine-rescore.ts';
+import { cosineReScore, cosineSimilarity, startCosineReScore } from '../../src/core/search/cosine-rescore.ts';
 import { _resetWarnOnceForTests } from '../../src/core/utils.ts';
 import { testBackends } from '../helpers/test-backends.ts';
 import { isolatedPersistencePostgres } from '../helpers/persistence-postgres.ts';
@@ -38,9 +38,8 @@ function vectors(dims: number) {
 }
 
 const literal = (v: Float32Array) => `[${Array.from(v).join(',')}]`;
-const failingSql = (engine: BrainEngine): BrainEngine => Object.assign(Object.create(engine), {
-  executeRaw: async () => { throw Object.assign(new Error('forced'), { code: 'XX000' }); },
-}) as BrainEngine;
+const failingSql = (engine: BrainEngine, error: Error = Object.assign(new Error('forced'), { code: 'XX000' })): BrainEngine =>
+  Object.assign(Object.create(engine), { cosinesByChunkIds: async () => { throw error; } }) as BrainEngine;
 
 for (const kind of testBackends()) {
   describe(`cosine re-score in SQL keeps the JavaScript rules (${kind})`, () => {
@@ -117,6 +116,18 @@ for (const kind of testBackends()) {
       expect(by['notes/deleted']!.cosine).toBe(0);
     });
 
+    test('GBRA-156: reads started for a wider candidate set re-score the fused rows exactly as cosineReScore does', async () => {
+      const candidates = rows(['notes/random-a', 'notes/random-b', 'notes/near-floor', 'notes/zero', 'notes/missing', 'notes/deleted']);
+      for (const fused of [candidates.slice(0, 3), [candidates[3]!, candidates[1]!], candidates.slice(4)]) {
+        const direct = await cosineReScore(engine, fused, v.query);
+        const started = await startCosineReScore(engine, candidates, v.query)(fused);
+        expect(started).toEqual(direct);
+      }
+      // A fused set none of whose chunks hydrate comes back untouched, though other candidates hydrated.
+      const unhydrated = candidates.slice(4);
+      expect(await startCosineReScore(engine, candidates, v.query)(unhydrated)).toBe(unhydrated);
+    });
+
     test('the all-missing set and a chunkless row come back untouched', async () => {
       const input = [...rows(['notes/missing', 'notes/deleted']), { ...rows(['notes/random-a'])[0]!, chunk_id: null } as unknown as SearchResult];
       expect(await cosineReScore(engine, input, v.query)).toBe(input);
@@ -158,6 +169,14 @@ for (const kind of testBackends()) {
       expect(fallbacks).toBe(2);
       expect(messages.filter(m => m.includes('cosine re-score in SQL failed'))).toEqual([expect.stringContaining('SQLSTATE XX000')]);
       expect(first.find(r => r.slug === 'notes/random-a')!.cosine).toBeCloseTo(cosineSimilarity(v.query, v.a), 6);
+    });
+
+    test('a refused engine capability propagates instead of falling back to JavaScript', async () => {
+      const refusal = Object.assign(new Error('vector_search not served'), { code: 'engine_capability_missing' });
+      let fallbacks = 0;
+      await expect(cosineReScore(failingSql(engine, refusal), rows(['notes/random-a']), v.query, 'embedding', undefined, false, () => { fallbacks++; }))
+        .rejects.toBe(refusal);
+      expect(fallbacks).toBe(0);
     });
   });
 }

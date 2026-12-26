@@ -20,9 +20,11 @@
  *   gbrain config set dream.drift.lookback_days 30
  *   gbrain config set dream.drift.max_per_cycle 20
  *   gbrain config set dream.drift.budget 1.0
+ *   gbrain config set dream.drift.visibility private   (only the owner reads new reports)
  */
 
 import type { BrainEngine } from '../engine.ts';
+import { isSpendHookStop } from '../spend-hook/setting.ts';
 import { BudgetMeter, loadAllowUnpriced, loadPricingOverrides, parseBudgetUsd } from './budget-meter.ts';
 import { resolveSynthMaxOutputTokens } from './synthesize-concepts.ts';
 import { resolveCycleDate, shiftCalendarDate } from './cycle-date.ts';
@@ -30,8 +32,12 @@ import { resolveModel } from '../model-config.ts';
 import type { DreamPhaseResult } from './auto-think.ts';
 import { maintenancePreflight, publishMaintenancePage } from '../persistence/prepared-maintenance.ts';
 import { serializeMarkdown } from '../markdown.ts';
-import { maintenanceTransaction } from '../persistence/attribution.ts';
+import { OperationError } from '../ops/contract.ts';
+import { DRIFT_REPORT_KIND, publishSinglePage } from '../generations/adapters/single-page.ts';
 import { publishOrHold, type PublicationHold } from '../persistence/accepted-pending.ts';
+import { declareDerivation, deriveTrust } from '../trust/taint.ts';
+import { readsHiddenInput } from '../trust/hidden-inputs.ts';
+import { PRIVATE_LABEL, savedPageLabels } from '../trust/page-write.ts';
 
 export interface DriftPhaseOpts {
   brainDir?: string;
@@ -53,6 +59,8 @@ export interface DriftConfig {
   allowUnpriced: boolean;
   autoUpdate: boolean;
   maxPerCycle: number;
+  /** `dream.drift.visibility`: `private` makes a new report the owner's only. */
+  visibility: string | null;
 }
 
 async function loadDriftConfig(engine: BrainEngine): Promise<DriftConfig> {
@@ -68,6 +76,7 @@ async function loadDriftConfig(engine: BrainEngine): Promise<DriftConfig> {
     allowUnpriced: await loadAllowUnpriced(engine),
     autoUpdate: autoStr === 'true',
     maxPerCycle: maxPerStr ? Math.max(1, parseInt(maxPerStr, 10) || 20) : 20,
+    visibility: await engine.getConfig('dream.drift.visibility'),
   };
 }
 
@@ -231,25 +240,27 @@ async function findDriftCandidates(
     }));
 }
 
-/** Format the candidate page's recent timeline entries as judge evidence. */
+/** Format the candidate page's recent timeline entries as judge evidence, with the ids of the rows it quotes. */
 async function loadEvidence(
   engine: BrainEngine,
   pageId: number,
   cutoffIso: string,
-): Promise<string> {
-  const rows = await engine.executeRaw<{ date: string; source: string; summary: string }>(
-    `SELECT date::text AS date, source, summary FROM timeline_entries
+): Promise<{ text: string; ids: number[] }> {
+  const rows = await engine.executeRaw<{ id: number | string; date: string; source: string; summary: string }>(
+    `SELECT id, date::text AS date, source, summary FROM timeline_entries
      WHERE page_id = $1 AND date >= $2::date
      ORDER BY date DESC LIMIT 12`,
     [pageId, cutoffIso],
   );
-  if (rows.length === 0) return '(no timeline entries in window)';
-  return rows.map(r => `- ${r.date} [${r.source}] ${r.summary}`).join('\n');
+  if (rows.length === 0) return { text: '(no timeline entries in window)', ids: [] };
+  return { text: rows.map(r => `- ${r.date} [${r.source}] ${r.summary}`).join('\n'), ids: rows.map(r => Number(r.id)) };
 }
 
 interface JudgedCandidate {
   candidate: DriftCandidate;
   verdict: DriftVerdict;
+  /** The timeline rows the judge's prompt quoted. */
+  evidenceIds: number[];
 }
 
 function buildReportBody(
@@ -291,6 +302,9 @@ export async function runPhaseDrift(
   const config = await loadDriftConfig(engine);
   if (!config.enabled && !opts.forceEnabled) {
     return skipped('not_configured', 'dream.drift.enabled is false');
+  }
+  if (config.visibility !== null && config.visibility !== PRIVATE_LABEL.visibility) {
+    return { name: 'drift', status: 'failed', detail: 'dream.drift.visibility takes only the value private, so no report was written. Set it to private, or remove it with: gbrain config unset dream.drift.visibility', duration_ms: Date.now() - start };
   }
 
   const cycleDate = opts.cycleDate ?? await resolveCycleDate(engine);
@@ -336,11 +350,12 @@ export async function runPhaseDrift(
   const judge = opts.judge ?? defaultDriftJudge;
   const cutoffIso = shiftCalendarDate(cycleDate, -config.lookbackDays);
 
+  const reportRevision = maintenance ? null : (await engine.readPageSnapshot(`reports/drift-${cycleDate}`, { sourceId: 'default', includeDeleted: true }))?.revision ?? null;
   const judged: JudgedCandidate[] = [];
   let budgetExhausted = false;
   let failed = 0;
   for (const candidate of candidates.slice(0, config.maxPerCycle)) {
-    const evidence = await loadEvidence(engine, candidate.pageId, cutoffIso);
+    const { text: evidence, ids: evidenceIds } = await loadEvidence(engine, candidate.pageId, cutoffIso);
     const check = meter.check({
       modelId,
       // ~4 chars per token over the prompt the judge actually sends.
@@ -354,8 +369,9 @@ export async function runPhaseDrift(
     }
     try {
       const verdict = await judge({ candidate, evidence, modelHint: modelId, maxOutputTokens });
-      judged.push({ candidate, verdict });
+      judged.push({ candidate, verdict, evidenceIds });
     } catch (e) {
+      if (isSpendHookStop(e)) { budgetExhausted = true; break; }
       failed += 1;
       process.stderr.write(`[drift] judge failed on take ${candidate.takeId}: ${(e as Error).message}\n`);
     }
@@ -370,21 +386,27 @@ export async function runPhaseDrift(
     // Typed `note` (+ report_type) so the default pack declares it (#5881).
     // Lands in the default source (brain-global artifact, same-day re-runs
     // upsert the same slug).
+    const inputs = judged.flatMap(j => [{ table: 'pages' as const, id: j.candidate.pageId },
+      { table: 'takes' as const, id: j.candidate.takeId }, ...j.evidenceIds.map(id => ({ table: 'timeline_entries' as const, id }))]);
+    const derivation = await deriveTrust(engine, inputs, { channel: 'derive:drift' });
+    const prior = await engine.readPageSnapshot(reportSlug, { sourceId: 'default', includeDeleted: true });
+    const frontmatter = { ...savedPageLabels(prior?.page, await readsHiddenInput(engine, inputs, 'default') ? 'now' : config.visibility === null ? undefined : 'before'), report_type: 'drift' };
     if (maintenance) {
-      const snapshot = await engine.readPageSnapshot(reportSlug, { sourceId: 'default' });
-      const report = serializeMarkdown({ report_type: 'drift' }, buildReportBody(judged, config, modelId), '',
+      const report = serializeMarkdown(frontmatter, buildReportBody(judged, config, modelId), '',
         { type: 'note', title: `Drift report ${cycleDate}`, tags: [] });
       // #6052: a held report is not on the page yet, so it is neither linked nor counted as written.
       reportHold = await publishOrHold(() => publishMaintenancePage(engine, maintenance, reportSlug!, report,
-        { expectedRevision: snapshot?.revision ?? null, file: false }));
+        { expectedRevision: prior && !prior.page.deleted_at ? prior.revision : null, file: false, derivation: declareDerivation(derivation.trust, derivation.inputs) }));
       if (reportHold) reportSlug = undefined;
     } else {
-      await maintenanceTransaction(engine, tx => tx.putPage(reportSlug!, {
-        type: 'note',
-        frontmatter: { report_type: 'drift' },
-        title: `Drift report ${cycleDate}`,
-        compiled_truth: buildReportBody(judged, config, modelId),
-      }));
+      try {
+        await publishSinglePage(engine, { kind: DRIFT_REPORT_KIND, sourceId: 'default', slug: reportSlug, expectedRevision: reportRevision, derivation,
+          page: { type: 'note', frontmatter, title: `Drift report ${cycleDate}`, compiled_truth: buildReportBody(judged, config, modelId) } });
+      } catch (e) {
+        if (!(e instanceof OperationError && e.code === 'generation_fenced')) throw e;
+        process.stderr.write(`[drift] ${reportSlug} changed while this run composed it, so it was left as it is; the next cycle writes it.\n`);
+        reportSlug = undefined;
+      }
     }
   }
 
@@ -392,6 +414,7 @@ export async function runPhaseDrift(
     `judged ${judged.length}/${candidates.length} candidates: ${driftedCount} drifted` +
     (reportSlug ? ` → ${reportSlug}` : '') +
     (reportHold === 'pending' ? ' (report accepted, still publishing)' : '') +
+    (reportHold === 'refresh' ? ' (report not admitted: a checkout refresh is running; the next cycle writes it)' : '') +
     (reportHold === 'contention' ? ' (report not admitted: database contention; the next cycle writes it)' : '') +
     (budgetExhausted ? ' (budget exhausted)' : '') +
     (failed > 0 ? ` (${failed} judge failure(s))` : '') +

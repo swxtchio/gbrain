@@ -1,8 +1,8 @@
 /** `gbrain jobs cancel` (dispatched by runJobs in src/commands/jobs.ts). */
-import { paidJobNames, parseFlag, reportJobsError, selectionSummaryLines, type JobsCommandContext } from './shared.ts';
+import { paidJobNames, parseFlag, reportJobsError, requireJobId, selectionSummaryLines, type JobsCommandContext } from './shared.ts';
 import { applyLegacyCancel, previewLegacyCancel } from '../../core/minions/legacy-cancel.ts';
 import { parseLegacyJobSelection } from '../../core/minions/legacy-selection.ts';
-import { OperationError } from '../../core/ops/contract.ts';
+import { OperationError, opError } from '../../core/ops/contract.ts';
 
 /** `--select <filter> [--expect <hash> --yes]`: preview-bound bulk cancel of legacy rows (DX-T2). */
 async function runLegacyCancel({ args, engine }: JobsCommandContext): Promise<void> {
@@ -42,8 +42,7 @@ export async function runJobsCancel(ctx: JobsCommandContext): Promise<void> {
   if (args.includes('--select')) return runLegacyCancel(ctx);
   const groupId = parseFlag(args, '--group');
   if (groupId !== undefined) return cancelSpendGroup(ctx, groupId);
-  const id = parseInt(args[1], 10);
-  if (isNaN(id)) { console.error('Error: job ID required.'); process.exit(1); }
+  const id = requireJobId(args, 'cancel');
 
   try { await queue.ensureSchema(); }
   catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
@@ -66,7 +65,12 @@ async function cancelSpendGroup({ args, engine, queue }: JobsCommandContext, gro
     if (['completed', 'failed', 'dead', 'cancelled'].includes(job.status)) continue;
     if (await queue.cancelJob(job.id)) cancelled.push(job.id);
   }
-  if (args.includes('--json')) { console.log(JSON.stringify({ group_id: groupId, cancelled_ids: cancelled, jobs: jobs.length }, null, 2)); return; }
-  if (!jobs.length) { console.error(`No jobs in spend group ${groupId}; check the id with: gbrain jobs list --group ${groupId} --json`); process.exit(1); }
+  const json = args.includes('--json');
+  if (!jobs.length) {
+    if (json) return reportJobsError(opError('not_found', `No jobs in spend group ${groupId}.`, `Check the id with: gbrain jobs list --group ${groupId} --json`), true);
+    console.error(`No jobs in spend group ${groupId}; check the id with: gbrain jobs list --group ${groupId} --json`);
+    process.exit(1);
+  }
+  if (json) { console.log(JSON.stringify({ group_id: groupId, cancelled_ids: cancelled, jobs: jobs.length }, null, 2)); return; }
   console.log(`Cancelled ${cancelled.length} unfinished job(s) of spend group ${groupId}${cancelled.length ? `: ${cancelled.join(', ')}` : ''}.`);
 }

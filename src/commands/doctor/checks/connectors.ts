@@ -20,7 +20,7 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import type { Check } from '../../doctor.ts';
 import type { Action } from '../../../core/agent-output.ts';
 import { doctorVerify } from '../check-fix.ts';
-import { fullSyncArgv, readFailedLedger } from '../../../core/connectors/failed-ledger.ts';
+import { fullSyncArgv, readFailedLedger, toolResultsNote } from '../../../core/connectors/failed-ledger.ts';
 import { getConnectorProvider } from '../../../core/connectors/registry.ts';
 import { connectorProviderNames } from '../../../core/connectors/registry.ts';
 import { loadCredential } from '../../../core/connectors/credentials.ts';
@@ -56,10 +56,12 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
 
     const failed = Object.values(await readFailedLedger(engine, provider, sourceId));
     if (failed.length > 0) {
+      const toolResults = toolResultsNote(failed);
       const needsFull = getConnectorProvider(provider)?.routesByOrg ? failed.filter((e) => !e.orgId).length : 0;
       problems.push(
         `${provider}: ${failed.length} unresolved conversation(s) — archive incomplete; sync retries them automatically ` +
           `(\`gbrain connectors status ${provider} --json\` lists them)` +
+          (toolResults ? `; ${toolResults}` : '') +
           (needsFull ? `; ${needsFull} need one full re-sync: ask the user, then run \`${fullSyncArgv(provider, sourceId).join(' ')}\`` : ''),
       );
       if (needsFull && !fix) {
@@ -97,8 +99,8 @@ export async function connectorsHealthCheck(engine: BrainEngine): Promise<Check>
 
   // Drift: latest connector receipt reports skipped conversations.
   try {
-    const log = await engine.getIngestLog({ limit: 20 });
-    const latest = log.find((e) => e.source_type === 'connector');
+    // #7145: the newest connector receipt itself, not whichever falls inside the newest rows of every source type.
+    const [latest] = await engine.executeRaw<{ summary: string }>("SELECT summary FROM ingest_log WHERE source_type = 'connector' ORDER BY created_at DESC, id DESC LIMIT 1");
     if (latest && /DRIFT/.test(latest.summary)) {
       problems.push('last connector sync reported format drift — the provider API shape may have changed');
     }

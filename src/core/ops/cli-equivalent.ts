@@ -9,6 +9,7 @@ import type { Operation } from './contract.ts';
 
 const OVERRIDES: Readonly<Record<string, readonly string[]>> = {
   get_health: ['gbrain', 'doctor', '--json'],
+  set_memory_writeback: ['gbrain', 'config', 'set', 'memory.agent_writeback', '<mode>'],
   sync_brain: ['gbrain', 'sync'],
   submit_job: ['gbrain', 'jobs', 'submit'],
   get_job: ['gbrain', 'jobs', 'get'],
@@ -28,6 +29,7 @@ const OVERRIDES: Readonly<Record<string, readonly string[]>> = {
   schema_graph: ['gbrain', 'schema', 'graph'],
   schema_explain_type: ['gbrain', 'schema', 'explain'],
   schema_review_orphans: ['gbrain', 'schema', 'review-orphans'],
+  episode_query: ['gbrain', 'episodes', 'query'],
 };
 
 export function cliEquivalent(op: Pick<Operation, 'name' | 'cliHints' | 'cliOnly'>): string[] {

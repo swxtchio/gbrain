@@ -18,6 +18,7 @@
 import { describe, test, expect } from 'bun:test';
 import { runAdvisor } from '../src/core/advisor/run.ts';
 import type { AdvisorContext } from '../src/core/advisor/types.ts';
+import { withQueueMembers } from './helpers/queue-engine-members.ts';
 
 interface Fixture {
   name: string;
@@ -32,7 +33,7 @@ interface Fixture {
 
 const HEALTHY_STATS = {
   getStats: async () => ({
-    page_count: 500, chunk_count: 0, embedded_count: 0, link_count: 0, tag_count: 0, timeline_entry_count: 0, pages_by_type: {},
+    page_count: 500, archived_page_count: 0, chunk_count: 0, embedded_count: 0, link_count: 0, tag_count: 0, timeline_entry_count: 0, pages_by_type: {},
   }),
   getHealth: async () => ({
     page_count: 500, linkable_page_count: 500, embed_coverage: 0.99, stale_pages: 0, orphan_pages: 0, missing_embeddings: 0,
@@ -84,7 +85,7 @@ const FIXTURES: Fixture[] = [
 
 function ctxFor(fx: Fixture): AdvisorContext {
   return {
-    engine: fx.engine as AdvisorContext['engine'],
+    engine: withQueueMembers(fx.engine) as AdvisorContext['engine'],
     config: (fx.config ?? {}) as AdvisorContext['config'],
     version: '0.43.0.0',
     workspace: null,

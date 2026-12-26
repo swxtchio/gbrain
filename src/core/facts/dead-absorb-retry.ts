@@ -16,7 +16,7 @@
  * dead and is counted. Entries settle when their job completes or its row is gone.
  */
 import type { BrainEngine } from '../engine.ts';
-import { classifyJobError } from '../minions/error-classify.ts';
+import { classifyJobError, stripFactsAttributionSuffix } from '../minions/error-classify.ts';
 
 export const FACTS_ABSORB_RETRY_STATE_KEY = 'facts.absorb_retry.state';
 export const FACTS_ABSORB_RETRY_MAX_KEY = 'facts.absorb_retry.max_resubmits';
@@ -25,21 +25,29 @@ export const MAX_RESUBMITS_PER_PASS = 20;
 export const RESUBMIT_SPACING_MS = 60 * 60_000;
 const WRITE_KEY_PREFIX = 'facts-absorb:write:';
 
+/** The idempotency key of the facts-absorb job a page write's facts-backstop effect submits. */
+export function factsAbsorbWriteKey(requestId: string): string {
+  return `${WRITE_KEY_PREFIX}${requestId}`;
+}
+
 export type DeadAbsorbClass = 'provider' | 'config' | 'not_retryable';
 
 /**
  * Provider and configuration failures clear on their own or with an operator fix; everything else stays dead.
  * Extraction failures carry `[facts-extract] <reason> (model=..) (cause=<class> <global llm class>)` (extract.ts):
  * provider_error and chat_unavailable are retryable; refusal, content filter, malformed or truncated output fail the
- * same way on the same page text.
+ * same way on the same page text, and so does a provider_error whose success response could not be parsed (#9466).
  */
-export function classifyDeadFactsAbsorb(errorText: string | null | undefined): DeadAbsorbClass {
-  const text = errorText ?? '';
+export function classifyDeadFactsAbsorb(errorText: string | null | undefined, jobResult?: unknown): DeadAbsorbClass {
+  const res = jobResult as { job_outcome?: unknown; refusal?: { code?: unknown } } | null | undefined;
+  if (res?.job_outcome === 'refused' || typeof res?.refusal?.code === 'string') return 'not_retryable';
+  const text = stripFactsAttributionSuffix(errorText ?? '');
   if (/facts_absorb_write_refused/.test(text)) return 'not_retryable';
   const extract = /^\[facts-extract\] ([a-z_]+)/.exec(text);
   if (extract) {
     if (extract[1] === 'chat_unavailable') return 'config';
     if (extract[1] !== 'provider_error') return 'not_retryable';
+    if (/\(cause=[^)]*\bprovider_response_unparseable\b/.test(text)) return 'not_retryable';
     return /\(cause=[^)]*\b(auth|billing|model_not_found)\b/.test(text) ? 'config' : 'provider';
   }
   if (/chat_unavailable|no usable provider key|not servable|model[_ ]not[_ ]found|billing|insufficient[_ ]quota|credit/i.test(text)) return 'config';
@@ -92,11 +100,11 @@ async function readState(engine: BrainEngine): Promise<RetryState> {
 
 const writeState = (engine: BrainEngine, state: RetryState) => engine.setConfig(FACTS_ABSORB_RETRY_STATE_KEY, JSON.stringify(state));
 
-const JOB_COLUMNS = "id, idempotency_key, status, error_text, data->>'slug' AS slug, COALESCE(data->>'sourceId', 'default') AS source_id, finished_at";
+const JOB_COLUMNS = "id, idempotency_key, status, error_text, result, data->>'slug' AS slug, COALESCE(data->>'sourceId', 'default') AS source_id, finished_at";
 const newEntry = (row: JobRow, cls: DeadAbsorbClass, now: number): RetryEntry => ({ job_id: Number(row.id), slug: row.slug, source_id: row.source_id, class: cls,
   first_dead_at: new Date(row.finished_at ?? now).toISOString(), resubmits: 0, last_resubmit_at: null, cleared_at: null });
 
-interface JobRow { id: number | string; idempotency_key: string; status: string; error_text: string | null; slug: string | null; source_id: string; finished_at: string | Date | null }
+interface JobRow { id: number | string; idempotency_key: string; status: string; error_text: string | null; result?: unknown; slug: string | null; source_id: string; finished_at: string | Date | null }
 
 /** Reconcile the set with the dead rows; with apply, re-submit the eligible keys and persist. */
 async function reconcile(engine: BrainEngine, opts: { apply: boolean; record?: boolean; now: number }): Promise<DeadAbsorbRetryResult> {
@@ -114,9 +122,13 @@ async function reconcile(engine: BrainEngine, opts: { apply: boolean; record?: b
   const result: DeadAbsorbRetryResult = { max_resubmits: max, pending: 0, resubmitted: 0, exhausted: [], cleared: 0, not_retryable: [] };
   for (const row of rows) {
     if (row.status !== 'dead') continue;
-    const cls = classifyDeadFactsAbsorb(row.error_text);
+    const cls = classifyDeadFactsAbsorb(row.error_text, row.result);
     const known = state.keys[row.idempotency_key];
-    if (cls === 'not_retryable' && !known) { result.not_retryable.push({ job_id: Number(row.id), slug: row.slug }); continue; }
+    if (cls === 'not_retryable' && known?.class !== 'not_retryable') {
+      delete state.keys[row.idempotency_key];
+      result.not_retryable.push({ job_id: Number(row.id), slug: row.slug });
+      continue;
+    }
     state.keys[row.idempotency_key] = known ?? newEntry(row, cls, opts.now);
   }
   const due: string[] = [];
@@ -180,7 +192,7 @@ export async function updateDeadFactsAbsorbKeys(engine: BrainEngine, action: 're
   const state = await readState(engine);
   if (keys !== 'all') {
     const rows = await engine.executeRaw<JobRow>(`SELECT ${JOB_COLUMNS} FROM minion_jobs WHERE name = 'facts-absorb' AND status = 'dead' AND idempotency_key = ANY($1::text[])`, [keys]);
-    for (const row of rows) state.keys[row.idempotency_key] ??= newEntry(row, classifyDeadFactsAbsorb(row.error_text), now);
+    for (const row of rows) state.keys[row.idempotency_key] ??= newEntry(row, classifyDeadFactsAbsorb(row.error_text, row.result), now);
   }
   const targets = (keys === 'all' ? Object.keys(state.keys) : keys).filter(k => state.keys[k]);
   for (const key of targets) {

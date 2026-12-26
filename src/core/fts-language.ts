@@ -22,6 +22,7 @@
  */
 
 import { CJK_SLUG_CHARS } from './cjk.ts';
+import { requireMaintainerPoliciesSql } from './derived-state-maintainers.ts';
 
 const VALID_CONFIG_NAME = /^[a-z][a-z0-9_]*$/;
 const DEFAULT_LANGUAGE = 'english';
@@ -36,36 +37,50 @@ const DEFAULT_LANGUAGE = 'english';
  */
 export const FTS_REINDEX_MARKER_KEY = 'fts.reindex_in_progress';
 
+/** Checkpoint names of the reindex (`backfill.<name>.last_id`), one per backfilled table. */
+export const FTS_REINDEX_CHECKPOINT = { pages: 'fts_pages', content_chunks: 'fts_content_chunks' } as const;
+
 let cachedLanguage: string | null = null;
+
+/** The configuration the process's brain is stamped with (fts-language-stamp.ts), or null when none was read. */
+let brainLanguage: string | null = null;
+
+/** The language `pinFtsLanguage` fixed for the rest of the process, or null. */
+let pinnedLanguage: string | null = null;
 
 /**
  * Returns the configured Postgres text search configuration name.
  *
  * Resolution order:
+ *   0. the language pinned by an index copy (`pinFtsLanguage`, engine graduation)
  *   1. process.env.GBRAIN_FTS_LANGUAGE (if set and valid)
- *   2. 'english' (default — preserves existing behavior)
+ *   2. the configuration the connected brain's keyword index was built with
+ *      (`adoptBrainFtsLanguage`, fts-language-stamp.ts)
+ *   3. 'english' (a new brain, or no brain read yet)
  *
  * The return value is safe to interpolate directly into SQL because it
  * passes the VALID_CONFIG_NAME guard. If validation fails, falls back to
- * the default and emits a one-time warning.
+ * the brain's language, then the default, and emits a one-time warning.
  *
- * Cached on first call; reset with `resetFtsLanguageCache()` (test only).
+ * Cached until a brain's language is adopted; reset with `resetFtsLanguageCache()` (test only).
  */
 export function getFtsLanguage(): string {
+  if (pinnedLanguage !== null) return pinnedLanguage;
   if (cachedLanguage !== null) return cachedLanguage;
 
   const raw = process.env.GBRAIN_FTS_LANGUAGE?.trim();
+  const fallback = brainLanguage ?? DEFAULT_LANGUAGE;
   if (!raw) {
-    cachedLanguage = DEFAULT_LANGUAGE;
+    cachedLanguage = fallback;
     return cachedLanguage;
   }
 
   if (!VALID_CONFIG_NAME.test(raw)) {
     console.warn(
       `[gbrain] Invalid GBRAIN_FTS_LANGUAGE='${raw}' — must match /^[a-z][a-z0-9_]*$/. ` +
-      `Falling back to '${DEFAULT_LANGUAGE}'.`
+      `Falling back to '${fallback}'.`
     );
-    cachedLanguage = DEFAULT_LANGUAGE;
+    cachedLanguage = fallback;
     return cachedLanguage;
   }
 
@@ -77,6 +92,27 @@ export function getFtsLanguage(): string {
  * Resets the cached language. Tests only — don't use in production code.
  */
 export function resetFtsLanguageCache(): void {
+  cachedLanguage = null;
+  brainLanguage = null;
+  pinnedLanguage = null;
+}
+
+/**
+ * Fixes the language for the rest of the process, over the variable and over any brain opened later. For a process that
+ * copies a finished keyword index into another database: what it builds there has to match the vectors it copies.
+ */
+export function pinFtsLanguage(lang: string): void {
+  if (VALID_CONFIG_NAME.test(lang)) pinnedLanguage = lang;
+}
+
+export function ftsLanguageIsPinned(): boolean {
+  return pinnedLanguage !== null;
+}
+
+/** Makes `lang` the language of a process that sets no valid GBRAIN_FTS_LANGUAGE; an invalid name is ignored. */
+export function setBrainFtsLanguage(lang: string): void {
+  if (!VALID_CONFIG_NAME.test(lang) || lang === brainLanguage) return;
+  brainLanguage = lang;
   cachedLanguage = null;
 }
 
@@ -110,6 +146,17 @@ export function applyFtsLanguagePolicy(sql: string): string {
 }
 
 /**
+ * The statement `matchHeadStems` sends (`$1` the name heads, `$2` the query terms): for each head, the 1-based indexes of
+ * the terms it matches after stemming under the configuration `lang`, which passed VALID_CONFIG_NAME. The text is the one
+ * search/saved-facts-match.ts headStems sent, word for word.
+ */
+export function headStemsSql(lang: string = getFtsLanguage()): string {
+  return `SELECT h, ARRAY(SELECT t.i FROM unnest($2::text[]) WITH ORDINALITY AS t(term, i)
+       WHERE to_tsvector('${lang}'::regconfig, h) @@ plainto_tsquery('${lang}'::regconfig, t.term)) AS i
+     FROM unnest($1::text[]) AS h`;
+}
+
+/**
  * The facts keyword document: fact text plus the entity slug's words, under
  * a literal text search configuration so `idx_facts_fts` can serve it (an
  * expression index matches only the same literal configuration, never a
@@ -118,7 +165,11 @@ export function applyFtsLanguagePolicy(sql: string): string {
  */
 export function factsFtsDocument(alias: string | null, lang: string = getFtsLanguage()): string {
   const col = (c: string) => alias ? `${alias}.${c}` : c;
-  return `to_tsvector('${lang}'::regconfig, ${col('fact')} || ' ' || replace(COALESCE(${col('entity_slug')}, ''), '-', ' '))`;
+  const vector = (text: string) => `to_tsvector('${lang}'::regconfig, ${text})`;
+  const slug = col('entity_slug');
+  const base = vector(`${col('fact')} || ' ' || replace(COALESCE(${slug}, ''), '-', ' ')`);
+  const leafHead = vector(`substring(${slug} from '/([^/-]+)(?:-[^/]*)?$')`);
+  return `(${base} || CASE WHEN length(${leafHead}) = 1 THEN ts_delete(${leafHead}, tsvector_to_array(${base})) ELSE ''::tsvector END)`;
 }
 
 /** The facts keyword GIN index over active facts under `lang`, named `name` (facts/fts-index.ts builds and swaps it). */
@@ -140,7 +191,7 @@ const CJK_CLASS = `[${CJK_SLUG_CHARS}]`;
  * applies it.
  */
 export const FTS_INPUT_FUNCTION_SQL = `CREATE OR REPLACE FUNCTION gbrain_fts_input(t text) RETURNS text
-  LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog
+  LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog, pg_temp
 AS $fn$
   SELECT regexp_replace(regexp_replace(t, '(${CJK_CLASS})([A-Za-z0-9])', '\\1 \\2', 'g'), '([A-Za-z0-9])(${CJK_CLASS})', '\\1 \\2', 'g')
 $fn$;`;
@@ -194,11 +245,14 @@ export function chunkSearchVectorSql(lang: string, row = ''): string {
  * otherwise reset.
  */
 export function pageSearchVectorTriggerFnSql(lang: string): string {
-  return `CREATE OR REPLACE FUNCTION update_page_search_vector() RETURNS trigger SET search_path = pg_catalog, public AS $$
+  return `CREATE OR REPLACE FUNCTION update_page_search_vector() RETURNS trigger SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   timeline_text TEXT;
   timeline_lead_text TEXT;
 BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    ${requireMaintainerPoliciesSql('timeline_entries', ['SELECT'], '    ')}
+  END IF;
   SELECT coalesce(string_agg(summary || ' ' || detail, ' ' ORDER BY id), '')
   INTO timeline_text
   FROM timeline_entries
@@ -219,7 +273,7 @@ $$ LANGUAGE plpgsql;`;
 }
 
 export function chunkSearchVectorTriggerFnSql(lang: string): string {
-  return `CREATE OR REPLACE FUNCTION update_chunk_search_vector() RETURNS TRIGGER SET search_path = pg_catalog, public AS $fn$
+  return `CREATE OR REPLACE FUNCTION update_chunk_search_vector() RETURNS TRIGGER SET search_path = pg_catalog, public, pg_temp AS $fn$
 BEGIN
   NEW.search_vector :=
     ${chunkSearchVectorSql(lang, 'NEW.')};

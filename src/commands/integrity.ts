@@ -30,6 +30,7 @@ import { dirname } from 'path';
 import { loadConfig, toEngineConfig, gbrainPath } from '../core/config.ts';
 import { createEngine } from '../core/engine-factory.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import { adoptBrainFtsLanguage } from '../core/fts-language-stamp.ts';
 import { BrainWriter } from '../core/output/writer.ts';
 import {
   getDefaultRegistry,
@@ -44,6 +45,7 @@ import { isSegmentedPage } from '../core/page-body/page-shape.ts';
 import type { BodyStorage } from '../core/page-body/types.ts';
 import { bodyLines } from '../core/page-body/segment-lines.ts';
 import { detachedValue } from '../core/page-body/segment-blocks.ts';
+import { HANDLE_FRONTMATTER_KEYS } from '../core/by-mention.ts';
 
 // ---------------------------------------------------------------------------
 // Paths
@@ -833,8 +835,7 @@ function logSkip(args: SkipArgs): void {
 
 export function extractXHandleFromFrontmatter(fm: Record<string, unknown> | undefined): string | null {
   if (!fm) return null;
-  const keys = ['x_handle', 'twitter', 'twitter_handle', 'x'];
-  for (const k of keys) {
+  for (const k of HANDLE_FRONTMATTER_KEYS) {
     const v = fm[k];
     if (typeof v === 'string' && v.trim().length > 0) {
       return v.trim().replace(/^@/, '');
@@ -851,6 +852,8 @@ async function connect(): Promise<BrainEngine> {
   }
   const engine = await createEngine(toEngineConfig(config));
   await engine.connect(toEngineConfig(config));
+  try { await adoptBrainFtsLanguage(engine); }
+  catch (error) { await engine.disconnect().catch(() => undefined); throw error; }
   return engine;
 }
 

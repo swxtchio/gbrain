@@ -30,9 +30,22 @@ import type { AuthInfo, Operation, OperationContext } from '../../operations.ts'
 import { paramDefToSchema } from '../../../mcp/tool-defs.ts';
 import { normalizeOptionalParams, validateParams } from '../../../mcp/validate-params.ts';
 import { validateSourceId } from '../../utils.ts';
-import type { ToolCtx, ToolDef } from '../types.ts';
+import type { SubagentHandlerData, ToolCtx, ToolDef } from '../types.ts';
+import type { MadeFrom } from '../../cycle/dream-visibility.ts';
 import { putPageRejection, rethrowWithCurrentRevision } from './put-page-result.ts';
 import { BRAIN_TOOL_ALLOWLIST } from './brain-tool-allowlist.ts';
+import { stagePutPage } from './staged-put-page.ts';
+import { withCallerAccess } from '../../search/private-visibility.ts';
+import { remoteCallerAccess } from '../../access/caller.ts';
+import { credentialScopeFor, requesterScopeGate, requiresRequesterScope, withServesReread } from '../../access/requester-scope.ts';
+import { attestedCallerAccess, attestRightOf, storedActorIdentity } from '../../access/actor.ts';
+import { attestedReadMode, scopeReadAccess, withReadMode } from '../../access/scope-read.ts';
+import { attestedReadScope, readSourcesOf } from '../../access/member-sources.ts';
+import type { AudiencePrincipal } from '../../access/audience.ts';
+import { currentSubmissionAuthority } from '../submission-authority.ts';
+import { allowedOpNames } from '../../../mcp/surface.ts';
+import { paramNotOnSurface } from '../../../mcp/hidden-tool-hint.ts';
+import { opError } from '../../ops/contract.ts';
 
 // The allow-list itself lives in a handler-free module so the MCP surface
 // tiers (src/mcp/surface.ts) can read it without this module's operations import.
@@ -141,6 +154,8 @@ export interface BuildBrainToolsOpts {
    * writes only; the standing embed machinery backfills). Server-side flag.
    */
   deferEmbeds?: boolean;
+  /** #13989: a dream synthesis child's writes are refused, not deferred, while a refresh holds the checkout (OperationContext). */
+  refuseDuringRefresh?: boolean;
   /** Optional filter: only include names in this set. */
   allowedNames?: ReadonlySet<string>;
   /**
@@ -174,9 +189,22 @@ export interface BuildBrainToolsOpts {
    */
   sourceId?: string;
   /** Current remote owner grant; never populated from caller tool arguments. */
-  delegatedAuth?: Pick<AuthInfo, 'clientId' | 'scopes' | 'sourceId' | 'allowedSources' | 'allowedOperations'>;
+  delegatedAuth?: Pick<AuthInfo, 'clientId' | 'scopes' | 'sourceId' | 'allowedSources' | 'allowedOperations' | 'takesHoldersAllowList'>;
   /** #6297: byte budget on this job's get_page results (SubagentHandlerData.read_budget_bytes); unset = none. */
   readBudgetBytes?: number;
+  /** GBRA-60: put_page stages its page in the tool-execution ledger instead of writing it (SubagentHandlerData.stage_writes). */
+  stageWrites?: boolean;
+  /** Every page this job writes carries the private mark (SubagentHandlerData.private_output). */
+  privateOutput?: boolean;
+  /** What this job writes from, checked again at each write (SubagentHandlerData.made_from). */
+  madeFrom?: MadeFrom;
+}
+
+/** The private-mark options of a trusted dream job; a delegated (remote-owned) job gets none. */
+export function privateMarkRule(data: SubagentHandlerData, delegated: unknown): Pick<BuildBrainToolsOpts, 'privateOutput' | 'madeFrom'> {
+  if (delegated) return {};
+  const transcript = data.dream_output?.raw_source ?? data.corpus_source?.raw_source;
+  return { privateOutput: data.private_output === true, madeFrom: data.made_from ?? (transcript ? { transcript } : undefined) };
 }
 
 interface OpContextDeps {
@@ -189,6 +217,7 @@ interface OpContextDeps {
   allowedSlugPrefixes?: readonly string[];
   sourceId?: string;
   deferEmbeds?: boolean;
+  refuseDuringRefresh?: boolean;
   delegatedAuth?: BuildBrainToolsOpts['delegatedAuth'];
 }
 
@@ -209,6 +238,8 @@ function buildOpContext(deps: OpContextDeps): OperationContext {
     // fences or requiring direct read/write scopes for agent-only grants.
     ...(deps.delegatedAuth ? { auth: { token: '', ...deps.delegatedAuth,
       principal: { kind: 'oauth_client' as const, id: deps.delegatedAuth.clientId } } } : {}),
+    // GST-3058: a job reads the client's stored takes holders list (readHolders gives ['world'] without one).
+    ...(deps.delegatedAuth?.takesHoldersAllowList ? { takesHoldersAllowList: [...deps.delegatedAuth.takesHoldersAllowList] } : {}),
     jobId: deps.jobId,
     subagentId: deps.subagentId,
     viaSubagent: true,           // FAIL-CLOSED: put_page etc. enforce namespace
@@ -219,6 +250,7 @@ function buildOpContext(deps: OpContextDeps): OperationContext {
     // #4216: server-side-only — the oneshot runner defers chunk embeddings on
     // its programmatic writes; never hydrated from any wire payload.
     ...(deps.deferEmbeds ? { deferEmbeds: true } : {}),
+    ...(deps.refuseDuringRefresh ? { refuseDuringRefresh: true } : {}),
   };
 }
 
@@ -232,7 +264,8 @@ function buildOpContext(deps: OpContextDeps): OperationContext {
 export function buildBrainTools(opts: BuildBrainToolsOpts): ToolDef[] {
   const filter = opts.allowedNames ?? BRAIN_TOOL_ALLOWLIST;
   const picked: Operation[] = operations.filter(
-    op => !op.localOnly && BRAIN_TOOL_ALLOWLIST.has(op.name) && filter.has(op.name),
+    op => !op.localOnly && BRAIN_TOOL_ALLOWLIST.has(op.name) && filter.has(op.name)
+      && !(opts.privateOutput && op.name === 'add_timeline_entry'),
   );
 
   // #1586: fail fast on a malformed source id before any tool executes
@@ -240,62 +273,141 @@ export function buildBrainTools(opts: BuildBrainToolsOpts): ToolDef[] {
   // through the job payload).
   if (opts.sourceId !== undefined) validateSourceId(opts.sourceId);
 
-  return picked.map<ToolDef>(op => {
-    const schema = op.name === 'put_page'
-      ? namespacedPutPageSchema(op, opts.subagentId, opts.allowedSlugPrefixes)
-      : paramsToInputSchema(op);
+  return picked.map(op => brainTool(op, opts));
+}
 
-    const toolName = sanitizeToolName(op.name);
-    if (!ANTHROPIC_NAME_RE.test(toolName)) {
-      throw new Error(`brain tool name ${toolName} does not match Anthropic constraint`);
-    }
+/**
+ * GBRA-60: the `put_pages` tool of a trusted dream synthesis child's oneshot runner, which writes its validated pages
+ * as one batch so a Postgres consumer publishes them as one group (one commit on a strict source). It is never in
+ * the registry a model sees: BRAIN_TOOL_ALLOWLIST keeps put_pages out, and the oneshot runner is its only caller.
+ */
+export function buildBrainPutPagesTool(opts: BuildBrainToolsOpts): ToolDef {
+  if (opts.sourceId !== undefined) validateSourceId(opts.sourceId);
+  return brainTool(operations.find(op => op.name === 'put_pages')!, opts);
+}
 
-    return {
-      name: toolName,
-      description: op.description,
-      input_schema: schema,
-      // The persisted tool dispatcher binds mutations to a stable request UUID;
-      // a replay returns the original durable receipt without another write.
-      idempotent: true,
-      // v0.41 Approach C: surface usage_hint to the system-prompt renderer.
-      // Keyed by the unprefixed op name. Undefined when no hint is registered.
-      usage_hint: BRAIN_TOOL_USAGE_HINTS[op.name],
-      async execute(input: unknown, ctx: ToolCtx): Promise<unknown> {
-        if (op.localOnly) throw new Error(`${toolName}: local-only operations cannot be delegated`);
-        const opCtx = buildOpContext({
-          engine: ctx.engine,
-          config: opts.config,
-          subagentId: opts.subagentId,
-          jobId: ctx.jobId,
-          signal: ctx.signal,
-          brainId: opts.brainId,
-          allowedSlugPrefixes: opts.allowedSlugPrefixes,
-          sourceId: opts.sourceId,
-          deferEmbeds: opts.deferEmbeds,
-          delegatedAuth: opts.delegatedAuth,
-        });
-        const raw = (input && typeof input === 'object') ? input as Record<string, unknown> : {};
-        // Same order the MCP dispatchers keep: normalize the optional-param
-        // absent idioms (`null`, `''` on a string) FIRST — the validator's
-        // header calls this load-bearing — then validate, so a missing
-        // required param (or wrong type / unknown enum) is named back to the
-        // model instead of crashing inside the handler, and `since: ""` never
-        // reaches a handler raw.
-        const params = normalizeOptionalParams(op, raw);
-        // #6297: a subagent's full-content read returns the round-trip fields only, not the body twice.
-        if (op.name === 'get_page' && params.include_content === true) params.content_only = true;
-        const validationError = validateParams(op, params);
-        if (validationError) throw new Error(`${toolName}: ${validationError}`);
-        const output = op.name === 'put_page'
-          ? await op.handler(opCtx, params).catch(e => rethrowWithCurrentRevision(ctx.engine, opCtx.sourceId ?? 'default', params.slug, e))
-          : await op.handler(opCtx, params);
-        const rejection = op.name === 'put_page' ? putPageRejection(output) : null;
-        if (rejection) throw new Error(rejection);
-        if (op.name === 'get_page' && opts.readBudgetBytes) return budgetedPageRead(ctx.engine, ctx.jobId, opts.readBudgetBytes, params.slug, output);
-        return output;
-      },
-    };
-  });
+const DREAM_WRITES = new Set(['put_page', 'put_pages', 'add_timeline_entry']);
+
+/** A write of a job that writes from a private page: its pages carry the private mark, and other pages get no timeline entry. */
+async function markPrivate(ctx: OperationContext, opName: string, params: Record<string, unknown>, opts: BuildBrainToolsOpts): Promise<void> {
+  if (!DREAM_WRITES.has(opName) || !(opts.privateOutput || opts.madeFrom)) return;
+  const { madeFromPrivate, sentPrivate, withPrivateMark } = await import('../../cycle/dream-visibility.ts');
+  const isPrivate = opts.privateOutput || await madeFromPrivate(ctx.engine, opts.madeFrom!, ctx.sourceId ?? 'default');
+  if (opName === 'add_timeline_entry') {
+    if (isPrivate) throw new Error('This job writes from a page that was marked private, so it adds no timeline entry to another page. Write the point on a page of its own with put_page, or leave it out.');
+    return;
+  }
+  // A write sent before goes out as it did then, so its request id still names the same write.
+  const { pageBatchChildRequestId } = await import('../../persistence/page-batch-id.ts');
+  const { parseWriteRequestId } = await import('../../persistence/preconditions.ts');
+  const marked = async (page: Record<string, unknown>, requestId: unknown) => (await sentPrivate(ctx, requestId) ?? isPrivate) ? withPrivateMark(String(page.content), String(page.slug)) : page.content;
+  if (opName === 'put_page') { params.content = await marked(params, params.request_id); return; }
+  const batchId = parseWriteRequestId(params.request_id);
+  params.pages = await Promise.all((params.pages as Array<Record<string, unknown>>).map(async (page, i) => ({ ...page, content: await marked(page, batchId && pageBatchChildRequestId(batchId, i)) })));
+}
+
+/** One subagent tool: `op` under a subagent-tagged OperationContext, with a namespace-wrapped schema for put_page. */
+function brainTool(op: Operation, opts: BuildBrainToolsOpts): ToolDef {
+  const schema = op.name === 'put_page'
+    ? namespacedPutPageSchema(op, opts.subagentId, opts.allowedSlugPrefixes)
+    : paramsToInputSchema(op);
+
+  const toolName = sanitizeToolName(op.name);
+  if (!ANTHROPIC_NAME_RE.test(toolName)) {
+    throw new Error(`brain tool name ${toolName} does not match Anthropic constraint`);
+  }
+
+  return {
+    name: toolName,
+    description: op.description,
+    input_schema: schema,
+    // The persisted tool dispatcher binds mutations to a stable request UUID;
+    // a replay returns the original durable receipt without another write.
+    idempotent: true,
+    // v0.41 Approach C: surface usage_hint to the system-prompt renderer.
+    // Keyed by the unprefixed op name. Undefined when no hint is registered.
+    usage_hint: BRAIN_TOOL_USAGE_HINTS[op.name],
+    async execute(input: unknown, ctx: ToolCtx): Promise<unknown> {
+      if (op.localOnly) throw new Error(`${toolName}: local-only operations cannot be delegated`);
+      const opCtx = buildOpContext({
+        engine: ctx.engine,
+        config: opts.config,
+        subagentId: opts.subagentId,
+        jobId: ctx.jobId,
+        signal: ctx.signal,
+        brainId: opts.brainId,
+        allowedSlugPrefixes: opts.allowedSlugPrefixes,
+        sourceId: opts.sourceId,
+        deferEmbeds: opts.deferEmbeds,
+        refuseDuringRefresh: opts.refuseDuringRefresh,
+        delegatedAuth: opts.delegatedAuth,
+      });
+      const raw = (input && typeof input === 'object') ? input as Record<string, unknown> : {};
+      // Same order the MCP dispatchers keep: normalize the optional-param
+      // absent idioms (`null`, `''` on a string) FIRST — the validator's
+      // header calls this load-bearing — then validate, so a missing
+      // required param (or wrong type / unknown enum) is named back to the
+      // model instead of crashing inside the handler, and `since: ""` never
+      // reaches a handler raw.
+      const params = normalizeOptionalParams(op, raw);
+      const submitted = currentSubmissionAuthority();
+      const agent = submitted?.kind === 'remote_agent' ? submitted : undefined;
+      // #9669: a remote agent job calls tools as the connection that submitted it: a tool or parameter its surface
+      // leaves out is refused exactly as MCP dispatch refuses it, before validation and the handler.
+      const surface = agent?.grant.surface ?? 'full';
+      if (surface !== 'full' && !allowedOpNames(operations, surface).has(op.name)) {
+        throw opError('unknown_tool', `${op.name} is not on the ${surface} tool surface of the connection that submitted this job; nothing ran.`,
+          'Use a tool this job lists. Only the brain operator can widen the submitting client\'s surface.');
+      }
+      const surfaceRefusal = paramNotOnSurface(op, params, { transport: 'http', surface, ceiling: surface, canWiden: false, isCallable: () => false });
+      if (surfaceRefusal) throw surfaceRefusal;
+      // #6297: a subagent's full-content read returns the round-trip fields only, not the body twice.
+      if (op.name === 'get_page' && params.include_content === true) params.content_only = true;
+      const validationError = validateParams(op, params);
+      if (validationError) throw new Error(`${toolName}: ${validationError}`);
+      await markPrivate(opCtx, op.name, params, opts);
+      const write = op.name === 'put_page' && opts.stageWrites ? stagePutPage : op.handler;
+      const run = (c: typeof opCtx = opCtx) => op.name === 'put_page'
+        ? write(c, params).catch(e => rethrowWithCurrentRevision(ctx.engine, c.sourceId ?? 'default', params.slug, e))
+        : op.handler(c, params);
+      // GBRA-218: a remote-owned job reads as its client's member, looked up live on every call (a disabled member or
+      // removed binding takes effect at the next tool call); never a GBRA-156 private-pages grant.
+      // GBRA-231: a job a shared agent submitted for an audience reads as that audience, re-checked the same way.
+      const actingFor = agent?.grant.actingFor as AudiencePrincipal[] | undefined;
+      // GST-359 C1: a job submitted for an attested actor reads as that member only while actorCoverage still covers it.
+      const actor = agent?.grant.actor;
+      // GST-1158 E1: and a job tool call that names sources reads them as the scope, exactly as the same call through MCP dispatch.
+      const output = agent && actor
+        ? await (async () => {
+          const identity = await storedActorIdentity(ctx.engine, agent.principal, actor, op.name);
+          const readMode = attestedReadMode(op.name, params, (await attestRightOf(ctx.engine, { principal: agent.principal }))?.read);
+          const access = readMode === 'scope' ? await scopeReadAccess(ctx.engine) : await attestedCallerAccess(ctx.engine, actor, identity);
+          const scoped = await attestedReadScope(ctx.engine, opCtx, actor.member, readMode === 'scope');
+          return withCallerAccess({ ...access, ...readSourcesOf(scoped) }, () => withReadMode(readMode, async () => run(scoped)));
+        })()
+        : opCtx.auth
+        ? await withCallerAccess({ ...await scopedJobAccess(ctx.engine, op, opCtx.auth, actingFor), ...readSourcesOf(opCtx) }, run)
+        : await run();
+      const rejection = op.name === 'put_page' ? putPageRejection(output) : null;
+      if (rejection) throw new Error(rejection);
+      if (op.name === 'get_page' && opts.readBudgetBytes) return budgetedPageRead(ctx.engine, ctx.jobId, opts.readBudgetBytes, params.slug, output);
+      return output;
+    },
+  };
+}
+
+/**
+ * The caller access of a remote-owned job's tool call. GST-363: the same requester-scope gate as dispatch, read live
+ * on every call: on a brain that serves several people, a read by a job whose credential is bound to nobody (and that
+ * names no audience) is refused with requester_scope_required once the grace ends; during it the call runs.
+ */
+async function scopedJobAccess(engine: BrainEngine, op: Operation, auth: NonNullable<OperationContext['auth']>, actingFor: AudiencePrincipal[] | undefined) {
+  const access = await remoteCallerAccess(engine, auth, [], undefined, actingFor, undefined, op.mutating === false);
+  if (!requiresRequesterScope(op, auth)) return access;
+  const credential = await credentialScopeFor(engine, auth);
+  const resolved = await withServesReread(engine, access, credential);
+  requesterScopeGate(op, resolved, credential, 'http');
+  return resolved;
 }
 
 /**

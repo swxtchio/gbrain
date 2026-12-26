@@ -1,3 +1,5 @@
+import { splitProviderModelId } from '../model-id.ts';
+import { isSpendHookStop } from '../spend-hook/setting.ts';
 /**
  * AI service error hierarchy. Three classes mapping to caller decisions:
  *
@@ -37,6 +39,8 @@ export class AIConfigError extends AIServiceError {
     super(message, cause);
     this.name = 'AIConfigError';
   }
+  /** True when the owner switched off or removed the saved key this call needs, so no other provider may take its work. */
+  savedKeyStopped?: boolean;
 }
 
 export class AITransientError extends AIServiceError {
@@ -66,21 +70,37 @@ function carryStatusFields(from: unknown, to: AIServiceError): AIServiceError {
 }
 
 /**
- * Scrub upstream text in place along a wrapped error's cause chain (message,
- * stack, the SDK's responseBody and parsed data), keeping status, headers and
+ * Scrub upstream text in place along a wrapped error's cause chain and the
+ * attempts a retry error holds (message, stack, the request URL, the SDK's
+ * responseBody and parsed data), keeping status, headers and
  * shape, so `.cause` walkers still classify it and nothing serialized or
  * printed later carries what `redact` removes.
  */
-function scrubErrorChain(err: unknown, redact: (text: string) => string): void {
-  let cur = err;
-  for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth++) {
-    const node = cur as Record<string, unknown>;
-    for (const key of ['message', 'stack', 'responseBody']) {
-      if (typeof node[key] === 'string') try { node[key] = redact(node[key] as string); } catch { /* read-only field */ }
-    }
-    if (node.data && typeof node.data === 'object') try { node.data = JSON.parse(redact(JSON.stringify(node.data))); } catch { /* not plain data */ }
-    cur = node.cause;
+function scrubErrorChain(err: unknown, redact: (text: string) => string, depth = 0): void {
+  if (depth >= 4 || !err || typeof err !== 'object') return;
+  const node = err as Record<string, unknown>;
+  for (const key of ['message', 'stack', 'responseBody', 'url']) {
+    if (typeof node[key] === 'string') try { node[key] = redact(node[key] as string); } catch { /* read-only field */ }
   }
+  if (node.data && typeof node.data === 'object') try { node.data = JSON.parse(redact(JSON.stringify(node.data))); } catch { /* not plain data */ }
+  for (const inner of [node.cause, node.lastError, ...(Array.isArray(node.errors) ? node.errors : [])]) scrubErrorChain(inner, redact, depth + 1);
+}
+
+/** #9466: the registry code of a success response whose body the AI SDK could not parse as one JSON document. */
+export const UNPARSEABLE_RESPONSE_CODE = 'provider_response_unparseable';
+
+/**
+ * #9466: the provider answered with a success status and a body that is not one JSON document. The AI SDK raises its
+ * JSON parse error, wrapped in an API call error that carries the 2xx status when it read a response. The same request
+ * gets the same body (the common case: a route that streams Server-Sent Events when `stream` is omitted), so retrying
+ * cannot help. A body that parsed but failed the response schema, and an error status whose body did not parse, are not
+ * this case.
+ */
+function unparseableSuccessResponse(err: unknown): boolean {
+  const e = err as { name?: unknown; statusCode?: unknown; cause?: unknown } | null;
+  if (e?.name === 'AI_JSONParseError') return true;
+  return e?.name === 'AI_APICallError' && typeof e.statusCode === 'number' && e.statusCode >= 200 && e.statusCode < 300
+    && (e.cause as { name?: unknown } | null)?.name === 'AI_JSONParseError';
 }
 
 /** Model ids a provider renamed, mapped to the current id (B-N7: suggested on a 404). */
@@ -96,8 +116,8 @@ const KNOWN_MODEL_RENAMES: Readonly<Record<string, string>> = {
  * (`model-not-found-hint.ts`), appended when the caller knows it.
  */
 export function modelNotFoundFix(context: string | undefined, routeHint = ''): string {
-  const model = context?.match(/\(([^()\s]+:[^()\s]+)\)\s*$/)?.[1];
-  const provider = model?.slice(0, model.indexOf(':'));
+  const model = context?.match(/\(([^()\s:/]+[:/][^()\s]+)\)\s*$/)?.[1];
+  const provider = splitProviderModelId(model).provider;
   const rename = model ? KNOWN_MODEL_RENAMES[model] : undefined;
   return `Check the model id: ${model ? `the ${provider} provider does not serve ${model}` : 'the provider does not serve this model'}, or this key has no access to it. ` +
     'Run `gbrain models` to see the configured model routes, then set a model the provider lists.' +
@@ -137,6 +157,11 @@ export function normalizeAIError(err: unknown, context?: string, redact?: (text:
   // 4xx (except 429) = config-level, non-retryable. A 403 whose body says the
   // project has no access to the model is a model problem, not a key problem.
   if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429) {
+    // #9696: Ollama answers 400 while the runner behind a model restarts; a refused connection to it is an outage.
+    const body = (err as { responseBody?: unknown }).responseBody;
+    if (/\bconnect: connection refused\b|"error"\s*:\s*"connection refused"/.test(`${raw}\n${typeof body === 'string' ? body : ''}`)) {
+      return carryStatusFields(err, new AITransientError(`${ctxPrefix}${msg}`, err));
+    }
     return carryStatusFields(err, new AIConfigError(
       `${ctxPrefix}${msg}`,
       status === 404 || MODEL_NOT_FOUND_MESSAGE_RE.test(msg) ? modelNotFoundFix(context, routeHint)
@@ -144,6 +169,16 @@ export function normalizeAIError(err: unknown, context?: string, redact?: (text:
         : 'Check your model id + provider options match the provider API.',
       err,
     ));
+  }
+
+  // #9466: fixed text only; the SDK's parse error quotes the response body, which must not reach a log or a job row.
+  if (unparseableSuccessResponse(err)) {
+    return Object.assign(carryStatusFields(err, new AIConfigError(
+      `${ctxPrefix}The provider answered with a success status, but the response body could not be parsed as one JSON document.`,
+      'Check that this provider route returns one JSON body for a non-streaming request; a route that streams when `stream` is omitted is the common cause. '
+        + 'Send the field the route needs for that model with gbrain config set provider_chat_options.<provider>:<model> \'{"stream": false}\', or fix the route.',
+      err,
+    )), { code: UNPARSEABLE_RESPONSE_CODE, retryable: false });
   }
 
   // AI SDK named errors
@@ -219,7 +254,7 @@ export function providerContentBlockReason(err: unknown): string | undefined {
   return undefined;
 }
 
-const CONTEXT_OVERFLOW_RE = /context[_ ]length|maximum context|prompt is too long|too many (?:input )?tokens|input (?:is )?too long/i;
+const CONTEXT_OVERFLOW_RE = /context[_ ]length|maximum context|prompt is too long|too many (?:input )?tokens|input (?:is )?too long|exceeds the available context size/i;
 
 /**
  * GBRA-130: a provider refusal of one request's own input, which fails the same
@@ -240,7 +275,8 @@ export function providerItemRefusal(err: unknown): 'content_rejected' | 'request
 }
 
 /** Whole-run LLM failure classes — see classifyGlobalLlmError. */
-export type GlobalLlmErrorClass = 'auth' | 'billing' | 'rate_limit' | 'model_not_found';
+/** `spend_hook`: the user's own spending hook said stop (../spend-hook/hook.ts), which ends the phase's paid work without any item having failed. */
+export type GlobalLlmErrorClass = 'auth' | 'billing' | 'rate_limit' | 'model_not_found' | 'spend_hook';
 
 /**
  * Consecutive rate_limit-classified failures a cycle phase tolerates before
@@ -265,9 +301,22 @@ const PER_ITEM_HTTP_STATUSES = new Set([400, 408, 413, 422]);
 // halts an entire cycle phase, so a stray word inside a raw-output slice
 // must not trip it. Only specific provider phrasings qualify.
 export const BILLING_MESSAGE_RE =
-  /insufficient_quota|quota exceeded|exceeded your (?:current )?quota|credit balance is too low|spend limit|billing_not_active|billing hard limit|payment required/i;
+  /insufficient_quota|quota exceeded|exceeded your (?:current )?quota|credit balance is too low|no credits remaining|spend limit|billing_not_active|billing hard limit|payment required/i;
+// #8385: the provider's structured error type or code, read from a parsed
+// response body, so a 429 whose message names no billing phrase still halts.
+const BILLING_ERROR_CODES = new Set(['insufficient_quota', 'credit_balance_exhausted', 'billing_not_active']);
+
+function billingErrorBody(responseBody: unknown): boolean {
+  if (typeof responseBody !== 'string') return false;
+  try {
+    const error = JSON.parse(responseBody)?.error;
+    return [error?.type, error?.code].some(v => typeof v === 'string' && BILLING_ERROR_CODES.has(v));
+  } catch {
+    return false;
+  }
+}
 const AUTH_MESSAGE_RE =
-  /authentication_error|permission_error|invalid (?:x-)?api[-_ ]?key|api key (?:is )?(?:invalid|expired|missing)|unauthorized/i;
+  /authentication_error|permission_error|invalid (?:x-)?api[-_ ]?key|api key (?:is )?(?:invalid|expired|missing)|unauthorized|failed to authenticate|oauth session expired/i;
 export const RATE_MESSAGE_RE = /rate[-_ ]?limit(?:ed|_error)?\b|too many requests/i;
 // Provider phrasings for an unknown or inaccessible model: OpenAI
 // `model_not_found` / "does not exist or you do not have access" (404),
@@ -287,7 +336,7 @@ const STRUCTURED_JSON_STATUS_RE =
 const STRUCTURED_PROSE_STATUS_RE =
   /(?:\bHTTP[ /]|\bstatus(?:\s+code)?\s*[:= ]\s*)(401|402|403|429)\b/i;
 
-function numericStatusOf(e: unknown): number | undefined {
+export function numericStatusOf(e: unknown): number | undefined {
   const anyErr = e as Record<string, unknown> | null | undefined;
   for (const key of ['status', 'statusCode', 'apiErrorStatus', 'api_error_status']) {
     const v = anyErr?.[key];
@@ -303,7 +352,7 @@ function numericStatusOf(e: unknown): number | undefined {
  * only, and the walk stops after `limit` layers or at a layer already seen,
  * so a self-referencing chain cannot loop.
  */
-function* wrappedErrorLayers(err: unknown, limit = 5): Generator<Record<string, unknown>> {
+export function* wrappedErrorLayers(err: unknown, limit = 5): Generator<Record<string, unknown>> {
   const seen = new Set<object>();
   let layer = err;
   while (layer !== null && typeof layer === 'object' && seen.size < limit && !seen.has(layer)) {
@@ -390,6 +439,7 @@ function statusToClass(status: number): GlobalLlmErrorClass | null {
  * condition, not a transient rate limit.
  */
 export function classifyGlobalLlmError(err: unknown): GlobalLlmErrorClass | null {
+  if (isSpendHookStop(err)) return 'spend_hook';
   const messages: string[] = [];
   let status: number | undefined;
   let cur: unknown = err;
@@ -414,7 +464,7 @@ export function classifyGlobalLlmError(err: unknown): GlobalLlmErrorClass | null
   const rawIdx = message.indexOf('--- raw ---');
   const phraseText = rawIdx === -1 ? message : message.slice(0, rawIdx);
 
-  if (BILLING_MESSAGE_RE.test(phraseText)) return 'billing';
+  if ([...wrappedErrorLayers(err)].some(layer => billingErrorBody(layer.responseBody)) || BILLING_MESSAGE_RE.test(phraseText)) return 'billing';
   if (MODEL_NOT_FOUND_MESSAGE_RE.test(phraseText)) return 'model_not_found';
   if (status !== undefined) {
     const byStatus = statusToClass(status);
@@ -447,6 +497,7 @@ export type GlobalLlmHaltDecision =
   | 'halt-billing'
   | 'halt-rate_limit'
   | 'halt-model_not_found'
+  | 'halt-spend_hook'
   | 'continue';
 
 /** Map a halt decision back to its GlobalLlmErrorClass ('continue' → null). */
@@ -486,6 +537,10 @@ export function createGlobalLlmHaltTracker(): GlobalLlmHaltTracker {
     observe(err, opts) {
       const cls = classifyGlobalLlmError(err);
       lastCls = cls;
+      if (cls === 'spend_hook') {
+        lastNote = 'the spending hook said stop';
+        return 'halt-spend_hook';
+      }
       if (cls === 'auth' || cls === 'billing' || cls === 'model_not_found') {
         lastNote = `${cls} error is a whole-run condition`;
         return `halt-${cls}`;

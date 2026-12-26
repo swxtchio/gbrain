@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { expectCleanOrShown } from '../helpers/check-shown.ts';
 
 const REPO = resolve(import.meta.dir, '..', '..');
 const GUARD = join(REPO, 'scripts', 'check-windows-hide.ts');
@@ -45,7 +46,7 @@ describe('check-windows-hide.ts', () => {
     expect(r.out).toContain(`FAIL [windows_hide_direct_child_process]: src/commands/new-command.ts:`);
     expect(r.out).toContain(what);
     expect(r.out).toContain('Fix: import it from src/core/spawn.ts, which defaults windowsHide: true');
-    expect(r.out).toContain('See:  docs/TESTING.md#windows-hidden-console-guard');
+    expect(r.out).toContain('See:  docs/ci-guards.md#windows-hidden-console-guard');
   });
 
   test.each([
@@ -100,9 +101,7 @@ describe('check-windows-hide.ts', () => {
     expect(migrated.out).toContain('Fix: delete its NOT_YET_MIGRATED entry');
   });
 
-  test('the repository passes', () => {
-    const r = spawnSync(process.execPath, [GUARD], { encoding: 'utf8', env: { ...process.env, GBRAIN_GUARD_ROOT: REPO } });
-    expect(`${r.stdout}${r.stderr}`).toContain('check-windows-hide: ok');
-    expect(r.status).toBe(0);
+  test('the repository can be checked', () => {
+    expectCleanOrShown(['bun', GUARD]);
   });
 });

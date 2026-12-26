@@ -35,7 +35,7 @@ import postgres from '#postgres';
 import { parseJUnit, type TestCase } from '../ci-executed-counts.ts';
 import {
   DEFAULT_ITERATIONS, STRESS_DOCS, TEST_PATH_RE, allTestFiles, armMode, changedFiles, defaultSeed, expandHelper,
-  notStressedReason, parseFileList, profileFor, redact, reproduceLine, validRef, type HelperExpansion, type Profile,
+  notStressedReason, parseFileList, profileFor, redact, replacementsFor, reproduceLine, validRef, type HelperExpansion, type Profile,
 } from './plan.ts';
 
 /** GBRAIN_STRESS_ROOT is a test seam: a fixture tree whose test files the runner executes. */
@@ -45,7 +45,7 @@ const ITERATION_CAP_MS = Number(process.env.GBRAIN_STRESS_ITERATION_TIMEOUT_MS ?
 export interface Args {
   files: string[]; iterations: number; firstIteration: number; base: string; head?: string;
   postgres: boolean; seed?: number; randomize: boolean; out: string; dryRun: boolean;
-  work?: Array<{ file: string; first: number; count: number }>;
+  work?: Array<{ file: string; first: number; count: number; spares?: string[] }>;
 }
 
 export function parseArgs(argv: string[]): Args | string {
@@ -79,8 +79,9 @@ export function parseArgs(argv: string[]): Args | string {
   const bad = parseFileList(a.files.join(' ')).invalid;
   if (bad.length) return `not a repo-relative test file: ${bad.join(', ')} (expected test/…/*.test.ts)`;
   if (a.work) {
-    if (!Array.isArray(a.work) || a.work.some(w => !w || typeof w.file !== 'string' || !TEST_PATH_RE.test(w.file) || w.file.includes('..') || !Number.isInteger(w.first) || w.first < 1 || !Number.isInteger(w.count) || w.count < 1)) {
-      return '--work must be a JSON array of {"file":"test/…/*.test.ts","first":N,"count":N}';
+    if (!Array.isArray(a.work) || a.work.some(w => !w || typeof w.file !== 'string' || !TEST_PATH_RE.test(w.file) || w.file.includes('..') || !Number.isInteger(w.first) || w.first < 1 || !Number.isInteger(w.count) || w.count < 1
+      || (w.spares !== undefined && (!Array.isArray(w.spares) || w.spares.some(s => typeof s !== 'string' || !TEST_PATH_RE.test(s) || s.includes('..')))))) {
+      return '--work must be a JSON array of {"file":"test/…/*.test.ts","first":N,"count":N,"spares":[…]}';
     }
   }
   return a;
@@ -343,7 +344,7 @@ function executedIdentities(dir: string): string[] {
 
 export interface FileResult {
   file: string; profile: Profile['name']; env: Profile['env']; arm: string; status: 'pass' | 'fail' | 'not-stressed';
-  reason?: string; seedBase: number; firstIteration: number; iterations: IterationResult[]; reproduce: string;
+  reason?: string; switchedOff?: boolean; /** Another file ran these iterations instead, so this receipt covers no other shard's. */ replaced?: boolean; seedBase: number; firstIteration: number; iterations: IterationResult[]; reproduce: string;
 }
 
 /** Workflows whose dedicated jobs provide prerequisites (agent binaries, native targets) the stress shards lack. */
@@ -352,7 +353,7 @@ const OWNING_WORKFLOWS = ['heavy-tests.yml', 'native-locks.yml', 'macos-validati
 /** Credentialed URLs of external services (a live Supabase Supavisor pooler) that no CI job provides: a secret by another name. */
 const EXTERNAL_SERVICE_URLS = ['GBRAIN_SUPAVISOR_URL'];
 
-function skipReason(file: string): string | null {
+export function skipReason(file: string): string | null {
   const text = readFileSync(join(ROOT, file), 'utf8');
   if (/process\.platform/.test(text)) return `every test skipped on ${process.platform}: platform-only tests, run by their owning native lane; not stressed`;
   const keys = [...new Set([...text.matchAll(/process\.env\.([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET))/g)].map(m => m[1]!))];
@@ -361,14 +362,56 @@ function skipReason(file: string): string | null {
   if (external.length) return `every test skipped without ${external.join(', ')} (a credentialed external service no CI job holds); not stressed`;
   const owner = OWNING_WORKFLOWS.find(w => { const p = join(ROOT, '.github/workflows', w); return existsSync(p) && readFileSync(p, 'utf8').includes(file); });
   if (owner) return `every test skipped here: its prerequisite (agent binary or native target) comes from its owning job in .github/workflows/${owner}; not stressed`;
+  const lane = receiptLaneReason(file, text);
+  if (lane) return lane;
   if (/process\.env\.GBRAIN_PGBOUNCER_URL/.test(text) && !process.env.GBRAIN_PGBOUNCER_URL) {
-    const pooled = readdirSync(join(ROOT, '.github/workflows')).find(w => { const body = readFileSync(join(ROOT, '.github/workflows', w), 'utf8'); return body.includes(file) && body.includes('GBRAIN_CI_REQUIRE_PGBOUNCER'); });
-    if (pooled) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled job in .github/workflows/${pooled} requires it; not stressed`;
+    const workflow = readdirSync(join(ROOT, '.github/workflows')).map(w => `.github/workflows/${w}`).find(p => requiresPooler(file, p, workflowJobs));
+    if (workflow) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled job in ${workflow} requires it; not stressed`;
+    const scripts = existsSync(join(ROOT, 'scripts')) ? readdirSync(join(ROOT, 'scripts')).filter(s => s.endsWith('.sh')).map(s => `scripts/${s}`) : [];
+    const script = scripts.find(p => requiresPooler(file, p, scriptStatements));
+    if (script) return `every test skipped without the PgBouncer fixture (GBRAIN_PGBOUNCER_URL); its owning pooled runner ${script} requires it; not stressed`;
   }
   return null;
 }
 
-async function stressFile(ctx: RunContext, file: string, profile: Profile, first: number, count: number): Promise<FileResult> {
+/** The unset test switches a file reads (`GBRAIN_TEST_…`, `GBRAIN_REAL_…`): why a file nobody changed can skip every test. */
+export function switchedOffBy(file: string): string[] {
+  const text = readFileSync(join(ROOT, file), 'utf8');
+  return [...new Set([...text.matchAll(/process\.env\.(GBRAIN_(?:TEST|REAL)_[A-Z0-9_]+)/g)].map(m => m[1]!))].filter(name => !name.includes('_SKIP_') && !process.env[name]);
+}
+
+/** The strictest skip reason: the file's owning job requires its prerequisite (GBRAIN_TEST_REQUIRE_*), runs it through
+ *  run-with-receipt.sh and fails that lane on zero executed tests. Only this reason excuses a database arm that never connected. */
+function receiptLaneReason(file: string, text = readFileSync(join(ROOT, file), 'utf8')): string | null {
+  const required = [...new Set([...text.matchAll(/process\.env\.(GBRAIN_TEST_REQUIRE_[A-Z0-9_]+)/g)].map(m => m[1]!))];
+  const claims = (job: string) => {
+    const lines = job.split('\n').filter(l => !l.trim().startsWith('#'));
+    const stepsAt = lines.findIndex(l => l.trim() === 'steps:');
+    if (stepsAt < 0) return false;
+    const steps = lines.slice(stepsAt + 1).reduce<string[][]>((acc, l) => { if (/^\s*- /.test(l)) acc.push([]); acc.at(-1)?.push(l); return acc; }, []);
+    const step = steps.find(s => s.some(l => l.includes('scripts/run-with-receipt.sh') && l.includes(file)));
+    if (!step) return false;
+    const runLine = step.find(l => l.includes('scripts/run-with-receipt.sh') && l.includes(file))!;
+    const lane = runLine.slice(runLine.indexOf('scripts/run-with-receipt.sh') + 'scripts/run-with-receipt.sh'.length).trim().split(/\s+/)[0];
+    const scope = [...lines.slice(0, stepsAt), ...step];
+    const setsAll = required.every(v => scope.some(l => l.trim().startsWith(v + ':') && /^['"]?1['"]?$/.test(l.trim().slice(v.length + 1).trim())));
+    return !!lane && setsAll && lines.some(l => l.includes('scripts/require-executed-tests.ts') && l.trim().split(/\s+/).includes(lane));
+  };
+  const requiring = required.length ? readdirSync(join(ROOT, '.github/workflows')).find(w => workflowJobs(readFileSync(join(ROOT, '.github/workflows', w), 'utf8').split('\n')).some(claims)) : undefined;
+  return requiring ? `every test skipped here: its owning job in .github/workflows/${requiring} supplies the prerequisite, runs it through run-with-receipt.sh with ${required.join(', ')} set, and fails that lane on zero executed tests; not stressed` : null;
+}
+
+/** A workflow's jobs (each top-level key under `jobs:`, env included), so the pooler requirement must be on the job that runs the file. */
+const workflowJobs = (lines: string[]) => lines.reduce<string[][]>((jobs, line) => { if (/^ {2}[\w-]+:/.test(line)) jobs.push([]); jobs.at(-1)?.push(line); return jobs; }, [[]]).map(job => job.join('\n'));
+/** Every two-line neighbourhood of a script, so the pooler requirement must sit beside the file's own test (as at scripts/run-e2e.sh:536-537). */
+const scriptStatements = (lines: string[]) => lines.map((_, i) => lines.slice(Math.max(0, i - 2), i + 3).join('\n'));
+
+function requiresPooler(file: string, path: string, blocks: (lines: string[]) => string[]): boolean {
+  const body = readFileSync(join(ROOT, path), 'utf8');
+  return body.includes(file) && blocks(body.split('\n')).some(block => block.includes(file) && block.includes('GBRAIN_CI_REQUIRE_PGBOUNCER'));
+}
+
+async function stressFile(ctx: RunContext, file: string, profile: Profile, first: number, count: number, replaceable = false): Promise<FileResult> {
   const { args } = ctx;
   const seedBase = args.seed ?? defaultSeed(ctx.sha, file);
   const database = profile.env === 'database';
@@ -380,17 +423,21 @@ async function stressFile(ctx: RunContext, file: string, profile: Profile, first
   for (let index = first; index < first + count; index++) {
     const seed = seedBase + index - 1;
     const it = await runIteration(ctx, file, profile, index, seed, database);
-    if (!it.failures.length && database && it.databaseActivity === 0) {
+    // A file whose every test skips for a known reason is not stressed. On a database arm that never connected, only recorded
+    // skips plus a receipt-checked owning lane (the Rust addon its lane builds, say) explain it; anything else stays a failure.
+    const unconnected = database && it.databaseActivity === 0;
+    const allSkipped = !it.failures.length && index === first && it.executed === 0;
+    const known = !allSkipped ? null : unconnected ? (it.skipped > 0 ? receiptLaneReason(file) : null) : skipReason(file);
+    const switches = allSkipped && !known && replaceable && it.skipped > 0 ? switchedOffBy(file) : [];
+    const reason = known ?? (switches.length ? `every test is switched off here (${switches.join(', ')} not set)` : null);
+    if (reason) { result.status = 'not-stressed'; result.reason = reason; result.switchedOff = switches.length > 0; result.iterations.push(it); log(`  - ${file} ${reason}`); return result; }
+    if (!it.failures.length && unconnected) {
       it.failures.push({ test: '(file-level)', message: 'the PostgreSQL arm never connected: its fresh database served no transaction', signature: 'postgres arm executed no tests' });
     }
     if (!it.failures.length) {
       const ids = executedIdentities(it.receipt);
       if (index === first) {
-        if (it.executed === 0) {
-          const reason = skipReason(file);
-          if (reason) { result.status = 'not-stressed'; result.reason = reason; result.iterations.push(it); log(`  - ${file} ${reason}`); return result; }
-          it.failures.push({ test: '(file-level)', message: 'zero tests executed', signature: 'zero tests executed' });
-        }
+        if (it.executed === 0) it.failures.push({ test: '(file-level)', message: 'zero tests executed', signature: 'zero tests executed' });
         expected = ids;
       } else if (expected) {
         const seen = new Set(ids);
@@ -406,6 +453,33 @@ async function stressFile(ctx: RunContext, file: string, profile: Profile, first
   return result;
 }
 
+/**
+ * One planned item. When nothing runs in a sampled file, the next importer of the same helper is stressed in its place, so
+ * the sample keeps its size. A switched-off file needs one replacement that runs: otherwise nothing was tested, and that fails.
+ */
+async function stressItem(ctx: RunContext, file: string, profile: Profile, first: number, count: number, spares: string[], used: Set<string>): Promise<FileResult[]> {
+  const chosen = await stressFile(ctx, file, profile, first, count, spares.length > 0);
+  const results = [chosen];
+  if (chosen.status !== 'not-stressed' || !spares.length) return results;
+  const why = `nothing ran: ${chosen.reason}`;
+  for (const spare of spares.filter(f => !used.has(f))) {
+    used.add(spare);
+    log(`  nothing ran in ${results.at(-1)!.file}; stressing ${spare} in its place`);
+    const next = await stressFile(ctx, spare, profileFor(spare, { armed: armMode(ROOT, spare).armed, postgres: ctx.args.postgres }), first, count, true);
+    results.push(next);
+    if (next.status === 'not-stressed') continue;
+    chosen.reason = `${why}; stressed ${spare} in its place`;
+    chosen.replaced = true;
+    return results;
+  }
+  chosen.reason = `${why}; nothing ran in ${results.length - 1} replacement(s) either`;
+  if (!chosen.switchedOff) return results;
+  const last = results.at(-1)!;
+  last.status = 'fail';
+  last.iterations[0]!.failures.push({ test: '(file-level)', message: `zero tests executed in ${results.map(r => r.file).join(', ')}`, signature: 'zero tests executed' });
+  return results;
+}
+
 const log = (line: string) => console.log(line);
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -414,7 +488,7 @@ const USAGE = `usage: bun run test:stress [files…] [--iterations N] [--base <r
                          [--seed N] [--first-iteration N] [--randomize] [--work <json>] [--out <dir>] [--dry-run]
 Docs: ${STRESS_DOCS}`;
 
-export interface Selection { files: string[]; helpers: HelperExpansion[]; mergeBase?: string; error?: string }
+export interface Selection { files: string[]; changedTests?: string[]; helpers: HelperExpansion[]; mergeBase?: string; error?: string }
 
 /** The files a run stresses: explicit files, or changed tests plus helper importers versus the merge base. */
 export function selectFiles(args: Args, sha: string): Selection {
@@ -424,7 +498,7 @@ export function selectFiles(args: Args, sha: string): Selection {
   if (changed.error) return { files: [], helpers: [], error: changed.error };
   const tests = changed.helpers.length ? allTestFiles(ROOT) : [];
   const helpers = changed.helpers.map(h => expandHelper(ROOT, h, tests, sha));
-  return { files: [...new Set([...changed.tests, ...helpers.flatMap(h => h.stressed)])].sort(), helpers, mergeBase: changed.mergeBase };
+  return { changedTests: changed.tests, files: [...new Set([...changed.tests, ...helpers.flatMap(h => h.stressed)])].sort(), helpers, mergeBase: changed.mergeBase };
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -432,7 +506,7 @@ async function main(argv: string[]): Promise<number> {
   if (parsed === 'help') { console.log(USAGE); return 0; }
   if (typeof parsed === 'string') { console.error(`test:stress: ${parsed}\n${USAGE}`); return 2; }
   const args = parsed;
-  const sha = process.env.GITHUB_SHA || spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout.trim() || 'unknown';
+  const sha = process.env.GBRAIN_STRESS_SHA || process.env.GITHUB_SHA || spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout.trim() || 'unknown';
   const bun = Bun.version;
   const setupStarted = Date.now();
   const selection = selectFiles(args, sha);
@@ -450,6 +524,8 @@ async function main(argv: string[]): Promise<number> {
       if (wrapper && existsSync(join(ROOT, wrapper)) && !selection.files.includes(wrapper)) { selection.files.push(wrapper); log(`  ${f}: its PostgreSQL arm runs through ${wrapper}; stressing that wrapper too`); }
     }
   }
+  const spares = args.work ? new Map(args.work.map(w => [w.file, w.spares ?? []])) : replacementsFor(ROOT, selection.changedTests ?? [], selection.helpers, f => !notStressedReason(f, liveKeyOnly) && (args.postgres || !f.startsWith('test/e2e/')));
+  const used = new Set<string>();
   const plan = selection.files.map(file => {
     const reason = notStressedReason(file, liveKeyOnly);
     const mode = armMode(ROOT, file);
@@ -506,7 +582,7 @@ async function main(argv: string[]): Promise<number> {
     for (const p of plan) {
       if (p.reason) { results.push({ file: p.file, profile: p.profile.name, env: p.profile.env, arm: p.profile.arm, status: 'not-stressed', reason: p.reason, seedBase: 0, firstIteration: 1, iterations: [], reproduce: '' }); continue; }
       const items = args.work ? args.work.filter(w => w.file === p.file) : [{ file: p.file, first: args.firstIteration, count: args.iterations }];
-      for (const item of items) results.push(await stressFile(ctx, p.file, p.profile, item.first, item.count));
+      for (const item of items) results.push(...await stressItem(ctx, p.file, p.profile, item.first, item.count, spares.get(p.file) ?? [], used));
     }
     const runMs = Date.now() - runStarted;
     const manifest = writeManifest(ctx, results, selection, setupMs, runMs);

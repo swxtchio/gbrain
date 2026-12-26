@@ -1,8 +1,9 @@
 /**
  * A dependent accepted while retention waits on its owner's row lock must keep
  * that owner. A one-statement DELETE sees the pre-lock snapshot and severs the
- * accepted dependency. Real queue.add transactions and PostgreSQL lock evidence
- * establish the interleaving; no sleeps or production-only testing seam.
+ * accepted dependency. PostgreSQL lock evidence establishes the interleaving.
+ * Current admission refuses new children of completed parents, so model an
+ * older writer explicitly for that one relationship.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -61,7 +62,14 @@ describe('PostgreSQL cycle retention racing accepted dependents', () => {
       const submitting = engine.transaction(async tx => {
         const [row] = await tx.executeRaw<{ pid: number }>('SELECT pg_backend_pid() AS pid');
         blockerPid = row!.pid;
-        child = await new MinionQueue(tx).add('race-dependent', {}, { [reference]: owner.id });
+        const txQueue = new MinionQueue(tx);
+        if (reference === 'parent_job_id') {
+          await tx.executeRaw('SELECT id FROM minion_jobs WHERE id = $1 FOR UPDATE', [owner.id]);
+          child = await txQueue.add('race-dependent', {});
+          await tx.executeRaw('UPDATE minion_jobs SET parent_job_id = $1 WHERE id = $2', [owner.id, child.id]);
+        } else {
+          child = await txQueue.add('race-dependent', {}, { private_queue_owner_job_id: owner.id });
+        }
         await commitGate;
       }).catch(error => { submissionError = error; });
 
@@ -69,7 +77,7 @@ describe('PostgreSQL cycle retention racing accepted dependents', () => {
         await waitFor(() => {
           if (submissionError) throw submissionError;
           return child !== undefined;
-        }, { timeoutMs: 5_000, label: 'real queue.add published its dependent inside the held transaction' });
+        }, { timeoutMs: 5_000, label: 'dependent is visible in the publishing transaction' });
         purging = withEnv({ GBRAIN_HOME: home }, () => runCycle(engine, { brainDir: null, phases: ['purge'] }))
           .then(value => { report = value; }, error => { purgeError = error; });
         await waitFor(async () => {

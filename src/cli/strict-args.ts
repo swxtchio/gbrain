@@ -40,14 +40,21 @@ const PACK = { '--pack': null } as const;
 
 export const STRICT_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
   'pages purge-deleted': {
-    flags: ['--dry-run', '--json', '--yes', '--retry-parked'],
-    values: { '--older-than': { re: OLDER_THAN_RE, shape: 'hours (72 or 72h) or days (3d)' } },
+    flags: ['--dry-run', '--json', '--yes', '--retry-parked', '--allow-bulk-purge'],
+    values: { '--older-than': { re: OLDER_THAN_RE, shape: 'hours (72 or 72h) or days (3d)' }, '--approval-id': null },
     maxPositionals: 0,
     fix: { argv: ['pages', 'purge-deleted', '--dry-run', '--json'], why: 'Lists the soft-deleted pages a brain-wide purge would remove; changes nothing.' },
     refusedWhy: {
       '--source': 'The purge is brain-wide: it removes soft-deleted pages from every source, and per-source purge is not supported.',
       '--source-id': 'The purge is brain-wide: it removes soft-deleted pages from every source, and per-source purge is not supported.',
     },
+  },
+  'pages kept': {
+    flags: ['--json', '--yes'],
+    values: { '--source': null, '--to': null },
+    separateValues: true,
+    maxPositionals: Infinity,
+    fix: { argv: ['pages', 'kept', '--json'], why: 'Lists the kept copies of deleted pages; changes nothing.' },
   },
   'cache clear': { flags: ['--yes', '-y'], values: { '--source': null }, separateValues: true, maxPositionals: 0, fix: CACHE_FIX },
   'cache prune': { maxPositionals: 0, fix: CACHE_FIX },
@@ -95,8 +102,22 @@ export const STRICT_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
  * running the real apply. The harness lane (`--harness`) has its own parser.
  */
 export const STRICT_SELF_HELP_SUBCOMMANDS: Readonly<Record<string, StrictSpec>> = {
+  'jobs prune': {
+    flags: ['--dry-run', '--allow-bulk-purge', '--json', '--yes'],
+    values: {
+      '--older-than': { re: /^0*[1-9]\d{0,4}d?$/, shape: 'a whole number of days (30 or 30d)' },
+    },
+    separateValues: true,
+    maxPositionals: 0,
+    fix: { argv: ['jobs', 'prune', '--dry-run'], why: 'Reports how many completed, dead and cancelled jobs would be pruned; deletes nothing.' },
+    refusedWhy: {
+      '--status': 'The prune selects by age alone: it deletes completed, dead and cancelled jobs, and cannot be narrowed to one status.',
+      '--queue': 'The prune runs across every queue and cannot be narrowed to one queue.',
+      '--name': 'The prune runs across every job name and cannot be narrowed to one job name.',
+    },
+  },
   'skillpack reference': {
-    flags: ['--all', '--apply-clean-hunks', '--dry-run', '--json'],
+    flags: ['--all', '--apply-clean-hunks', '--dry-run', '--json', '--update-untouched', '--no-diff', '--accept-historical', '--fail-on-skipped'],
     values: { '--workspace': null, '--since': null },
     maxPositionals: 1,
     when: args => !args.some(a => a === '--harness' || a.startsWith('--harness=')),
@@ -140,13 +161,19 @@ export function strictArgsProblem(spec: StrictSpec, args: readonly string[]): St
   return null;
 }
 
+/** The spec governing `gbrain <command> <sub> ...rest`, or null when the subcommand is not strict here. */
+export function strictSpecFor(command: string, subArgs: readonly string[]): StrictSpec | null {
+  const key = `${command} ${subArgs[0] ?? ''}`;
+  const spec = STRICT_SUBCOMMANDS[key] ?? STRICT_SELF_HELP_SUBCOMMANDS[key];
+  return spec && (!spec.when || spec.when(subArgs.slice(1))) ? spec : null;
+}
+
 /** The `invalid_params` refusal for `gbrain <command> <sub> ...rest`, or null when the subcommand is not strict or the arguments parse. */
 export function strictArgsRefusal(command: string, subArgs: readonly string[]): OperationError | null {
   const key = `${command} ${subArgs[0] ?? ''}`;
-  const spec = STRICT_SUBCOMMANDS[key] ?? STRICT_SELF_HELP_SUBCOMMANDS[key];
+  const spec = strictSpecFor(command, subArgs);
   if (!spec) return null;
   const rest = subArgs.slice(1);
-  if (spec.when && !spec.when(rest)) return null;
   const p = strictArgsProblem(spec, rest);
   if (!p) return null;
   const name = p.token.split('=')[0]!;

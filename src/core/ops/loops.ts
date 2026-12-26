@@ -20,16 +20,21 @@
  */
 
 import { opError, type Operation, type OperationContext, type OperationError } from './contract.ts';
-import type { Action } from '../agent-output.ts';
+import type { Action, Notice } from '../agent-output.ts';
 import { hostFix, invalidParam, opTransport, paramUse, readFix } from './op-fix.ts';
 import { resolveRequestedScope, sourceScopeOpts } from './context.ts';
+import { appliesRemoteReadPolicy, worldOnlyFacts } from '../search/private-visibility.ts';
+import { remotePageAccess } from '../persistence/page-visibility.ts';
 import { validateSourceId } from '../utils.ts';
 import { isGmailHoldKey } from '../google/types.ts';
+import { countUnreadMail, unreadMailLines, type UnreadMail } from '../google/unread-mail.ts';
 import { closedLoopWithActiveFact, retireLoopFact } from '../persistence/loop-fact-retirement.ts';
+import { readsButWritesOnly } from '../persistence/write-grant.ts';
 import {
   addSuppression,
   closeMutedLoops,
   closeOpenLoop,
+  isOwnerOnlyLoop,
   listOpenLoops,
   removeSuppression,
   requeueMutedLoops,
@@ -69,7 +74,7 @@ interface GoogleSourceFreshness {
 async function googleSourceFreshness(
   ctx: OperationContext,
   scope: { sourceId?: string; sourceIds?: string[] },
-): Promise<{ sources: GoogleSourceFreshness[]; stale: boolean; staleSources: string[] }> {
+): Promise<{ sources: GoogleSourceFreshness[]; stale: boolean; staleSources: string[]; failed?: true }> {
   try {
     const rows = await ctx.engine.executeRaw<{ id: string; last_sync_at: string | null; config: unknown }>(
       `SELECT id, last_sync_at, config FROM sources WHERE archived IS NOT TRUE`,
@@ -101,7 +106,7 @@ async function googleSourceFreshness(
     // Fail TOWARD stale: this surface's invariant is "stale-but-confident is
     // worse than nothing" — a DB error must not present confident output
     // with the stale warning suppressed.
-    return { sources: [], stale: true, staleSources: [] };
+    return { sources: [], stale: true, staleSources: [], failed: true };
   }
 }
 
@@ -111,15 +116,17 @@ async function googleSourceFreshness(
  */
 const HELD_WINDOW_MS = 14 * 86_400_000;
 
+interface LoopCoverage { completeness: 'complete' | 'partial'; held: HeldItemView[]; unread: UnreadMail[] }
 interface HeldItemView { source_id: string; key: string; sender: string | null; subject?: string | null; retry_command: string }
 
 /**
  * Held items do not block freshness, so completeness is reported separately:
  * `partial` whenever a held Gmail thread in scope falls inside the window.
  * Remote callers get the sender and the retry command, never the subject.
+ * It is `partial` too while imported mail was not read for promises (`unread`, #13281).
  */
-async function heldCoverage(ctx: OperationContext, sources: GoogleSourceFreshness[], trusted: boolean): Promise<{ completeness: 'complete' | 'partial'; held: HeldItemView[] }> {
-  if (!sources.length) return { completeness: 'complete', held: [] };
+async function heldCoverage(ctx: OperationContext, sources: GoogleSourceFreshness[], trusted: boolean): Promise<LoopCoverage> {
+  if (!sources.length) return { completeness: 'complete', held: [], unread: [] };
   try {
     const { readAllSourceHolds } = await import('../connectors/item-holds-store.ts');
     const now = Date.now();
@@ -133,14 +140,24 @@ async function heldCoverage(ctx: OperationContext, sources: GoogleSourceFreshnes
           retry_command: `gbrain sources retry-held ${entry.sourceId}` });
       }
     }
-    return { completeness: held.length ? 'partial' : 'complete', held };
+    // silent-read-ok: null answers partial below, and keeps the held items
+    const unread = await countUnreadMail(ctx.engine, sources.map((s) => s.id)).catch(() => null);
+    return { completeness: held.length || !unread || unread.length ? 'partial' : 'complete', held, unread: unread ?? [] };
   } catch {
     // Fail toward partial: an unreadable hold state must not read as complete coverage.
-    return { completeness: 'partial', held: [] };
+    return { completeness: 'partial', held: [], unread: [] };
   }
 }
 
 interface WithheldNoiseSender { source_id: string; email: string; open_loops: number; reason: string; preview_command: string }
+
+async function countWithheldForOthers(ctx: OperationContext, sourceId: string, emails: ReadonlySet<string>): Promise<Array<{ email: string; n: number }>> {
+  const counts = new Map<string, number>();
+  for (const { counterparty_email: email } of await loopsForOthers(ctx, await listOpenLoops(ctx.engine, { sourceIds: [sourceId], status: 'open', loopType: 'unanswered_inbound', limit: LISTED_LOOPS_MAX }))) {
+    if (email && emails.has(email)) counts.set(email, (counts.get(email) ?? 0) + 1);
+  }
+  return [...counts].map(([email, n]) => ({ email, n }));
+}
 
 /**
  * #5012: open reply-owed loops from senders the detector now withholds (the
@@ -161,7 +178,7 @@ async function withheldNoise(ctx: OperationContext, sources: GoogleSourceFreshne
       const record = ((await readConnectorCursorState(ctx.engine, row, managed))?.loop_withheld_senders ?? {}) as Record<string, { reason?: string }>;
       const emails = Object.keys(record);
       if (!emails.length) continue;
-      const counts = await ctx.engine.executeRaw<{ email: string; n: number }>(
+      const counts = appliesRemoteReadPolicy(ctx.remote) ? await countWithheldForOthers(ctx, row.id, new Set(emails)) : await ctx.engine.executeRaw<{ email: string; n: number }>(
         `SELECT counterparty_email AS email, count(*)::int AS n FROM open_loops
           WHERE source_id = $1 AND status = 'open' AND loop_type = 'unanswered_inbound'
             AND counterparty_email = ANY(string_to_array($2, E'\n'))
@@ -173,11 +190,13 @@ async function withheldNoise(ctx: OperationContext, sources: GoogleSourceFreshne
     }
     if (!senders.length) return null;
     senders.sort((a, b) => b.open_loops - a.open_loops || a.email.localeCompare(b.email));
-    return { loop_count: senders.reduce((n, x) => n + x.open_loops, 0), sender_count: senders.length, senders: senders.slice(0, 10) };
+    return { loop_count: senders.reduce((n, x) => n + x.open_loops, 0), sender_count: senders.length, senders };
   } catch {
     return null;
   }
 }
+
+const unreadMailFields = ({ unread }: LoopCoverage) => unread.length === 0 ? {} : { unread_mail: unread };
 
 function partialLines(held: HeldItemView[]): string[] {
   const lines = held.slice(0, 10).map((h) => `  - ${h.key}${h.sender ? ` from ${h.sender}` : ''}${h.subject ? `: ${h.subject}` : ''}`);
@@ -245,6 +264,8 @@ interface LoopView {
   /** Trusted-local only. */
   quote?: string;
   deep_link?: string;
+  /** Hidden from remote readers (`gbrain loops hide`). */
+  owner_only?: true;
 }
 
 function loopView(l: OpenLoopRow, trusted: boolean, deepLinks: Map<string, string>): LoopView {
@@ -267,8 +288,20 @@ function loopView(l: OpenLoopRow, trusted: boolean, deepLinks: Map<string, strin
     if (q) base.quote = q;
     const link = deepLinks.get(`${l.id}`);
     if (link) base.deep_link = link;
+    if (isOwnerOnlyLoop(l)) base.owner_only = true;
   }
   return base;
+}
+
+/** The loops a remote reader gets: not one the owner hid, nor one whose page is gone or closed to that reader. The owner keeps hidden ones and those of a page that is gone. */
+async function loopsForOthers(ctx: OperationContext, loops: OpenLoopRow[]): Promise<OpenLoopRow[]> {
+  const owner = !worldOnlyFacts(ctx.remote);
+  const shown = owner ? loops : loops.filter(loop => !isOwnerOnlyLoop(loop));
+  const { readable, closed } = await remotePageAccess(ctx.engine, shown.flatMap(loop => loop.page_slug ? [{ source_id: loop.source_id, slug: loop.page_slug }] : []));
+  return shown.filter(loop => {
+    const page = `${loop.source_id}\u0000${loop.page_slug}`;
+    return !loop.page_slug || (owner ? !closed.has(page) : readable.has(page));
+  });
 }
 
 interface CounterpartyGroup {
@@ -342,24 +375,27 @@ function renderNoCounterparty(lines: string[], none: NoCounterpartyLoops | null,
   if (none.loops_omitted > 0) lines.push(`+${none.loops_omitted} more`);
 }
 
-function renderText(groups: CounterpartyGroup[], none: NoCounterpartyLoops | null, stale: boolean, noGoogleSources: boolean,
-  coverage: { completeness: 'complete' | 'partial'; held: HeldItemView[] }, nowMs: number,
+function renderText(groups: CounterpartyGroup[], none: NoCounterpartyLoops | null, stale: boolean, noGoogleSources: boolean | null,
+  coverage: LoopCoverage, nowMs: number,
   partialStaleSources: string[]): string {
   const lines: string[] = [];
-  const { held } = coverage;
-  if (stale) lines.push('⚠ google sources have not synced recently — this may be out of date.');
+  const { held, unread } = coverage;
+  const missing = [...partialLines(held), ...unreadMailLines(unread)];
+  if (noGoogleSources === null) lines.push('⚠ the sources could not be read — whether a google source exists and when it last synced are unknown.');
+  else if (stale) lines.push('⚠ google sources have not synced recently — this may be out of date.');
   else if (partialStaleSources.length > 0) {
     lines.push(
       `⚠ some google sources have not synced recently — this may be out of date: ${partialStaleSources.join(', ')}.`,
     );
   }
   const partial = coverage.completeness === 'partial';
-  const what = held.length ? `${held.length} held item(s) could not be imported:` : 'the held-item state could not be read.';
+  const what = noGoogleSources === null ? 'the sources could not be read, so held mail is unknown.'
+    : held.length ? `${held.length} held item(s) could not be imported:` : unread.length ? 'some mail was not read for promises:' : 'the held-item state could not be read.';
   if (partial && groups.length === 0 && !none) {
-    lines.push(`No open loops found, but coverage is partial: ${what}`, ...partialLines(held));
+    lines.push(`No open loops found, but coverage is partial: ${what}`, ...missing);
     return lines.join('\n');
   }
-  if (partial) lines.push(`⚠ Coverage is partial: ${what}`, ...partialLines(held), '');
+  if (partial) lines.push(`⚠ Coverage is partial: ${what}`, ...missing, '');
   if (groups.length === 0 && none) {
     lines.push('No person is waiting on you; these open loops name no counterparty:');
     renderNoCounterparty(lines, none, nowMs);
@@ -390,6 +426,43 @@ function renderText(groups: CounterpartyGroup[], none: NoCounterpartyLoops | nul
   return lines.join('\n');
 }
 
+const OPEN_LOOPS_ROW_CAP = 500;
+/** The most loops one listOpenLoops read returns; a remote read filters them before the row cap applies. */
+const LISTED_LOOPS_MAX = 1000;
+
+const ISO_AS_OF_RE = /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|([+-])(\d{2}):?(\d{2}))?)?$/i;
+
+function parseAsOfTimestamp(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = ISO_AS_OF_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return null;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    const fracZero = !match[7] || /^0+$/.test(match[7]);
+    const isEndOfDay = hour === 24 && minute === 0 && second === 0 && fracZero;
+    if (!isEndOfDay && (hour > 23 || minute > 59 || second > 59)) return null;
+  }
+  if (match[8] !== undefined) {
+    const tzHour = Number(match[9]);
+    const tzMin = Number(match[10]);
+    if (tzHour > 23 || tzMin > 59) return null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 const open_loops: Operation = {
   name: 'open_loops',
   mutating: false,
@@ -403,17 +476,19 @@ const open_loops: Operation = {
     'deterministic Gmail thread-state detector and the LLM commitment extractor. Remote callers get ' +
     'redacted evidence (no verbatim quotes); trusted local callers also get quotes, Gmail deep links, ' +
     'entity-card context, and a pre-rendered text digest. Carries google-source freshness (stale flag) and ' +
-    'completeness: when it is "partial", some mail in the window is held after repeated import failures; present the ' +
-    'answer as partial and name the held items and their retry command. The grouped view also returns withheld_noise ' +
+    'completeness: when it is "partial", some mail in the window is held after repeated import failures (or, with ' +
+    'no_google_sources: null, the sources could not be read), or saved mail was not read for promises (unread_mail: ' +
+    'threads per source); present the ' +
+    'answer as partial, name the held items and their retry command, and read the unread mail yourself. The grouped view also returns withheld_noise ' +
     '(null when none): open reply-owed loops from senders whose mail the detector now treats as automated, with a ' +
     'per-sender preview_command for closing them.',
   params: {
     group_by: { type: 'string', enum: ['counterparty', 'none'], description: "Default 'counterparty' (ranked groups)." },
     status: { type: 'string', enum: ['open', 'done', 'dropped', 'stale'], description: "Default 'open', except with `id`, where any status matches." },
-    id: { type: 'number', description: 'Fetch the single loop with this id (ids come from earlier open_loops results). Matches any status unless `status` is passed; the source scope still applies, and the grouped view omits `text`.' },
+    id: { type: 'number', minimum: 1, description: 'Fetch the single loop with this id (ids come from earlier open_loops results). Matches any status unless `status` is passed; the source scope still applies, and the grouped view omits `text`.' },
     loop_type: { type: 'string', enum: ['commitment_owed_by_me', 'commitment_owed_to_me', 'unanswered_inbound', 'unanswered_outbound', 'decision_pending'], description: 'Filter to one loop type.' },
     counterparty: { type: 'string', description: 'Filter to one counterparty (slug or email).' },
-    limit: { type: 'number', description: 'Grouped: max groups (default 3). Flat: max loops (default 50). The internal fetch is capped at 500 rows; `truncated: true` marks a hit.' },
+    limit: { type: 'number', description: 'Grouped: max groups (default 3). Flat: max loops (default 50); `count` is the number matched (at most 500) and `truncated: true` marks a list cut by this limit or by the 500-row internal cap (then `count` is a lower bound).' },
     include_context: { type: 'boolean', description: 'Attach the counterparty entity card per group (trusted local only). Default true.' },
     source_id: { type: 'string', description: "Scope to one source (e.g. the google source, when the caller's transport is bound elsewhere). Remote callers must hold a grant covering it." },
     all_sources: { type: 'boolean', description: 'Trusted local: span every source in the brain. Remote callers stay inside their grant.' },
@@ -422,9 +497,9 @@ const open_loops: Operation = {
   scope: 'read',
   annotations: { readOnlyHint: true },
   handler: async (ctx, p) => {
-    const trusted = ctx.remote === false;
-    const nowMs = p.as_of === undefined ? Date.now() : Date.parse(String(p.as_of));
-    if (!Number.isFinite(nowMs)) {
+    const trusted = !appliesRemoteReadPolicy(ctx.remote);
+    const nowMs = p.as_of === undefined ? Date.now() : parseAsOfTimestamp(p.as_of);
+    if (nowMs === null) {
       throw invalidParam(ctx, 'open_loops', 'as_of', `open_loops: as_of must be an ISO 8601 timestamp, got ${JSON.stringify(p.as_of)}`,
         { def: open_loops.params.as_of, example: '2026-04-03T09:00:00Z' });
     }
@@ -449,7 +524,7 @@ const open_loops: Operation = {
     // derive from private email — so a remote source_id must sit inside the
     // caller's grant, scalar or federated.
     if (!trusted && typeof p.source_id === 'string') {
-      const allowed = ctx.auth?.allowedSources;
+      const allowed = ctx.auth?.allowedSources ?? (ctx.remote === false ? ctx.localFederatedSourceIds : undefined);
       const inGrant =
         (allowed && allowed.length > 0 && allowed.includes(p.source_id)) ||
         (!(allowed && allowed.length > 0) && ctx.sourceId === p.source_id);
@@ -474,33 +549,39 @@ const open_loops: Operation = {
         { fix: sourcesFix('Lists the sources this connection can read.') },
       );
     }
-    const loops = await listOpenLoops(ctx.engine, {
+    const listed = await listOpenLoops(ctx.engine, {
       ...(scope.sourceIds ? { sourceIds: scope.sourceIds } : {}),
       ...(scope.sourceId ? { sourceIds: [scope.sourceId] } : {}),
       status,
       ...(p.loop_type ? { loopType: p.loop_type as LoopType } : {}),
       ...(p.counterparty ? { counterparty: p.counterparty as string } : {}),
       ...(loopId === undefined ? {} : { loopId }),
-      limit: 500,
+      limit: trusted ? OPEN_LOOPS_ROW_CAP + 1 : LISTED_LOOPS_MAX,
     });
+    const loops = trusted ? listed : await loopsForOthers(ctx, listed);
+    const capped = loops.length > OPEN_LOOPS_ROW_CAP || listed.length === LISTED_LOOPS_MAX;
+    if (loops.length > OPEN_LOOPS_ROW_CAP) loops.length = OPEN_LOOPS_ROW_CAP;
     const freshness = await googleSourceFreshness(ctx, scope);
-    const noGoogleSources = freshness.sources.length === 0;
+    // #8452: a failed sources read proves neither that no google source exists nor that coverage is complete.
+    const noGoogleSources = freshness.failed ? null : freshness.sources.length === 0;
+    if (freshness.failed) ctx.emitNotice?.(SOURCES_UNREADABLE_NOTICE);
+    else if (!trusted && noGoogleSources && loops.length === 0) ctx.emitNotice?.(noGoogleInScopeNotice(scope.sourceIds ?? (scope.sourceId ? [scope.sourceId] : [])));
     const partialStaleSources = freshness.stale ? [] : freshness.staleSources;
-    const coverage = await heldCoverage(ctx, freshness.sources, trusted);
+    const coverage = freshness.failed ? { completeness: 'partial' as const, held: [], unread: [] } : await heldCoverage(ctx, freshness.sources, trusted);
     const deepLinks = trusted ? await deepLinksFor(ctx, loops) : new Map<string, string>();
 
-    const truncated = loops.length >= 500;
     if (groupBy === 'none') {
       const limit = Math.min(Math.max((p.limit as number | undefined) ?? 50, 1), 500);
       return {
         loops: loops.slice(0, limit).map((l) => loopView(l, trusted, deepLinks)),
         count: loops.length,
-        truncated,
+        truncated: capped || loops.length > limit,
         stale: freshness.stale,
         sources: freshness.sources,
         ...(partialStaleSources.length > 0 ? { stale_sources: partialStaleSources } : {}),
         completeness: coverage.completeness,
         held: coverage.held,
+        ...unreadMailFields(coverage),
         no_google_sources: noGoogleSources,
         redacted: !trusted,
       };
@@ -597,12 +678,13 @@ const open_loops: Operation = {
       no_counterparty: noCounterparty,
       ...(loopId === undefined ? { withheld_noise: await withheldNoise(ctx, freshness.sources) } : {}),
       count: loops.length,
-      truncated,
+      truncated: capped,
       stale: freshness.stale,
       sources: freshness.sources,
       ...(partialStaleSources.length > 0 ? { stale_sources: partialStaleSources } : {}),
       completeness: coverage.completeness,
       held: coverage.held,
+      ...unreadMailFields(coverage),
       no_google_sources: noGoogleSources,
       redacted: !trusted,
       as_of: new Date(nowMs).toISOString(),
@@ -614,7 +696,8 @@ const open_loops: Operation = {
 };
 
 /**
- * open_loops `id`: absent or null means a list read. Anything else must be a
+ * open_loops `id`: absent or null means a list read (over the tool paths, 0
+ * reads as absent too: `minimum: 1`, GST-927). Anything else must be a
  * positive safe integer. The refusal never echoes the raw value. The digest
  * stays off for a lookup because it describes the open list ("waiting on
  * you", "You are clean"), which is false for a closed or missing loop.
@@ -636,6 +719,26 @@ function sourcesFix(why: string): Action {
   return readFix(why, { argv: ['gbrain', 'sources', 'list', '--json'], mcp: { tool: 'sources_list', arguments: {} } });
 }
 
+/** #8452: carries no database error text; the answer is partial until a read succeeds. */
+const SOURCES_UNREADABLE_NOTICE: Notice = {
+  code: 'loops_source_read_failed',
+  kind: 'degraded',
+  why: 'open_loops could not read the sources table, so whether a google source is in scope, when it last synced and which mail is held ' +
+    'are unknown (no_google_sources: null, completeness: "partial"). An empty answer is not "inbox clean"; repeat the call.',
+};
+
+/** #7286: names only the sources this read covered, all inside the grant, so the text is the same whether or not a google source exists outside it. */
+function noGoogleInScopeNotice(readSources: string[]): Notice {
+  return {
+    code: 'loops_no_google_in_scope',
+    kind: 'info',
+    why: `open_loops read only ${readSources.join(', ') || 'none'}, inside this connection's grant, and none of them is a google source, ` +
+      'so it had nothing to read: this is not "inbox clean", and it says nothing about sources outside the grant. ' +
+      "Pass source_id naming a google source this connection is granted, or ask the brain's owner to grant one.",
+    fix: sourcesFix('Lists the sources this connection can read; pass a google one as source_id.'),
+  };
+}
+
 function closeFix(ctx: OperationContext, p: Record<string, unknown>): { fix?: Action } {
   if (typeof p.id !== 'number' || !Number.isSafeInteger(p.id)) return {};
   return { fix: hostFix(ctx, ['gbrain', 'loops', p.status === 'dropped' ? 'drop' : 'done', String(p.id)],
@@ -650,7 +753,7 @@ function muteScopeError(ctx: OperationContext, verb: 'mute' | 'unmute', p: Recor
   const value = typeof p.value === 'string' && MUTE_VALUE.test(p.value) ? p.value : undefined;
   return opError('permission_denied', `loops_${verb}: source "${sourceId}" is outside the caller's write scope`,
     writeSource
-      ? `Nothing changed. This connection writes only to source '${writeSource}': pass source_id '${writeSource}', or have the user run the ${verb} from the trusted local CLI (command in fix).`
+      ? `Nothing changed. ${readsButWritesOnly(ctx, sourceId, writeSource)}This connection writes only to source '${writeSource}': pass source_id '${writeSource}', or have the user run the ${verb} from the trusted local CLI (command in fix).`
       : `Nothing changed. This connection has no bound write source; the user can run the ${verb} from the trusted local CLI (command in fix).`,
     kind && value ? { fix: hostFix(ctx, ['gbrain', 'loops', verb, kind, value, '--source', sourceId],
       'A suppression is a write; remote callers write only inside their bound source.') } : {});
@@ -710,7 +813,7 @@ const loops_close: Operation = {
         throw opError(
           'permission_denied',
           `loops_close: source "${requested}" is outside the caller's write scope`,
-          `Nothing was closed. This connection writes only to source '${writeSource}': omit source_id to close there, or have the user close it from the trusted local CLI (command in fix).`,
+          `Nothing was closed. ${readsButWritesOnly(ctx, requested, writeSource)}This connection writes only to source '${writeSource}': omit source_id to close there, or have the user close it from the trusted local CLI (command in fix).`,
           closeFix(ctx, p),
         );
       }

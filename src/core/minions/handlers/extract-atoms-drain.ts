@@ -14,6 +14,10 @@ import type { MinionHandler } from '../types.ts';
  */
 export function makeExtractAtomsDrainHandler(engine: BrainEngine): MinionHandler {
   return async (job) => {
+    const { EXTRACT_ATOMS_SWITCH, paidStepOff } = await import('../../paid-step-switch.ts');
+    if (await paidStepOff(engine, EXTRACT_ATOMS_SWITCH)) {
+      return { phase: 'extract_atoms', status: 'skipped', reason: 'disabled', enable_hint: `gbrain config set ${EXTRACT_ATOMS_SWITCH} true` };
+    }
     if (job.data.retryRequestId !== undefined) {
       if (typeof job.data.retryRequestId !== 'string' || typeof job.data.sourceId !== 'string') throw new Error('Atom retry requires sourceId and retryRequestId strings.');
       const { retryManagedAtomBatch } = await import('../../persistence/atom-retry.ts');
@@ -63,7 +67,9 @@ export function makeExtractAtomsDrainHandler(engine: BrainEngine): MinionHandler
       // over instead — matching the existing behavior for every other
       // handler failure. Partial success (>=1 item extracted) keeps
       // completing normally, unchanged.
-      if (result.status === 'provider_failure' && pastDeadline()) {
+      // #6817: an auth, billing, unknown-model or content-block outage repeats on every attempt; dead-letter it once.
+      const { drainOutcome } = await import('../../cycle/extract-atoms-drain-outcome.ts');
+      if (result.status === 'provider_failure' && (pastDeadline() || !drainOutcome(result).retryable)) {
         throw new UnrecoverableError(formatDrainProviderFailure(result, { final: true }));
       }
       if (result.status === 'provider_failure') {

@@ -32,6 +32,7 @@
 
 import { BudgetMeter, loadAllowUnpriced, loadPricingOverrides, parseBudgetUsd, type SubmitEstimate, type BudgetCheckResult } from './budget-meter.ts';
 import { sourceScopeOpts, type OperationContext } from '../operations.ts';
+import { paidStepOff } from '../paid-step-switch.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { CyclePhase, PhaseResult, PhaseStatus, PhaseError } from '../cycle.ts';
 import type { ProgressReporter } from '../progress.ts';
@@ -56,6 +57,8 @@ export interface BasePhaseOpts {
    * has no dry-run path of its own (#4823). `ctx.dryRun` is honored too.
    */
   dryRun?: boolean;
+  /** `gbrain dream --phase <name> --once`: run although the phase's `enabledKey` switch is off. */
+  once?: boolean;
   /** Optional explicit budget override in USD. Otherwise base reads config. */
   budgetUsd?: number;
   /** Optional injected BudgetMeter (tests). When set, replaces the default constructed one. */
@@ -108,6 +111,9 @@ export abstract class BaseCyclePhase {
 
   /** Default budget cap in USD if no config override is present. */
   protected abstract readonly budgetUsdDefault: number;
+
+  /** Config key of the phase's off switch: an explicit value that is not true/1/yes/on skips the phase before any paid call. */
+  protected readonly enabledKey?: string;
 
   /**
    * The phase's actual work. Subclass implements this; base wraps it with
@@ -171,6 +177,13 @@ export abstract class BaseCyclePhase {
     return this.meter.check(estimate);
   }
 
+  /** Read-only pre-check before paid pre-judge work (e.g., query embeddings/reranking). */
+  protected canAffordBudget(estimate: SubmitEstimate): boolean {
+    if (!this.meter || typeof this.meter.canAfford !== 'function') return true;
+    if (this.meter.budgetCapUsd <= 0) return false;
+    return this.meter.canAfford(estimate);
+  }
+
   /**
    * BudgetMeter instance for this run. Set by run() (or injected via opts.meter
    * for tests). Subclass accesses it via checkBudget() rather than directly.
@@ -178,13 +191,22 @@ export abstract class BaseCyclePhase {
   protected meter?: BudgetMeter;
 
   /**
-   * Resolve the budget cap from config (or default). Override is the explicit
-   * value passed via opts.budgetUsd. Otherwise: config[budgetUsdKey] → default.
+   * Resolve the budget cap: the explicit opts.budgetUsd, then the file config's
+   * budgetUsdKey (top-level, or under `cycle` keyed by the part after `cycle.`,
+   * the shape GBrainConfig.cycle carries), then the value `gbrain config set` stored (engine.getConfig,
+   * the plane every other paid dream phase reads), then the default. The cycle
+   * hands these phases file-only config, so without the stored read an
+   * operator's cap, a 0 included, never bound. An unreadable stored value keeps
+   * the default. The 0 that turning the phase's switch off saved doesn't bind a `--once` run, which passes that switch.
    */
-  private resolveBudgetUsd(ctx: OperationContext, opts: BasePhaseOpts): number {
+  private async resolveBudgetUsd(ctx: OperationContext, opts: BasePhaseOpts): Promise<number> {
     if (typeof opts.budgetUsd === 'number') return opts.budgetUsd;
-    const raw = (ctx.config as unknown as Record<string, unknown>)[this.budgetUsdKey];
-    return parseBudgetUsd(typeof raw === 'number' || typeof raw === 'string' ? raw : undefined, this.budgetUsdDefault);
+    const config = (ctx.config ?? {}) as unknown as Record<string, unknown>;
+    const raw = config[this.budgetUsdKey] ?? (config.cycle as Record<string, unknown> | undefined)?.[this.budgetUsdKey.replace(/^cycle\./, '')];
+    if (typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')) return parseBudgetUsd(raw, this.budgetUsdDefault);
+    const stored = await Promise.resolve(ctx.engine.getConfig?.(this.budgetUsdKey)).catch(() => null);
+    const cap = parseBudgetUsd(stored, this.budgetUsdDefault);
+    return cap === 0 && opts.once && this.enabledKey && await paidStepOff(ctx.engine, this.enabledKey) ? this.budgetUsdDefault : cap;
   }
 
   /**
@@ -213,9 +235,19 @@ export abstract class BaseCyclePhase {
       };
     }
 
+    if (this.enabledKey && !opts.once && await paidStepOff(ctx.engine, this.enabledKey)) {
+      return {
+        phase: this.name,
+        status: 'skipped',
+        duration_ms: Date.now() - t0,
+        summary: `${this.name} skipped: ${this.enabledKey} is off`,
+        details: { reason: 'disabled', enable_hint: `gbrain config set ${this.enabledKey} true` },
+      };
+    }
+
     // Budget meter construction. The default path reads config; tests inject.
     if (!opts.meter) {
-      const budgetUsd = this.resolveBudgetUsd(ctx, opts);
+      const budgetUsd = await this.resolveBudgetUsd(ctx, opts);
       this.meter = new BudgetMeter({
         budgetUsd,
         phase: this.name,

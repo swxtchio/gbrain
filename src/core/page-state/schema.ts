@@ -1,5 +1,23 @@
+import { requireMaintainerPoliciesSql } from '../derived-state-maintainers.ts';
+
 /** NULL marks a legacy snapshot whose deletion state was not recorded. */
 export const PAGE_VERSION_DELETION_SCHEMA_SQL = `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN;`;
+
+/** A tag write moves its page's revision; under RLS the writer needs the page (#7637, derived-state-maintainers.ts). */
+export const TAG_REVISION_FUNCTION_SQL = `CREATE OR REPLACE FUNCTION gbrain_advance_tag_revision() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $fn$
+    BEGIN
+      IF TG_OP = 'UPDATE' AND (NEW.page_id, NEW.tag) IS NOT DISTINCT FROM (OLD.page_id, OLD.tag) THEN
+        RETURN NULL;
+      END IF;
+      ${requireMaintainerPoliciesSql('pages', ['SELECT', 'UPDATE'], '      ')}
+      IF TG_OP <> 'INSERT' THEN
+        UPDATE pages SET knowledge_revision = gen_random_uuid() WHERE id = OLD.page_id;
+      END IF;
+      IF TG_OP <> 'DELETE' AND (TG_OP = 'INSERT' OR (NEW.page_id, NEW.tag) IS DISTINCT FROM (OLD.page_id, OLD.tag)) THEN
+        UPDATE pages SET knowledge_revision = gen_random_uuid() WHERE id = NEW.page_id;
+      END IF;
+      RETURN NULL;
+    END $fn$`;
 
 /**
  * Shared by migration 150 and both schema blobs, so Postgres also replays it
@@ -40,19 +58,37 @@ export const PAGE_STATE_SCHEMA_STATEMENTS = [
       ALTER TABLE pages ALTER COLUMN knowledge_revision SET NOT NULL;
     END IF;
   END $do$`,
-  `ALTER TABLE pages ADD COLUMN IF NOT EXISTS text_projection_revision UUID`,
-  `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS knowledge_revision UUID`,
-  `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS timeline TEXT`,
-  `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS title TEXT`,
-  `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS type TEXT`,
-  `ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS tags JSONB`,
-  PAGE_VERSION_DELETION_SCHEMA_SQL,
+  `DO $do$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pages'::regclass AND attname = 'text_projection_revision' AND NOT attisdropped) THEN
+      ALTER TABLE pages ADD COLUMN IF NOT EXISTS text_projection_revision UUID;
+    END IF;
+  END $do$`,
+  `DO $do$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'knowledge_revision' AND NOT attisdropped) THEN
+      ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS knowledge_revision UUID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'timeline' AND NOT attisdropped) THEN
+      ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS timeline TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'title' AND NOT attisdropped) THEN
+      ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS title TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'type' AND NOT attisdropped) THEN
+      ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS type TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'tags' AND NOT attisdropped) THEN
+      ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS tags JSONB;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'page_versions'::regclass AND attname = 'is_deleted' AND NOT attisdropped) THEN
+      ${PAGE_VERSION_DELETION_SCHEMA_SQL}
+    END IF;
+  END $do$`,
   `CREATE TABLE IF NOT EXISTS page_write_guards (
     source_incarnation UUID NOT NULL REFERENCES sources(incarnation) ON DELETE CASCADE,
     slug TEXT NOT NULL,
     PRIMARY KEY (source_incarnation, slug)
   )`,
-  `CREATE OR REPLACE FUNCTION gbrain_advance_page_revision() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $fn$
+  `CREATE OR REPLACE FUNCTION gbrain_advance_page_revision() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $fn$
     DECLARE body_moved boolean := false;
     BEGIN
       IF OLD.knowledge_revision IS NULL THEN
@@ -82,24 +118,10 @@ export const PAGE_STATE_SCHEMA_STATEMENTS = [
       END IF;
       RETURN NEW;
     END $fn$`,
-  `DROP TRIGGER IF EXISTS pages_knowledge_revision ON pages`,
-  `CREATE TRIGGER pages_knowledge_revision BEFORE UPDATE ON pages
+  `CREATE OR REPLACE TRIGGER pages_knowledge_revision BEFORE UPDATE ON pages
     FOR EACH ROW EXECUTE FUNCTION gbrain_advance_page_revision()`,
-  `CREATE OR REPLACE FUNCTION gbrain_advance_tag_revision() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public AS $fn$
-    BEGIN
-      IF TG_OP = 'UPDATE' AND (NEW.page_id, NEW.tag) IS NOT DISTINCT FROM (OLD.page_id, OLD.tag) THEN
-        RETURN NULL;
-      END IF;
-      IF TG_OP <> 'INSERT' THEN
-        UPDATE pages SET knowledge_revision = gen_random_uuid() WHERE id = OLD.page_id;
-      END IF;
-      IF TG_OP <> 'DELETE' AND (TG_OP = 'INSERT' OR (NEW.page_id, NEW.tag) IS DISTINCT FROM (OLD.page_id, OLD.tag)) THEN
-        UPDATE pages SET knowledge_revision = gen_random_uuid() WHERE id = NEW.page_id;
-      END IF;
-      RETURN NULL;
-    END $fn$`,
-  `DROP TRIGGER IF EXISTS tags_knowledge_revision ON tags`,
-  `CREATE TRIGGER tags_knowledge_revision AFTER INSERT OR DELETE OR UPDATE ON tags
+  TAG_REVISION_FUNCTION_SQL,
+  `CREATE OR REPLACE TRIGGER tags_knowledge_revision AFTER INSERT OR DELETE OR UPDATE ON tags
     FOR EACH ROW EXECUTE FUNCTION gbrain_advance_tag_revision()`,
 ] as const;
 

@@ -11,6 +11,9 @@ import { searchLimitCap } from './eval-pool-depth.ts';
 import { getFtsLanguage } from '../fts-language.ts';
 import { chunkGenerationFilter, requiresSafeChunks } from './safe-chunks.ts';
 import { normalizeAlias } from './alias-normalize.ts';
+import { titleNameVariants } from './title-match.ts';
+import { frontmatterWhereSql } from './frontmatter-where.ts';
+import { timelineStaleAtCutoffSql } from './read-policy-sql.ts';
 import { resolveBoostMap, resolveHardExcludes } from './source-boost.ts';
 import {
   boundWebsearchQuery,
@@ -29,7 +32,39 @@ export interface SearchTitlesDialect {
   staleProbe: boolean;
   /** chunkManifestReads; unset reads the manifest. */
   chunkManifest?: boolean;
+  /** Match and rank title lexemes only, for local callers too: the OR re-run whose whole-vector matches do not fit the cap (#7135) and the cut strict attempt (#7082). */
+  relaxed?: boolean;
+  /**
+   * A local caller's OR re-run (GST-2899): rank the whole-vector matches only when all of them fit
+   * `titleWholeVectorCandidates()`; a set that does not fit returns one row of nulls marked `candidates_cut`, and only then
+   * does the caller run the title-only statement. The candidate count has no ORDER BY, since nothing is cut from it: ordered by page id it walked
+   * pages_pkey for a word on a few percent of pages (about 0.8 s at 1,000,000 pages against 40 ms from idx_pages_search).
+   */
+  completeOnly?: boolean;
+  /**
+   * Per-word rarity probe for `rankByRarity` (engine-sql/titles.ts): a word
+   * participates only when fewer than `limit` pages match its title. Stop the
+   * candidate scan at `LIMIT $3` and skip ranking and representative-chunk
+   * reads whenever the count reaches `$3`.
+   */
+  rareOnly?: boolean;
+  /** Rank titles among the first this many matching pages only: the answer of a step that ran out of time. */
+  partial?: number;
 }
+
+/**
+ * #7082: a local caller's strict attempt matches the whole vector (title plus
+ * timelines, timeline_entries rows included), and a very common word matched
+ * most pages, so ranking read every matching vector until the statement timeout.
+ * It now ranks at most this many matching pages, the ones with the lowest page
+ * ids, so a cut keeps the same pages on every call for the same data; a term
+ * that matches fewer is ranked exactly as before, and a cut attempt is
+ * completed by the title-only statement (engine-sql/titles.ts).
+ */
+let wholeVectorCandidates = 5000;
+export function titleWholeVectorCandidates(): number { return wholeVectorCandidates; }
+/** Test seam: lower the cap so a small fixture can be cut. */
+export function __setTitleWholeVectorCandidatesForTests(n: number): void { wholeVectorCandidates = n; }
 
 export interface SearchTitlesStatement {
   sql: string;
@@ -37,14 +72,6 @@ export interface SearchTitlesStatement {
   params: unknown[];
   safeChunks: boolean;
 }
-
-/**
- * Label every lexeme of a tsquery's text form with weight A
- * (`'acm' & !'secret'` → `'acm':A & !'secret':A`; prefix `'acm':*` →
- * `'acm':*A`). Lexemes are single-quoted with `''` escapes in that form.
- */
-const WEIGHT_A_QUERY = (ftsLang: string): string =>
-  `regexp_replace(websearch_to_tsquery('${ftsLang}', gbrain_fts_input($1))::text, '(''(?:[^'']|'''')*'')(?::(\\*))?', '\\1:\\2A', 'g')::tsquery`;
 
 export function buildSearchTitlesStatement(query: string, opts: SearchOpts | undefined, dialect: SearchTitlesDialect): SearchTitlesStatement {
   const limit = clampSearchLimit(opts?.limit, 20, searchLimitCap());
@@ -59,11 +86,18 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
   // FTS config name (e.g. 'english', 'pt_br'). Validated by getFtsLanguage()
   // — safe to interpolate into raw SQL.
   const ftsLang = getFtsLanguage();
-  const tsq = `websearch_to_tsquery('${ftsLang}', gbrain_fts_input($1))`;
-  const matchSql = safeChunks ? `p.search_vector @@ ${WEIGHT_A_QUERY(ftsLang)}` : `p.search_vector @@ ${tsq}`;
-  const rankSql = safeChunks ? `ts_rank_cd(ts_filter(p.search_vector, '{a}'), ${tsq})` : `ts_rank_cd(p.search_vector, ${tsq})`;
-
   const params: unknown[] = [boundWebsearchQuery(query), normalizeAlias(query), limit, offset];
+  // #7471: each given-name variant ("matthew example" for "Matt Example") is
+  // ORed into the query as its own websearch query, so a title that spells the
+  // given name another way still matches every word. The OR fallback rebinds
+  // only $1; a variant matches nothing there (the strict query found no page).
+  const tsqueries = ['$1', ...titleNameVariants(query).map(v => `$${params.push(v)}`)]
+    .map(p => `websearch_to_tsquery('${ftsLang}', gbrain_fts_input(${p}))`);
+  const tsq = tsqueries.length === 1 ? tsqueries[0] : `(${tsqueries.join(' || ')})`;
+  const titleOnly = safeChunks || dialect.relaxed === true;
+  const matchSql = titleOnly ? `ts_filter(p.search_vector, '{a}') @@ ${tsq}` : `p.search_vector @@ ${tsq}`;
+  const rankSql = titleOnly ? `ts_rank_cd(ts_filter(p.search_vector, '{a}'), ${tsq})` : `ts_rank_cd(p.search_vector, ${tsq})`;
+
   let filters = '';
   if (opts?.type) {
     params.push(opts.type);
@@ -73,6 +107,7 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
     params.push(opts.types);
     filters += ` AND p.type = ANY($${params.length}::text[])`;
   }
+  filters += frontmatterWhereSql('p', opts?.where, json => `$${params.push(json)}`);
   if (opts?.exclude_slugs?.length) {
     params.push(opts.exclude_slugs);
     filters += ` AND p.slug != ALL($${params.length}::text[])`;
@@ -83,9 +118,11 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
     params.push(opts.afterDate);
     filters += ` AND COALESCE(p.effective_date, p.updated_at, p.created_at) ${opts?.afterDateInclusive ? '>=' : '>'} $${params.length}::text::timestamptz`;
   }
+  let beforeDateParam: string | undefined;
   if (opts?.beforeDate) {
     params.push(opts.beforeDate);
-    filters += ` AND COALESCE(p.effective_date, p.updated_at, p.created_at) ${opts?.beforeDateInclusive ? '<=' : '<'} $${params.length}::text::timestamptz`;
+    beforeDateParam = `$${params.length}::text::timestamptz`;
+    filters += ` AND COALESCE(p.effective_date, p.updated_at, p.created_at) ${opts?.beforeDateInclusive ? '<=' : '<'} ${beforeDateParam}`;
   }
   if (opts?.sourceIds && opts.sourceIds.length > 0) {
     params.push(opts.sourceIds);
@@ -103,21 +140,63 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
   // chunkless row dedups on empty chunk_text (fusion's compiledTruthBoost
   // skips it since #3695); detail='low' filters only the representative.
   const staleSql = dialect.staleProbe
-    ? `CASE WHEN tp.updated_at < (SELECT MAX(te.created_at) FROM timeline_entries te
-         WHERE te.page_id = tp.page_id) THEN true ELSE false END`
+    ? timelineStaleAtCutoffSql('tp.page_id', 'tp.updated_at', beforeDateParam, opts?.beforeDateInclusive)
     : 'false';
+  const pageFilters = `${filters}
+        ${hardExcludeClause}
+        ${visibilityClause}`;
+  const capped = !titleOnly;
+  const rareOnly = titleOnly && dialect.rareOnly === true;
+  const pageProbe = `CROSS JOIN LATERAL (
+        SELECT p.id, p.slug, p.title, p.type, p.source_id,
+          p.effective_date, p.effective_date_source, p.updated_at, p.body_storage, p.body_generation,
+          p.search_vector, p.frontmatter
+        FROM pages p WHERE p.id = c.id LIMIT 1
+      ) p`;
   const sql = `
-    WITH top_pages AS (
+    WITH ${capped ? `candidates AS MATERIALIZED (
+      SELECT p.id FROM pages p
+      JOIN sources s ON s.id = p.source_id
+      WHERE ${matchSql}
+        ${pageFilters}
+      ${dialect.completeOnly ? '' : 'ORDER BY p.id'}
+      LIMIT ${wholeVectorCandidates + 1}
+    ),
+    ` : rareOnly ? `rare_candidates AS MATERIALIZED (
+      SELECT p.id FROM pages p
+      JOIN sources s ON s.id = p.source_id
+      WHERE ${matchSql}
+        ${pageFilters}
+      LIMIT $3
+    ),
+    ` : dialect.partial ? `partial_candidates AS MATERIALIZED (
+      SELECT p.id FROM pages p
+      JOIN sources s ON s.id = p.source_id
+      WHERE ${matchSql}
+        ${pageFilters}
+      LIMIT ${dialect.partial}
+    ),
+    ` : ''}top_pages AS (
       SELECT p.slug, p.id AS page_id, p.title, p.type, p.source_id,
         p.effective_date, p.effective_date_source, p.updated_at, p.body_storage, p.body_generation,
         (lower(btrim(p.title, ' "''' || chr(160))) = $2) AS exact_title,
         ${rankSql} * ${sourceFactorCase} AS score
-      FROM pages p
-      JOIN sources s ON s.id = p.source_id
-      WHERE ${matchSql}
-        ${filters}
-        ${hardExcludeClause}
-        ${visibilityClause}
+      FROM ${capped
+        ? `(SELECT id FROM candidates ORDER BY id LIMIT ${wholeVectorCandidates}) c ${pageProbe}`
+        : rareOnly
+          ? `rare_candidates c ${pageProbe}`
+          : dialect.partial
+          ? `partial_candidates c ${pageProbe}`
+          : `pages p
+      JOIN sources s ON s.id = p.source_id`}
+      WHERE ${capped
+        ? (dialect.completeOnly ? `(SELECT count(*) FROM candidates) <= ${wholeVectorCandidates}` : 'true')
+        : rareOnly
+          ? '(SELECT count(*) FROM rare_candidates) < $3'
+          : dialect.partial
+          ? 'true'
+          : `${matchSql}
+        ${pageFilters}`}
       ORDER BY exact_title DESC, score DESC, p.id ASC
       LIMIT $3 OFFSET $4
     )
@@ -128,8 +207,10 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
       COALESCE(rep.chunk_text, '') AS chunk_text,
       COALESCE(rep.chunk_source, 'compiled_truth') AS chunk_source,
       tp.score,
-      ${staleSql} AS stale
-    FROM top_pages tp
+      ${staleSql} AS stale,
+      ${capped ? `(SELECT count(*) FROM candidates) > ${wholeVectorCandidates}` : 'false'} AS candidates_cut
+    FROM ${dialect.completeOnly ? `(SELECT (SELECT count(*) FROM candidates) > ${wholeVectorCandidates} AS cut) k
+    LEFT JOIN top_pages tp ON true` : 'top_pages tp'}
     LEFT JOIN LATERAL (
       SELECT cc.id, cc.chunk_index, cc.chunk_text, cc.chunk_source
       FROM content_chunks cc
@@ -139,6 +220,7 @@ export function buildSearchTitlesStatement(query: string, opts: SearchOpts | und
       ORDER BY (cc.chunk_source = 'compiled_truth') DESC, cc.chunk_index ASC
       LIMIT 1
     ) rep ON true
+    ${dialect.completeOnly ? 'WHERE tp.page_id IS NOT NULL OR k.cut' : ''}
     ORDER BY tp.exact_title DESC, tp.score DESC, tp.page_id ASC
   `;
   return { sql, params, safeChunks };

@@ -50,7 +50,11 @@ import { maybeDelegateManagedSyncToServe, type ManagedDelegationDeps } from '../
 import { implyManagedNoPull } from '../src/commands/sync/managed-no-pull.ts';
 import type { ConsumerRow } from '../src/core/persistence/consumer-heartbeat.ts';
 import type { SyncOpts } from '../src/commands/sync.ts';
+import { readGitHoldRetryPaths, readGitSourceHolds, requestGitHoldRetry } from '../src/core/persistence/sync-holds.ts';
+import { originMarkerFingerprint } from '../src/core/persistence/sync-markers.ts';
+import { SYNC_ORIGIN_DELETED_OP } from '../src/core/persistence/sync-pass-row.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { VERSION } from '../src/version.ts';
 
 const home = mkdtempSync(join(tmpdir(), 'gbrain-handoff-'));
 const sources: string[] = [];
@@ -240,6 +244,51 @@ describe('sync_start authorization hand-off (serve half)', () => {
     expect(first).toStartWith('[gbrain notice]');
     expect(first).toContain('`explicitProcessing`');
   }), 180_000);
+  test('#12197: serve-delegated managed sync imports unproven retries, holds unheld spelling twins naming the live twin, and never resurrects proven legacy deletions', async () => withEnv({ GBRAIN_HOME: home }, async () => {
+    const f = await fixture(3);
+    const local = await registerLocalWriter(engine, 'cli');
+    const first = await startDelegatedSync(engine, { sourceId: f.id, noPull: true, noEmbed: true, timeoutSeconds: 120 }, randomUUID(),
+      { registration: { id: local.id, credential: local.credential, lane: 'cli' } });
+    expect(first.ok).toBe(true);
+    expect((await waitTerminal(first.jobId!)).state).toBe('done');
+
+    writeFileSync(join(f.root, 'notes/N0.md'), '---\ntitle: Spelling Twin\n---\nCase twin body.\n');
+    git(f.root, 'add', 'notes/N0.md');
+    git(f.root, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', 'add case twin');
+
+    const [src] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation::text AS incarnation FROM sources WHERE id=$1', [f.id]);
+    const inc = src!.incarnation;
+    const blobN1 = git(f.root, 'rev-parse', 'HEAD:notes/n1.md');
+    const blobN2 = git(f.root, 'rev-parse', 'HEAD:notes/n2.md');
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    try {
+      await engine.executeRaw("DELETE FROM pages WHERE source_id=$1 AND slug IN ('notes/n1','notes/n2')", [f.id]);
+      await engine.executeRaw("DELETE FROM op_checkpoints WHERE op='sync-hold' AND fingerprint LIKE $1", [f.id + ':' + inc + ':%']);
+      const writeMarker = (origin: string, value: Record<string, unknown>) => engine.executeRaw(
+        'INSERT INTO op_checkpoints(op,fingerprint,completed_keys,updated_at) VALUES($1,$2,jsonb_build_array($3::text::jsonb),now()) ON CONFLICT(op,fingerprint) DO UPDATE SET completed_keys=EXCLUDED.completed_keys, updated_at=now()',
+        [SYNC_ORIGIN_DELETED_OP, originMarkerFingerprint(f.id, inc, origin), JSON.stringify({ source_id: f.id, incarnation: inc, at: new Date().toISOString(), ...value })]);
+      await writeMarker('notes/n1.md', { kind: 'legacy', blob_oids: [blobN1], deletion: null });
+      await writeMarker('notes/n2.md', { kind: 'legacy', blob_oids: [blobN2], deletion: 'req-serve-proven-delete' });
+      await engine.executeRaw("UPDATE sources SET last_commit=$2 WHERE id=$1", [f.id, git(f.root, 'rev-parse', 'HEAD')]);
+    } finally {
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    }
+
+    await requestGitHoldRetry(engine, f.id, inc, ['notes/n1.md', 'notes/n2.md', 'notes/N0.md']);
+    const second = await startDelegatedSync(engine, { sourceId: f.id, noPull: true, noEmbed: true, timeoutSeconds: 120 }, randomUUID(),
+      { registration: { id: local.id, credential: local.credential, lane: 'cli' } });
+    expect(second.ok).toBe(true);
+    const done = await waitTerminal(second.jobId!);
+    expect(done.state).toBe('done');
+    expect(done.result?.added).toBe(1);
+    expect(await engine.getPage('notes/n1', { sourceId: f.id })).not.toBeNull();
+    expect(await engine.getPage('notes/n2', { sourceId: f.id })).toBeNull();
+    const holds = (await readGitSourceHolds(engine, { sourceIds: [f.id] })).flatMap(group => group.holds);
+    const spellingHold = holds.find(h => h.path === 'notes/N0.md');
+    expect(spellingHold?.code).toBe('page_identity_changed');
+    expect(spellingHold?.meta.identity_paths).toContain('notes/n0.md');
+    expect(await readGitHoldRetryPaths(engine, f.id, inc)).toEqual([]);
+  }), 180_000);
 });
 
 describe('maybeDelegateManagedSyncToServe (the Postgres ladder, client half)', () => {
@@ -289,6 +338,48 @@ describe('maybeDelegateManagedSyncToServe (the Postgres ladder, client half)', (
     expect(ownConsumerForcedReason()).toBeNull();
   }), 120_000);
 
+  test('a serve already on this gbrain version is never told to restart on this version; an older one still is', async () => withEnv({ GBRAIN_HOME: home }, async () => {
+    const f = await fixture(1);
+    const dead = join(home, `dead-${randomUUID().slice(0, 8)}.sock`);
+    writeFileSync(dead, '');
+    const current = serveRow({ version: VERSION });
+    resetOwnConsumerForTest();
+    captureStderr();
+    const noSock = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock: null, row: current }));
+    const silent = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock: dead, row: current }));
+    const older = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock: null, row: serveRow({ version: '0.0.1.0' }) }));
+    releaseStderr();
+    resetOwnConsumerForTest();
+    for (const outcome of [noSock, silent]) {
+      const line = outcome.kind === 'own_consumer' ? outcome.line ?? '' : '';
+      expect(line).not.toMatch(/[Rr]estart that serve on this gbrain version/);
+      expect(line).toContain(`already runs this gbrain version (v${VERSION})`);
+    }
+    expect(noSock.kind === 'own_consumer' && noSock.line).toMatch(/GBRAIN_SERVE_SYNC_IPC=0/);
+    expect(silent.kind === 'own_consumer' && silent.line).toMatch(/not answering its IPC socket.*may be wedged/);
+    expect(older.kind === 'own_consumer' && older.line).toMatch(/Restart that serve on this gbrain version/);
+  }), 120_000);
+
+  test('#7167: a dry run that is not delegated says it previews in this process and writes nothing, and never forces a consumer of its own', async () => withEnv({ GBRAIN_HOME: home }, async () => {
+    const f = await fixture(1);
+    const dead = join(home, `dead-${randomUUID().slice(0, 8)}.sock`);
+    writeFileSync(dead, '');
+    resetOwnConsumerForTest();
+    captureStderr();
+    const dry = { ...baseOpts(f.id), dryRun: true };
+    const noSock = await maybeDelegateManagedSyncToServe(engine, ['--dry-run'], dry, deps({ sock: null }));
+    const silent = await maybeDelegateManagedSyncToServe(engine, ['--dry-run'], dry, deps({ sock: dead }));
+    releaseStderr();
+    for (const outcome of [noSock, silent]) {
+      expect(outcome).toMatchObject({ kind: 'own_consumer', reason: 'no_socket' });
+      const line = outcome.kind === 'own_consumer' ? outcome.line ?? '' : '';
+      expect(line).toMatch(/; this dry run previews in this process instead of the serve \(PID 4242\) and writes nothing\.$/);
+      expect(line).not.toMatch(/admits|own consumer/);
+    }
+    expect(captured).toHaveLength(2);
+    expect(ownConsumerForcedReason()).toBeNull();
+  }), 120_000);
+
   test('#6543: a serve whose IPC socket does not answer cannot take the run, so this process consumes itself (forced past single_consumer)', async () => withEnv({ GBRAIN_HOME: home }, async () => {
     const f = await fixture(1);
     const dead = join(home, `dead-${randomUUID().slice(0, 8)}.sock`);
@@ -333,6 +424,59 @@ describe('maybeDelegateManagedSyncToServe (the Postgres ladder, client half)', (
     // Nothing was admitted by the serve: the source's cursor is untouched.
     const [{ n }] = await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM persistence_requests WHERE source_id=$1', [f.id]);
     expect(n).toBe(0);
+  }), 120_000);
+
+  test('#10537: a serve on an older build than this CLI is never handed the run: one line names both builds and the restart, and this process consumes itself', async () => withEnv({ GBRAIN_HOME: home }, async () => {
+    const f = await fixture(1);
+    const starts: string[] = [];
+    const sock = await serveSocket({ sync_start: (req) => { starts.push(req.clientToken); return { ok: false, protocol: 2 as const, error: 'busy' }; } });
+    resetOwnConsumerForTest();
+    captureStderr();
+    const older = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock, row: serveRow({ version: '0.0.1.0' }) }));
+    releaseStderr();
+    expect(starts).toEqual([]);
+    expect(older).toMatchObject({ kind: 'own_consumer', reason: 'build_skew' });
+    const line = older.kind === 'own_consumer' ? older.line ?? '' : '';
+    expect(line).toContain(`the running gbrain serve is v0.0.1.0 and this CLI is v${VERSION}`);
+    expect(line).toContain('this run uses its own consumer beside the serve (PID 4242)');
+    expect(line).toContain('gbrain upgrade --restart-only');
+    expect(captured).toEqual([line]);
+    expect(ownConsumerForcedReason()).toBe('build_skew');
+    resetOwnConsumerForTest();
+    // A serve on this build, a newer one, or one whose build is not recorded is still handed the run.
+    captureStderr();
+    for (const version of [VERSION, '999.0.0.0', 'test', '']) {
+      expect(await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock, row: serveRow({ version }) }))).toMatchObject({ kind: 'own_consumer', reason: 'serve_refused' });
+    }
+    releaseStderr();
+    expect(starts).toHaveLength(4);
+    expect(ownConsumerForcedReason()).toBeNull();
+  }), 120_000);
+
+  test('#10537: a run that fails inside the serve on a missing export throws serve_build_skew naming both builds, the restart and GBRAIN_SYNC_NO_DELEGATE=1; any other failure is unchanged', async () => withEnv({ GBRAIN_HOME: home }, async () => {
+    const f = await fixture(1);
+    const failingServe = (message: string) => serveSocket({
+      sync_start: () => ({ ok: true, protocol: 2 as const, jobId: 'job-10537' }),
+      sync_status: () => ({ ok: true, protocol: 2 as const, state: 'error' as const, managed: true, lines: [],
+        jobErrorEnvelope: { error: 'internal_error', code: 'internal_error', message, contract_version: 1 } }),
+    });
+    const stale = "Export named 'hostIdFor' not found in module '/home/alice-example/.bun/install/global/node_modules/gbrain/src/core/persistence/identity.ts'.";
+    captureStderr();
+    const skew = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock: await failingServe(stale) })).catch(e => e);
+    const other = await maybeDelegateManagedSyncToServe(engine, [], baseOpts(f.id), deps({ sock: await failingServe('disk full') })).catch(e => e);
+    releaseStderr();
+    expect(skew).toBeInstanceOf(OperationError);
+    const json = (skew as OperationError).toJSON();
+    expect(json.error).toBe('serve_build_skew');
+    expect(json.message).toContain('the running gbrain serve (PID 4242, vtest)');
+    expect(json.message).toContain(`this CLI is v${VERSION}`);
+    expect(json.message).toContain(stale);
+    expect(json.suggestion).toContain('gbrain upgrade --restart-only');
+    // The human renderer prints the fix's command instead of the suggestion, so the workaround rides in the message.
+    expect(json.message).toContain('GBRAIN_SYNC_NO_DELEGATE=1');
+    expect((skew as OperationError).fix).toMatchObject({ ask_user: true, argv: ['gbrain', 'upgrade', '--restart-only'] });
+    expect(other).toBeInstanceOf(OperationError);
+    expect((other as OperationError).toJSON()).toMatchObject({ error: 'internal_error', message: 'disk full' });
   }), 120_000);
 
   test('#6696 (A5): the CLI sends origin interactive in the delegation payload', async () => withEnv({ GBRAIN_HOME: home }, async () => {
@@ -401,7 +545,9 @@ describe('maybeDelegateManagedSyncToServe (the Postgres ladder, client half)', (
     expect(outcome.pid).toBe(4242);
     expect(outcome.result).toMatchObject({ status: 'first_sync', added: 5, pagesAffected: expect.any(Array) });
     expect(outcome.result.drain).toMatchObject({ outcome: 'synced', written: 5, remaining: 0 });
-    expect(outcome.result.managedCursor).toMatchObject({ index: 5, total: 5 });
+    // #6712 PR 4b: the serve drains a live pass (no cursor); its summary rides the SyncResult back.
+    expect(outcome.result.pass).toMatchObject({ outcome: 'synced', stop_reason: null, candidates: 5, settled: 5, remaining: 0 });
+    expect(outcome.result.managedCursor).toBeUndefined();
     expect(captured.some(l => l.includes('running the managed catch-up inside it as this CLI\'s writer'))).toBe(true);
     expect(captured.some(l => l.startsWith('[sync] managed catch-up: 5 entries frozen'))).toBe(true);
     // Every request the drain admitted carries this CLI's registration, so the in-process grant and revocation checks applied.

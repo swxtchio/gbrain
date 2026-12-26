@@ -24,9 +24,17 @@ import {
 } from '../core/brainstorm/orchestrator.ts';
 import { loadConfig } from '../core/config.ts';
 import { StructuredAgentError } from '../core/errors.ts';
-import { serializeMarkdown } from '../core/markdown.ts';
+import { parseMarkdown, serializeMarkdown } from '../core/markdown.ts';
 import { importFromContent } from '../core/import-file.ts';
-import { writePageThrough, type WriteThroughResult } from '../core/write-through.ts';
+import { privateSaveRequested, savedPageLabels, type PrivateRequest } from '../core/trust/page-write.ts';
+import { privateRequestRefusal } from '../core/persistence/visibility-request.ts';
+import { misspelledReaderKeys, readersNoncanonicalRefusal } from '../core/persistence/readers-request.ts';
+import { isWriteThroughDisabled, resolvePageWriteTarget, writePageThrough, type WriteThroughResult } from '../core/write-through.ts';
+import { fileDatabaseDriftToken, replaceableFile } from '../core/facts/file-body-guard.ts';
+import { managedPersistenceEnabled } from '../core/persistence/ownership.ts';
+import { submitPageMutation } from '../core/persistence/page-mutations.ts';
+import { acceptPendingCovers, currentCliWriteWait, pendingReceiptOf, pollCommand } from '../core/persistence/write-wait.ts';
+import { PENDING_WRITE_EXIT_CODE } from '../core/exit-codes.ts';
 import { randomBytes } from 'crypto';
 import { legacyNestedErrorDocument } from '../core/agent-output.ts';
 import { CapFlagError, mergeCapFlag, parseCapFlag, type CapFlag } from '../core/budget/cap-flag.ts';
@@ -35,6 +43,8 @@ export interface BrainstormCliArgs {
   question?: string;
   json: boolean;
   save?: boolean;
+  /** `--visibility private`: save the page so that only the owner reads it. */
+  private?: boolean;
   yes: boolean;
   limit?: number;
   /** Cost ceiling in USD (`--max-usd`, legacy `--max-cost`); null = off; undefined = the $5 default. */
@@ -74,6 +84,13 @@ export function parseBrainstormArgs(args: string[]): BrainstormCliArgs {
       out.save = true;
     } else if (arg === '--no-save') {
       out.save = false;
+    } else if (arg === '--visibility') {
+      try {
+        out.private = privateSaveRequested(args[++i] ?? '', arg);
+      } catch (err) {
+        out.error = (err as Error).message;
+        return out;
+      }
     } else if (arg === '--yes' || arg === '-y') {
       out.yes = true;
     } else if (arg === '--limit') {
@@ -155,6 +172,7 @@ Options:
   --json                          Emit BrainstormResult as JSON (for agents)
   --save                          Save to wiki/ideas/<date>-brainstorm-<slug>.md (default ON)
   --no-save                       Don't save; print only
+  --visibility private            Only the brain's owner can read the saved page through gbrain
   --yes, -y                       Skip the 10s cost-preview wait (TTY only)
   --limit N                       Override the far-bank size (default 6 brainstorm / 12 LSD)
   --max-usd USD|off               Abort if estimated cost exceeds USD (default 5;
@@ -194,6 +212,7 @@ implicit axiom. Output is ephemeral by default — pass --save if an idea lands.
 Options:
   --json                          Emit BrainstormResult as JSON
   --save                          Persist to wiki/ideas/<date>-lsd-<slug>.md (default OFF)
+  --visibility private            With --save: only the brain's owner can read the saved page through gbrain
   --yes, -y                       Skip the 10s cost-preview wait (TTY only)
   --limit N                       Override the far-bank size (default 12)
   --max-usd USD|off               Abort if estimated cost exceeds USD (default 5;
@@ -286,6 +305,11 @@ async function runBrainstormCli(
   // under, and the re-scored page overwrites it instead of forking a second
   // page under a fresh nonce.
   const shouldSave = parsed.save ?? profile.default_save;
+  if (parsed.private && (!shouldSave || parsed.json)) {
+    console.error(`gbrain ${profile.label}: --visibility private needs a saved page, and this command saves none. ${parsed.json ? '--json only prints the result: leave it out' : profile.default_save ? 'Leave --no-save out' : 'Add --save'}, or leave --visibility out.`);
+    process.exit(2);
+    return;
+  }
   const freshSlug = buildIdeaSlug(parsed.question, profile.label);
   let result;
   try {
@@ -294,6 +318,7 @@ async function runBrainstormCli(
       profile: effectiveProfile,
       skipCostPreview: skipPreview,
       ideaSlug: shouldSave ? freshSlug : undefined,
+      ideaPrivate: parsed.private,
       // v0.39.0.0 T10 cost-cap surface — wired in master, preserved here.
       maxCostUsd: parsed.maxCost,
       maxCostFlag: parsed.maxCostFlag,
@@ -337,16 +362,21 @@ async function runBrainstormCli(
     // the saved file round-trips through `gbrain sync` byte-for-byte. Include
     // filtered ideas (onlyPassed:false) so a judge-failed run still shows every
     // idea; `--resume <run_id>` re-scores and overwrites this same page.
-    const fmObj = buildBrainstormFrontmatterObject(result);
+    const fmObj = { ...buildBrainstormFrontmatterObject(result), source_kind: profile.label };
     const body = formatBrainstormMarkdown(result, { onlyPassed: false, includeMeta: true });
     const content = serializeMarkdown(fmObj, body, '', { type: 'note', title, tags: [] });
 
-    const outcome = await persistSavedIdea(engine, { slug, content, provenanceVia: profile.label });
+    const outcome = await persistSavedIdea(engine, { slug, content, provenanceVia: profile.label, private: parsed.private || result.reads_hidden ? 'now' : result.idea_private ? 'before' : undefined });
     const msg = formatSaveOutcome(outcome, { profileLabel: profile.label, slug });
     if (msg.stdout) console.log(msg.stdout);
     for (const line of msg.stderr) console.error(line);
     if (msg.exitCode) setCliExitVerdict(msg.exitCode);
   }
+}
+
+function withLabels(content: string, labels: Record<string, unknown>): string {
+  const { frontmatter, compiled_truth, timeline, type, title, tags } = parseMarkdown(content);
+  return serializeMarkdown({ ...frontmatter, ...labels }, compiled_truth, timeline, { type, title, tags });
 }
 
 /** Outcome of persisting a saved idea to both sinks. */
@@ -357,6 +387,10 @@ export interface SaveOutcome {
   dbError?: string;
   /** Disk write-through result (rendered from the saved row). */
   writeThrough: WriteThroughResult;
+  /** Set when nothing was saved because the page's file holds content the database lacks (`file_database_drift`). */
+  held?: string;
+  /** G6: the door accepted the save and it was still pending when the CLI write wait ended; it may still commit. */
+  pending?: { requestId: string; poll: string; acceptPending: boolean };
 }
 
 export interface SaveMessage {
@@ -374,22 +408,68 @@ export interface SaveMessage {
  * embedding cost at save time) writes the DB row, then the shared
  * `writePageThrough` helper renders that row to disk. Rendering from the row
  * means the two sinks cannot diverge, and the row matches what `gbrain sync`
- * would produce — so a later sync doesn't churn it. The file is only attempted
- * when the DB write landed (it's rendered from the row).
+ * would produce — so a later sync doesn't churn it (the CLI puts `source_kind`
+ * in the content's frontmatter, so the row and the rendered file agree). The
+ * file is only attempted when the DB write landed (it's rendered from the row).
+ *
+ * #6982: before importing, the page's file (a `--resume` reuses the slug) must
+ * hold nothing the database lacks (`replaceableFile`); otherwise nothing is
+ * saved and `held` says why. The file write is bound to the bytes compared, so
+ * an edit landing during the save is kept (`skipped: 'file_changed'`). The page keeps the labels that say who reads it,
+ * and `private` (it read a hidden row, or this save or the run it resumes asked for it) adds `visibility: private` in the same write.
  */
 export async function persistSavedIdea(
   engine: BrainEngine,
-  args: { slug: string; content: string; sourceId?: string; provenanceVia: string },
+  args: { slug: string; content: string; sourceId?: string; provenanceVia: string; private?: PrivateRequest },
 ): Promise<SaveOutcome> {
   const sourceId = args.sourceId ?? 'default';
+  const wait = currentCliWriteWait();
+  let content = args.content;
+  let prior: Awaited<ReturnType<BrainEngine['readPageSnapshot']>> = null;
+  // G6: a managed brain refuses direct imports. put_page through the door publishes the file before the row; a --resume
+  // overwrite binds to the revision it read (expected_revision), and the door's compare-before-replace guards the file.
+  try {
+    prior = await engine.readPageSnapshot(args.slug, { sourceId, includeDeleted: true });
+    const labels = savedPageLabels(prior?.page, args.private);
+    if (Object.keys(labels).length) content = withLabels(args.content, labels);
+    if (await managedPersistenceEnabled(engine)) {
+      const response = await submitPageMutation({ engine, config: loadConfig() ?? { engine: engine.kind } as never, remote: false, dryRun: false, sourceId,
+        writeWaitMs: wait.waitMs,
+        logger: { info() {}, warn() {}, error() {} } }, { operation: 'put_page', params: { slug: args.slug, source_id: sourceId, content,
+        source_kind: args.provenanceVia, ...(prior ? { expected_revision: prior.revision } : {}) } });
+      const writeThrough = (response.write_through ?? { written: false }) as WriteThroughResult;
+      const target = writeThrough.written ? await resolvePageWriteTarget(engine, args.slug, sourceId) : null;
+      return { dbSaved: true, writeThrough: target?.ok ? { ...writeThrough, path: target.filePath } : writeThrough };
+    }
+  } catch (err) {
+    const receipt = pendingReceiptOf(err);
+    if (receipt) return { dbSaved: false, writeThrough: { written: false }, pending: { requestId: receipt.request_id,
+      poll: pollCommand(receipt.request_id, (err as { fix?: { argv?: readonly string[] } }).fix), acceptPending: wait.acceptPending && acceptPendingCovers(receipt) } };
+    return { dbSaved: false, dbError: err instanceof Error ? err.message : String(err), writeThrough: { written: false } };
+  }
   let dbSaved = false;
   let dbError: string | undefined;
+  let expectedFileBytes: string | null | undefined;
   try {
-    await importFromContent(engine, args.slug, args.content, {
+    const target = await isWriteThroughDisabled(engine) ? null : await resolvePageWriteTarget(engine, args.slug, sourceId);
+    const file = target?.ok ? await replaceableFile(engine, sourceId, args.slug, target.filePath) : null;
+    if (file && !file.ok) {
+      return { dbSaved: false, held: fileDatabaseDriftToken(args.slug, sourceId, 'before', 'the idea was not saved'), writeThrough: { written: false } };
+    }
+    expectedFileBytes = file?.expectedFileBytes;
+    const imported = await importFromContent(engine, args.slug, content, {
       noEmbed: true,
       sourceId,
       sourcePath: `${args.slug}.md`,
+      holdNoncanonicalPrivate: true,
+      replacesPage: true,
+      expectedBaseRevision: prior?.revision ?? null,
     });
+    if (imported.refusal?.code === 'visibility_noncanonical') throw privateRequestRefusal({ slug: imported.slug, source_id: sourceId }, parseMarkdown(args.content, `${imported.slug}.md`).frontmatter);
+    if (imported.refusal?.code === 'readers_noncanonical') {
+      throw readersNoncanonicalRefusal({ slug: imported.slug, source_id: sourceId }, misspelledReaderKeys(args.content, parseMarkdown(args.content, `${imported.slug}.md`).frontmatter));
+    }
+    if (imported.refusal) throw new Error(imported.refusal.message);
     dbSaved = true;
   } catch (err) {
     dbError = err instanceof Error ? err.message : String(err);
@@ -398,6 +478,7 @@ export async function persistSavedIdea(
     ? await writePageThrough(engine, args.slug, {
         sourceId,
         frontmatterOverrides: { source_kind: args.provenanceVia },
+        expectedFileBytes,
       })
     : { written: false, skipped: 'page_not_found_after_write' };
   return { dbSaved, dbError, writeThrough };
@@ -416,6 +497,17 @@ export function formatSaveOutcome(
 ): SaveMessage {
   const { dbSaved, dbError, writeThrough } = outcome;
   const stderr: string[] = [];
+  if (outcome.held) {
+    stderr.push(`gbrain ${ctx.profileLabel}: save refused: ${outcome.held}. Rerun with --resume <run_id> once the page and its file agree.`);
+    return { stderr, exitCode: 1 };
+  }
+  if (outcome.pending) {
+    return {
+      stdout: `\n_Save of page \`${ctx.slug}\` accepted and still pending (request ${outcome.pending.requestId}); it may still commit. Check it with \`${outcome.pending.poll}\`._`,
+      stderr,
+      exitCode: outcome.pending.acceptPending ? 0 : PENDING_WRITE_EXIT_CODE,
+    };
+  }
   if (dbError) stderr.push(`gbrain ${ctx.profileLabel}: DB save failed: ${dbError}`);
   if (writeThrough.error) {
     stderr.push(`gbrain ${ctx.profileLabel}: file write failed: ${writeThrough.error}`);
@@ -437,7 +529,21 @@ export function formatSaveOutcome(
   }
   if (dbSaved && writeThrough.skipped === 'repo_not_found') {
     return {
-      stdout: `\n_Saved to DB page \`${ctx.slug}\` (\`sync.repo_path\` is not a directory — skipped file write)._`,
+      stdout: `\n_Saved to DB page \`${ctx.slug}\` (the source directory, \`sources.local_path\` or \`sync.repo_path\`, is relative or not a directory — skipped file write)._`,
+      stderr,
+      exitCode: 0,
+    };
+  }
+  if (dbSaved && writeThrough.skipped === 'file_changed') {
+    return {
+      stdout: `\n_Saved to DB page \`${ctx.slug}\` (its file changed during the save and was kept, not rewritten: file_changed; \`gbrain sync\` imports that edit, and page history keeps this save)._`,
+      stderr,
+      exitCode: 0,
+    };
+  }
+  if (dbSaved && writeThrough.skipped === 'mirror_read_only') {
+    return {
+      stdout: `\n_Saved to DB page \`${ctx.slug}\` (the source is a read-only mirror, \`gbrain sources mirror-readonly\` — kept database-only)._`,
       stderr,
       exitCode: 0,
     };

@@ -57,8 +57,9 @@ interface Statement { sql: string; rows?: number; nodes?: string[]; subplan?: bo
 
 const TABLES = /content_chunks|page_body_manifest/;
 const DELTA_DELETE = /^DELETE FROM content_chunks WHERE page_id=\$1 AND body_generation=\$2 AND NOT \(chunk_index = ANY\(\$3::int\[\]\)\)$/;
-/** The generation flip's statements on the two tables (engine-sql/page-body.ts flipBodyGeneration). */
+/** The generation flip's statements on the two tables (engine-sql/page-body.ts flipBodyGeneration), its tiling guard included (GST-1209: the live generation's manifest rows, never chunk rows). */
 const FLIP = [
+  /^SELECT t\.n, t\.covered, t\.gapless FROM pages p CROSS JOIN LATERAL \(SELECT count\(\*\)::bigint AS n, COALESCE\(sum\(r\.byte_len\), 0\)::bigint AS covered, .* FROM page_body_manifest m WHERE m\.page_id = p\.id /,
   /^SELECT count\(\*\)::bigint AS n FROM content_chunks c WHERE c\.page_id = \$1 AND \(/,
   /^UPDATE page_body_manifest SET gen_to = \$1::bigint WHERE page_id = \$2 AND gen_to IS NULL AND staging_id IS NULL AND occurrence_id = ANY\(/,
   /^DELETE FROM content_chunks c WHERE c\.page_id = \$1 AND \(/,
@@ -103,6 +104,9 @@ function isMethod(target: object, prop: PropertyKey): boolean {
 function measuredTx(tx: BrainEngine, log: Statement[]): BrainEngine {
   const proxy: BrainEngine = new Proxy(tx, { get(target, prop) {
     if (prop === 'engineSql') return recordingExecutor(Reflect.get(target, prop, target) as SqlExecutor, log);
+    // A nested transaction is measured on its own engine: its methods bound to this proxy would run through the enclosing
+    // transaction's handle, which a nested callback may not use.
+    if (prop === 'transaction') return <T>(fn: (n: BrainEngine) => Promise<T>, opts?: unknown) => target.transaction(n => fn(measuredTx(n, log)), opts as never);
     if (prop === 'executeRaw') return async (sql: string, params?: unknown[], opts?: unknown) => {
       if (TABLES.test(sql)) {
         await target.executeRaw('SAVEPOINT plan_probe');

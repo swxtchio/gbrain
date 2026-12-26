@@ -22,7 +22,7 @@ import { readManagedMode } from '../persistence/managed-mode.ts';
 import { maintenanceAttribution, principalAttribution } from '../persistence/attribution.ts';
 import type { Principal } from '../persistence/model.ts';
 import { stepFenceWalk, type FenceWalk } from '../fence-scan.ts';
-import { BODY_LEAD_BYTES, BODY_STAGING_HARD_MS, BODY_STAGING_IDLE_MS, SEGMENTED_CREATE_SEAL_MAX_BYTES, STAGE_BATCH_BYTES } from './limits.ts';
+import { BODY_LEAD_BYTES, BODY_STAGING_HARD_MS, BODY_STAGING_IDLE_MS, PROJECTION_LOCK_HOLD_BYTES, SEGMENTED_CREATE_SEAL_MAX_BYTES, stageBatchBytes } from './limits.ts';
 import type { BodyRegion, BodyStagingKind, BodyStorage, JsonObject, ManifestRow, ManifestRowInput, SegmentChunkInput,
   SegmentedBodyColumns, SegmentTextInput } from './types.ts';
 import { regionTrust, segmentStream, SEGMENTER_VERSION, type StoredRegion } from './segmenter.ts';
@@ -30,11 +30,11 @@ import { initialEntryState, readEntryState, timelineEntryState, type EntryState 
 import { ContentHashStream } from './content-hash-stream.ts';
 import { prepareSegmentChunks } from './segment-chunks.ts';
 import { reuseSegmentChunkVectors } from '../import-chunk-reuse.ts';
-import { newFenceChunkBudget } from '../markdown-chunks.ts';
-import { loadFenceChunkOverlay } from '../eligibility/fence-overlay.ts';
+import { newFenceChunkBudget, type FenceChunkBudget } from '../markdown-chunks.ts';
+import { bindPendingFenceRows, fenceOverlayKey, loadFenceChunkOverlay } from '../eligibility/fence-overlay.ts';
 import { withdrawalFenceBlocks } from '../facts/withdrawal-overlay.ts';
 import { overlaySegmentText, readBodyLedger, type BodyLedger } from './segment-ledger.ts';
-import { assertGenerationTiles } from './body-tiling.ts';
+import { readTiledManifest } from './body-tiling.ts';
 import { hasStaleChunks } from './projection.ts';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -98,9 +98,13 @@ export interface PreparedSegmentedBody {
   body: SegmentedBodyColumns;
   /** No manifest row changed: the write changes metadata only. */
   bodyUnchanged: boolean;
+  /** GST-4056: no manifest row changed and none closed, so the body text is the stored one, whatever chunk projection the write rebuilds. */
+  textUnchanged: boolean;
   rows: { texts: number; manifest: number; chunks: number };
   /** `chunk_index` of every chunk row this preparation staged; the flip drops any other row staged under `newGeneration` (a dead preparation's). */
   stagedChunkIndexes: number[];
+  /** #13556: whether a facts row in the chunks staged here changed state since they were made, read before the publication changes the page. */
+  fencesChanged?: (tx: BrainEngine) => Promise<boolean>;
 }
 
 /**
@@ -111,11 +115,11 @@ export interface PreparedSegmentedBody {
  * collecting its own write (`principal`, else the local maintenance writer).
  * On any other brain they run directly.
  */
-export async function segmentWriteScope(engine: BrainEngine, sourceId: string, principal?: Principal):
+export async function segmentWriteScope(engine: BrainEngine, sourceIds: string | readonly string[], principal?: Principal):
   Promise<<T>(fn: (exec: BrainEngine) => Promise<T>) => Promise<T>> {
   if (!await readManagedMode(engine)) return fn => fn(engine);
   const attribution = principal ? principalAttribution(principal) : await maintenanceAttribution(engine);
-  return fn => engine.transaction(tx => withCoordinatedWrite(tx, [sourceId], () => fn(tx), attribution));
+  return fn => engine.transaction(tx => withCoordinatedWrite(tx, typeof sourceIds === 'string' ? [sourceIds] : [...sourceIds], () => fn(tx), attribution));
 }
 
 /** A region of a string as a byte stream, sliced on code-point boundaries. */
@@ -158,10 +162,10 @@ const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 const sameBytes = (a: Uint8Array, b: Uint8Array) => Buffer.from(a).equals(Buffer.from(b));
 
 /** An occurrence is its bytes, entry state and the trust its stored regions were computed under: a trust flip rechunks the region. */
-const occurrenceKey = (sha256: Uint8Array, entryState: unknown, trust: 'trusted' | 'void') => `${hex(sha256)}|${stableJson(entryState)}|${trust}`;
+export const occurrenceKey = (sha256: Uint8Array, entryState: unknown, trust: 'trusted' | 'void') => `${hex(sha256)}|${stableJson(readEntryState(entryState) ?? entryState)}|${trust}`;
 
 /** Every coordinate of a live row equals the row the new segment would get, so the row stays. */
-function rowUnchanged(live: ManifestRow, next: ManifestRowInput): boolean {
+export function rowUnchanged(live: ManifestRow, next: ManifestRowInput): boolean {
   return live.seq === next.seq && live.region === next.region && Number(live.byteStart) === next.byteStart
     && live.byteLen === next.byteLen && Number(live.lineStart) === next.lineStart && live.cutKind === next.cutKind
     && sameBytes(live.hashState, next.hashState) && stableJson(live.protectedRegions) === stableJson(next.protectedRegions)
@@ -227,7 +231,7 @@ async function stageBody(engine: BrainEngine, input: SegmentedBodyInput, staging
     if (same) same.push(row); else byKey.set(key, [row]);
   }
   const writes = await segmentWriteScope(engine, input.sourceId, { kind: input.owner.principalKind as Principal['kind'], id: input.owner.principalId });
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
+  const batchBytes = stageBatchBytes(engine.kind);
   const expectedGeneration = input.live?.generation ?? 0;
   const newGeneration = expectedGeneration + 1;
   const pageId = input.live?.id ?? 0;
@@ -320,29 +324,30 @@ async function stageBody(engine: BrainEngine, input: SegmentedBodyInput, staging
   const body: SegmentedBodyColumns = {
     content_hash: contentHash, body_bytes: byteStart, truth_bytes: truthBytes, body_lines: lineStart, segment_count: rows.length,
     segmenter_version: SEGMENTER_VERSION, truth_lead: leads.truth, timeline_lead: leads.timeline,
-    body_flags: { ...input.flags, has_protected: hasProtected },
+    body_flags: { ...input.flags, has_protected: hasProtected, outline_commonmark: true },
   };
   if (!input.live) {
     const createChunks = input.chunking.quarantined || byteStart <= SEGMENTED_CREATE_SEAL_MAX_BYTES ? { slug: input.slug, chunks: [] as SegmentChunkInput[] } : null;
     if (createChunks) await stageOccurrenceChunks(engine, { pageId: 0, sourceId: input.sourceId, slug: input.slug, generation: newGeneration, occurrences: rows,
       title: input.title, frontmatter: input.frontmatter, flags: body.body_flags, chunking: input.chunking, retiredOccurrences: [], hold: createChunks.chunks });
     return { stagingId, expectedGeneration, newGeneration, createRows: rows, createChunks, closeOccurrences: [], retireChunkOccurrences: [],
-      unchunked: createChunks ? 0 : rows.length, priorStale: false, body, bodyUnchanged: false, rows: { texts, manifest: rows.length, chunks: createChunks?.chunks.length ?? 0 }, stagedChunkIndexes: [] };
+      unchunked: createChunks ? 0 : rows.length, priorStale: false, body, bodyUnchanged: false, textUnchanged: false, rows: { texts, manifest: rows.length, chunks: createChunks?.chunks.length ?? 0 }, stagedChunkIndexes: [] };
   }
   if (changed.length) await writes(exec => exec.stageManifestRows(changed));
   await faultPoint('segmented:manifest_staged', { sourceId: input.sourceId });
   const chunkable = await occurrencesWithoutChunks(engine, input.live.id, expectedGeneration, rows);
   const chunks = await stageOccurrenceChunks(engine, { pageId: input.live.id, sourceId: input.sourceId, slug: input.slug, generation: newGeneration,
     occurrences: chunkable, title: input.title, frontmatter: input.frontmatter, flags: body.body_flags, chunking: input.chunking,
-    retiredOccurrences: retireChunkOccurrences });
+    retiredOccurrences: retireChunkOccurrences, promotion: !live, truthLead: body.truth_lead });
   await faultPoint('segmented:chunks_staged', { sourceId: input.sourceId });
   const kept = new Set(rows.filter((_, i) => matched[i]).map(row => row.occurrenceId));
   retireChunkOccurrences.push(...chunkable.filter(row => kept.has(row.occurrenceId)).map(row => row.occurrenceId));
   const priorStale = !!live && await hasStaleChunks(engine, live.id, expectedGeneration, liveRows.map(row => Number(row.occurrenceId)));
   return { stagingId, expectedGeneration, newGeneration, createRows: null, createChunks: null, closeOccurrences, retireChunkOccurrences,
     unchunked: input.chunking.quarantined ? 0 : chunkable.length - chunks.occurrences, priorStale, body,
-    bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, rows: { texts, manifest: changed.length, chunks: chunks.rows },
-    stagedChunkIndexes: chunks.indexes };
+    bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, textUnchanged: changed.length === 0 && closeOccurrences.length === 0,
+    rows: { texts, manifest: changed.length, chunks: chunks.rows },
+    stagedChunkIndexes: chunks.indexes, fencesChanged: chunks.fencesChanged };
 }
 
 /**
@@ -364,9 +369,10 @@ export async function occurrencesWithoutChunks(engine: Pick<BrainEngine, 'execut
 
 /**
  * @internal Work stageOccurrenceChunks does, for the projection tests: segment text batches chunked (`batches`) and
- * chunk rows prepared (`chunks`), whoever stages them (a replace's preparation, a create's, or a projection).
+ * chunk rows prepared (`chunks`), whoever stages them (a replace's preparation, a create's, or a projection), and the
+ * most segment bytes one projection transaction staged under the page lock (`heldBytes`, PROJECTION_LOCK_HOLD_BYTES).
  */
-export const segmentChunkWork = { batches: 0, chunks: 0 };
+export const segmentChunkWork = { batches: 0, chunks: 0, heldBytes: 0 };
 
 /**
  * Chunk occurrences one text batch at a time (texts read back from
@@ -377,20 +383,28 @@ export const segmentChunkWork = { batches: 0, chunks: 0 };
 export async function stageOccurrenceChunks(engine: BrainEngine, input: { pageId: number; sourceId: string; slug: string; generation: number;
   occurrences: readonly ManifestRowInput[]; title: string; frontmatter: JsonObject; flags: JsonObject; chunking: SegmentChunkingContext;
   retiredOccurrences: readonly number[];
-  /** Projection: each batch inserts under the page guard, after re-reading which occurrences still lack rows, so two projections never both chunk one;
-   *  a page whose generation moved past `generation` stops the projection before it inserts. */
+  /** The page is stored inline until this write publishes: vectors are reused from its inline chunk rows. */
+  promotion?: boolean;
+  /** The truth_lead the write stores, for the vector reuse onto a page stored under per-chunk synopsis; omitted, the stored one. */
+  truthLead?: string;
+  /** Projection: each batch inserts under the page guard, at most PROJECTION_LOCK_HOLD_BYTES of occurrences per transaction, after re-reading which
+   *  occurrences still lack rows, so two projections never both chunk one; a page whose generation moved past `generation` stops the projection before it inserts. */
   guarded?: boolean;
   /** A create's preparation: the chunks are collected here (its page row does not exist yet) and inserted by the publication. */
   hold?: SegmentChunkInput[];
-  /** Guarded: runs in each batch's transaction before its insert (the projection renews its claim on the page's queue row);
-   *  false when the caller lost its claim: that batch inserts nothing and the staging stops. */
-  renew?: (tx: BrainEngine) => Promise<boolean> }): Promise<{ rows: number; occurrences: number; indexes: number[] }> {
-  if (input.chunking.quarantined || !input.occurrences.length) return { rows: 0, occurrences: 0, indexes: [] };
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
-  const fenceBudget = newFenceChunkBudget();
+  /** Guarded: runs in each insert transaction before its insert (the projection renews its claim on the page's queue row);
+   *  false when the caller lost its claim: that transaction inserts nothing and the staging stops. */
+  renew?: (tx: BrainEngine) => Promise<boolean>;
+  /** The page's fence-chunk budget when one page is chunked over several calls (the re-chunk, page-body/rechunk.ts); default a new one. */
+  fenceBudget?: FenceChunkBudget }): Promise<{ rows: number; occurrences: number; indexes: number[]; fencesChanged: (tx: BrainEngine) => Promise<boolean> }> {
+  if (input.chunking.quarantined || !input.occurrences.length) return { rows: 0, occurrences: 0, indexes: [], fencesChanged: async () => false };
+  const batchBytes = stageBatchBytes(engine.kind);
+  const fenceBudget = input.fenceBudget ?? newFenceChunkBudget();
   let ledger: BodyLedger | undefined;
   let rows = 0, done = 0;
   const indexes: number[] = [];
+  const loadOverlay = bindPendingFenceRows((exec: BrainEngine, facts: string) => loadFenceChunkOverlay(exec, { sourceId: input.sourceId, slug: input.slug, compiled_truth: facts }));
+  const fences: Array<{ facts: string; key: string }> = [];
   for (let start = 0; start < input.occurrences.length;) {
     let end = start, bytes = 0;
     while (end < input.occurrences.length && (end === start || bytes + input.occurrences[end]!.byteLen <= batchBytes)) bytes += input.occurrences[end++]!.byteLen;
@@ -410,45 +424,63 @@ export async function stageOccurrenceChunks(engine: BrainEngine, input: { pageId
       segments.push({ row, fenceTrust, text, segment: { region: row.region, bytes, byteStart: row.byteStart, entryState, fenceTrust, protectedRegions: row.protectedRegions as StoredRegion[] } });
     }
     const factsTexts = segments.flatMap(({ text }) => text.includes('gbrain:facts:begin') ? withdrawalFenceBlocks(text).map(block => text.slice(block.start, block.end)) : []);
-    const overlay = factsTexts.length ? await loadFenceChunkOverlay(engine, { sourceId: input.sourceId, slug: input.slug, compiled_truth: factsTexts.join('\n') }) : undefined;
+    const overlay = factsTexts.length ? await loadOverlay(engine, factsTexts.join('\n')) : undefined;
+    if (factsTexts.length && !input.guarded && !input.hold) fences.push({ facts: factsTexts.join('\n'), key: fenceOverlayKey(overlay) });
     const chunks: SegmentChunkInput[] = [];
     for (const { row, fenceTrust, segment, text } of segments) {
       for (const chunk of await prepareSegmentChunks(segment, { fenceTrust, frontmatter: input.frontmatter, overlay, fenceBudget, text })) {
         chunks.push({ ...chunk, occurrence_id: row.occurrenceId });
       }
     }
-    if (chunks.length && input.retiredOccurrences.length) await reuseSegmentChunkVectors(engine, { pageId: input.pageId,
-      retiredOccurrences: input.retiredOccurrences, chunks, title: input.title, corpusGeneration: input.chunking.corpusGeneration, tier: input.chunking.tier });
+    if (chunks.length && (input.retiredOccurrences.length || input.promotion)) await reuseSegmentChunkVectors(engine, { pageId: input.pageId,
+      retiredOccurrences: input.retiredOccurrences, inline: input.promotion, chunks, title: input.title, corpusGeneration: input.chunking.corpusGeneration, tier: input.chunking.tier,
+      truthLead: input.truthLead });
     segmentChunkWork.batches++;
     segmentChunkWork.chunks += chunks.length;
     if (input.hold) input.hold.push(...chunks);
     else if (chunks.length && !input.guarded) indexes.push(...await engine.stageSegmentChunks(input.pageId, input.generation, chunks));
     let moved = false, lost = false;
-    if (chunks.length && input.guarded) rows -= chunks.length - await engine.transaction(async tx => {
-      await tx.lockPageKeys([{ sourceId: input.sourceId, slug: input.slug }]);
-      const [page] = await tx.executeRaw<{ body_generation: number | string }>('SELECT body_generation FROM pages WHERE id=$1', [input.pageId]);
-      if (Number(page?.body_generation) !== input.generation) { moved = true; return 0; }
-      if (input.renew && !await input.renew(tx)) { lost = true; return 0; }
-      const open = new Set((await occurrencesWithoutChunks(tx, input.pageId, input.generation, batch)).map(row => row.occurrenceId));
-      const still = chunks.filter(chunk => open.has(chunk.occurrence_id));
-      if (still.length) await tx.stageSegmentChunks(input.pageId, input.generation, still);
-      return still.length;
-    });
-    rows += chunks.length;
+    if (input.guarded) {
+      const byOccurrence = new Map<number, SegmentChunkInput[]>();
+      for (const chunk of chunks) {
+        const same = byOccurrence.get(chunk.occurrence_id);
+        if (same) same.push(chunk); else byOccurrence.set(chunk.occurrence_id, [chunk]);
+      }
+      for (let at = 0; at < batch.length && !moved && !lost;) {
+        let stop = at, held = 0;
+        while (stop < batch.length && (stop === at || held + batch[stop]!.byteLen <= PROJECTION_LOCK_HOLD_BYTES)) held += batch[stop++]!.byteLen;
+        const part = batch.slice(at, stop).filter(row => byOccurrence.has(row.occurrenceId));
+        at = stop;
+        if (part.length) rows += await engine.transaction(async tx => {
+          await tx.lockPageKeys([{ sourceId: input.sourceId, slug: input.slug }]);
+          await faultPoint('segmented:projection_insert', { sourceId: input.sourceId, slug: input.slug });
+          const [page] = await tx.executeRaw<{ body_generation: number | string }>('SELECT body_generation FROM pages WHERE id=$1', [input.pageId]);
+          if (Number(page?.body_generation) !== input.generation) { moved = true; return 0; }
+          if (input.renew && !await input.renew(tx)) { lost = true; return 0; }
+          const open = await occurrencesWithoutChunks(tx, input.pageId, input.generation, part);
+          const still = open.flatMap(row => byOccurrence.get(row.occurrenceId)!);
+          if (still.length) await tx.stageSegmentChunks(input.pageId, input.generation, still);
+          segmentChunkWork.heldBytes = Math.max(segmentChunkWork.heldBytes, open.reduce((sum, row) => sum + row.byteLen, 0));
+          return still.length;
+        });
+      }
+    } else rows += chunks.length;
     if (moved || lost) break;
     done += batch.length;
     collectBatchGarbage();
     if (engine.kind === 'pglite') await new Promise(resolve => setImmediate(resolve));
   }
-  return { rows, occurrences: done, indexes };
+  return { rows, occurrences: done, indexes, fencesChanged: async tx => {
+    for (const { facts, key } of fences) if (fenceOverlayKey(await loadOverlay(tx, facts)) !== key) return true;
+    return false;
+  } };
 }
 
 /** The stored body of `pageId` at `generation` (default live), region by region, one segment at a time. */
 export async function* readSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string,
-  opts: { generation?: number } = {}): AsyncIterable<{ region: BodyRegion; bytes: Uint8Array }> {
-  const rows = await engine.readManifest(pageId, opts.generation === undefined ? {} : { generation: opts.generation });
-  await assertGenerationTiles(engine, pageId, opts.generation, rows);
-  const batchBytes = STAGE_BATCH_BYTES[engine.kind];
+  opts: { generation?: number; bodyBytes?: number } = {}): AsyncIterable<{ region: BodyRegion; bytes: Uint8Array }> {
+  const { rows } = await readTiledManifest(engine, pageId, opts.generation, opts.bodyBytes);
+  const batchBytes = stageBatchBytes(engine.kind);
   for (let start = 0; start < rows.length;) {
     let end = start, bytes = 0;
     while (end < rows.length && (end === start || bytes + rows[end]!.byteLen <= batchBytes)) bytes += rows[end++]!.byteLen;
@@ -463,9 +495,13 @@ export async function* readSegmentedBody(engine: BrainEngine, pageId: number, so
   }
 }
 
-/** The whole body of a segmented page as strings. Only for pages within the single-string ceiling (callers check `body_bytes`). */
-export async function materializeSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string): Promise<{ compiled_truth: string; timeline: string }> {
+/**
+ * The whole body of a segmented page as strings, at `opts.generation` (default live; `opts.bodyBytes` its known size).
+ * Only for pages within the single-string ceiling (callers check `body_bytes`).
+ */
+export async function materializeSegmentedBody(engine: BrainEngine, pageId: number, sourceId: string,
+  opts: { generation?: number; bodyBytes?: number } = {}): Promise<{ compiled_truth: string; timeline: string }> {
   const parts: Record<BodyRegion, string[]> = { truth: [], timeline: [] };
-  for await (const part of readSegmentedBody(engine, pageId, sourceId)) parts[part.region].push(utf8.decode(part.bytes));
+  for await (const part of readSegmentedBody(engine, pageId, sourceId, opts)) parts[part.region].push(utf8.decode(part.bytes));
   return { compiled_truth: parts.truth.join(''), timeline: parts.timeline.join('') };
 }

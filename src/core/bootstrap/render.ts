@@ -26,6 +26,11 @@
  *  - Render never clobbers: an existing dest without `force` is skipped;
  *    with `force` the old content is backed up to
  *    `<ws>/.gbrain-bootstrap-backups/<ts>/<dest>` before the write.
+ *  - The exception is a dest that still holds a required question's
+ *    placeholder, as every file of a "Use this template" clone does (#13615).
+ *    It is backed up too. As published, it becomes the normal render. Edited
+ *    since, it keeps every line that is not the template's own
+ *    (`fillEditedTemplate`).
  *  - Minimal mode [D4/CX2-14]: ignores interview state AND `opts.derived`
  *    entirely; keys with bank defaults render their defaults; the six
  *    required keys (no defaults) stay as literal `{{TOKEN}}` placeholders
@@ -38,7 +43,7 @@
  *    `isBootstrapRenderDest` at write time.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { BOOTSTRAP_TEMPLATES, DERIVED_TOKENS, GITHUB_URL_PLACEHOLDER, loadQuestionBank, readTemplate } from './assets.ts';
@@ -50,6 +55,7 @@ import {
   type AgentManifest,
 } from './format.ts';
 import { readInterviewState, type InterviewState } from './interview.ts';
+import { OPENCLAW_RENDER_NOTE, resolveRenderHost } from './render-host.ts';
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -101,12 +107,21 @@ export interface RenderOptions {
   /** Recorded as agent.json `source_id`. When unset, an existing initialized
    * manifest's source_id is preserved; otherwise defaults to 'workspace'. */
   sourceId?: string;
+  /** The harness the workspace belongs to (render-host.ts): 'openclaw' writes
+   * each template's `openclawDest` instead of its dest (HEARTBEAT.md →
+   * SCHEDULES.md, #7470), 'generic' never does, 'auto' (the default) detects.
+   * Ignored in minimal mode (determinism). An unknown value throws. */
+  host?: string;
 }
 
 export interface RenderResult {
+  /** Why the render used host-specific names, when it did. */
+  note?: string;
   written: string[];
   skipped: string[];
   backups: string[];
+  /** Template files the user had edited, filled in place: each with the answered questions it has no line for any more. */
+  filled: Array<{ dest: string; unplaced: string[] }>;
 }
 
 /** Canonical fallbacks for DERIVED_TOKENS — also the exact values minimal
@@ -114,6 +129,7 @@ export interface RenderResult {
 export const DERIVED_DEFAULTS: Record<(typeof DERIVED_TOKENS)[number], string> = {
   GITHUB_REPO_URL: GITHUB_URL_PLACEHOLDER,
   CORPUS_RETENTION_DAYS: '30',
+  SCHEDULES_FILE: 'HEARTBEAT.md',
 };
 
 const TOKEN_RE = /\{\{([A-Z0-9_]+)\}\}/g;
@@ -125,7 +141,7 @@ const TOKEN_RE = /\{\{([A-Z0-9_]+)\}\}/g;
 /** [ENG-10] The only paths the renderer may ever write, relative to the
  * workspace root. Skillpack scaffolds, skills/, and anything else are out. */
 export function isBootstrapRenderDest(relPath: string): boolean {
-  return BOOTSTRAP_TEMPLATES.some((t) => t.dest === relPath);
+  return BOOTSTRAP_TEMPLATES.some((t) => t.dest === relPath || t.openclawDest === relPath);
 }
 
 /**
@@ -177,7 +193,7 @@ type Resolution =
   | { kind: 'placeholder' }
   | { kind: 'unresolved' };
 
-function buildResolver(opts: RenderOptions, state: InterviewState | null): (token: string) => Resolution {
+function buildResolver(opts: RenderOptions, state: InterviewState | null, host: 'openclaw' | undefined): (token: string) => Resolution {
   const bank = loadQuestionBank();
   const minimal = opts.minimal === true;
   const derivedSet = new Set<string>(DERIVED_TOKENS);
@@ -187,7 +203,11 @@ function buildResolver(opts: RenderOptions, state: InterviewState | null): (toke
       const canonical = DERIVED_DEFAULTS[token as (typeof DERIVED_TOKENS)[number]];
       if (minimal) return { kind: 'value', value: canonical };
       const supplied = opts.derived?.[token];
-      return { kind: 'value', value: supplied !== undefined ? supplied : canonical };
+      if (supplied !== undefined) return { kind: 'value', value: supplied };
+      if (token === 'SCHEDULES_FILE' && host === 'openclaw') {
+        return { kind: 'value', value: BOOTSTRAP_TEMPLATES.find((t) => t.dest === canonical)!.openclawDest! };
+      }
+      return { kind: 'value', value: canonical };
     }
     const spec = bank.questions[token];
     if (!spec) return { kind: 'unresolved' };
@@ -202,6 +222,51 @@ function buildResolver(opts: RenderOptions, state: InterviewState | null): (toke
     return { kind: 'unresolved' };
   };
 }
+
+type Resolver = ReturnType<typeof buildResolver>;
+
+const fillTokens = (text: string, resolve: Resolver): string =>
+  text.replace(TOKEN_RE, (match, token: string) => {
+    const r = resolve(token);
+    return r.kind === 'value' ? r.value : match;
+  });
+
+/** Whether `text` still holds the placeholder of a question without a default, which no finished render leaves. */
+function holdsPlaceholder(text: string): boolean {
+  const { questions } = loadQuestionBank();
+  return [...text.matchAll(TOKEN_RE)].some((m) => questions[m[1]!] !== undefined && questions[m[1]!]!.default === undefined);
+}
+
+/**
+ * `current`, a published template file the user edited, with the answers in it. A template line that is still there once,
+ * as it was published, takes its answers; so does every placeholder left elsewhere. All other text stays as it is.
+ * `unplaced` names the answered questions whose line the user removed or changed, or that was published empty.
+ */
+function fillEditedTemplate(template: string, current: string, resolve: Resolver, published: Resolver): { content: string; unplaced: string[] } {
+  let content = current;
+  const placed = new Set<string>();
+  const wanted = new Set<string>();
+  for (const line of template.split('\n')) {
+    const tokens = [...line.matchAll(TOKEN_RE)].map((m) => m[1]!);
+    const before = fillTokens(line, published);
+    const after = fillTokens(line, resolve);
+    if (before === after) continue;
+    const at = before.trim() === '' ? -1 : `\n${content}\n`.indexOf(`\n${before}\n`);
+    const once = at >= 0 && `\n${content}\n`.indexOf(`\n${before}\n`, at + 1) < 0;
+    if (once) content = content.slice(0, at) + after + content.slice(at + before.length);
+    for (const token of tokens) {
+      const [was, now] = [published(token), resolve(token)];
+      if (was.kind !== 'value' || now.kind !== 'value' || was.value === now.value) continue;
+      wanted.add(token);
+      if (once) placed.add(token);
+    }
+  }
+  return { content: fillTokens(content, resolve), unplaced: [...wanted].filter((token) => !placed.has(token)).sort() };
+}
+
+/** The CLI's line per file filled in place. */
+export const describeFilled = (filled: RenderResult['filled']): string[] => filled.map(({ dest, unplaced }) =>
+  `filled in, your edits kept: ${dest}${unplaced.length > 0 ? ` (it has no line for your answer to ${unplaced.join(', ')}: add it yourself, or run with --force to write the file from the template)` : ''}`);
 
 // ---------------------------------------------------------------------------
 // renderWorkspace
@@ -226,10 +291,19 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
     }
   }
 
+  const host = resolveRenderHost(workspaceDir, opts.host ?? 'auto', minimal);
+  if (host === null) {
+    throw new BootstrapRenderError('unknown_host', `unknown render host '${opts.host}': pass --host openclaw, generic or auto.`);
+  }
+
   // Validate --only against the known dest list (typo protection).
-  const selected = BOOTSTRAP_TEMPLATES.filter((t) => !opts.only || opts.only.includes(t.dest));
+  const destFor = (t: (typeof BOOTSTRAP_TEMPLATES)[number]): string =>
+    !minimal && host === 'openclaw' && t.openclawDest ? t.openclawDest : t.dest;
+  const selected = BOOTSTRAP_TEMPLATES.filter(
+    (t) => !opts.only || opts.only.includes(t.dest) || (t.openclawDest !== undefined && opts.only.includes(t.openclawDest)),
+  );
   if (opts.only) {
-    const known = new Set(BOOTSTRAP_TEMPLATES.map((t) => t.dest));
+    const known = new Set(BOOTSTRAP_TEMPLATES.flatMap((t) => (t.openclawDest ? [t.dest, t.openclawDest] : [t.dest])));
     const unknown = opts.only.filter((o) => !known.has(o));
     if (unknown.length > 0) {
       throw new BootstrapRenderError(
@@ -249,13 +323,13 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
     state = read.state;
   }
 
-  const resolve = buildResolver(opts, state);
+  const resolve = buildResolver(opts, state, minimal ? undefined : host);
 
   // Phase 1 — render everything in memory. Nothing is written until every
   // selected file resolves cleanly (hard-fail lists ALL unresolved tokens).
   const unresolved = new Set<string>();
   const placeholders = new Set<string>();
-  const rendered: Array<{ dest: string; content: string }> = [];
+  const rendered: Array<{ dest: string; content: string; template: string }> = [];
 
   for (const t of selected) {
     const template = readTemplate(t);
@@ -278,11 +352,36 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
       const token = m[1]!;
       if (!placeholders.has(token)) unresolved.add(token);
     }
-    rendered.push({ dest: t.dest, content: collapseBlankLines(out) });
+    rendered.push({ dest: destFor(t), content: collapseBlankLines(out), template });
   }
 
   if (unresolved.size > 0) {
     throw new UnresolvedTokenError([...unresolved].sort());
+  }
+
+  // The files of a template clone are read before anything is written, so one that cannot be filled refuses the whole render.
+  const clones = new Map<string, { content: string; unplaced: string[] | null }>();
+  if (!minimal && !opts.force) {
+    const published = buildResolver({ minimal: true }, null, undefined);
+    for (const { dest, content, template } of rendered) {
+      const abs = join(workspaceDir, dest);
+      if (!existsSync(abs) || !lstatSync(abs).isFile()) continue;
+      const bytes = readFileSync(abs);
+      const raw = bytes.toString('utf8');
+      if (!holdsPlaceholder(raw)) continue;
+      if (!Buffer.from(raw).equals(bytes)) {
+        throw new BootstrapRenderError(
+          'not_utf8',
+          `render refused: ${dest} still holds template placeholders, but it isn't saved as UTF-8, so filling it would damage its text. ` +
+            `Nothing was written. Save it as UTF-8, then run gbrain bootstrap render again.`
+        );
+      }
+      const crlf = raw.includes('\r\n') && !/(^|[^\r])\n/.test(raw);
+      const current = crlf ? raw.replaceAll('\r\n', '\n') : raw;
+      const filled = current === collapseBlankLines(fillTokens(template, published))
+        ? { content, unplaced: null } : fillEditedTemplate(template, current, resolve, published);
+      clones.set(dest, { ...filled, content: crlf ? filled.content.replaceAll('\n', '\r\n') : filled.content });
+    }
   }
 
   // Phase 2 — write, never clobbering without force [plan: render never
@@ -293,7 +392,7 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
   // backup write with EEXIST. Claim the stamp dir ATOMICALLY (non-recursive
   // mkdir; EEXIST → bump a numeric suffix) lazily on the first backup, so
   // every render call owns a distinct backup dir.
-  const result: RenderResult = { written: [], skipped: [], backups: [] };
+  const result: RenderResult = { ...(host && !minimal ? { note: OPENCLAW_RENDER_NOTE } : {}), written: [], skipped: [], backups: [], filled: [] };
   let backupStamp: string | null = null;
   const claimBackupStamp = (): string => {
     if (backupStamp) return backupStamp;
@@ -312,7 +411,7 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
     }
   };
 
-  for (const { dest, content } of rendered) {
+  for (const { dest, content: fresh } of rendered) {
     if (!isBootstrapRenderDest(dest)) {
       // [ENG-10] Unreachable by construction (dests come from
       // BOOTSTRAP_TEMPLATES), kept as the write-time guard so a future
@@ -320,8 +419,10 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
       throw new BootstrapRenderError('forbidden_dest', `refusing to render non-bootstrap path: ${dest}`);
     }
     const abs = join(workspaceDir, dest);
+    const clone = clones.get(dest);
+    const content = clone?.content ?? fresh;
     if (existsSync(abs)) {
-      if (!opts.force) {
+      if (!opts.force && !clone) {
         result.skipped.push(dest);
         continue;
       }
@@ -335,7 +436,8 @@ export function renderWorkspace(workspaceDir: string, opts: RenderOptions = {}):
     const tmp = `${abs}.tmp-${process.pid}`;
     writeFileSync(tmp, content, 'utf8');
     renameSync(tmp, abs);
-    result.written.push(dest);
+    if (clone?.unplaced) result.filled.push({ dest, unplaced: clone.unplaced });
+    else result.written.push(dest);
   }
 
   // Phase 3 — manifest. Full renders only: a partial `--only` render must

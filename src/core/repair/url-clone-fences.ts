@@ -40,8 +40,10 @@ import { gbrainPath } from '../config.ts';
 import { atomicWriteFileSync } from '../atomic-write.ts';
 import { createFrontmatterBackup, makeFrontmatterBackupRunId } from '../brain-writer.ts';
 import { parseFactsFence, renderFactsTable, replaceOrInsertFactsFence, type ParsedFact } from '../facts-fence.ts';
+import { fenceRewriteWarnings } from '../fence-shared.ts';
 import { extractFactsFromFenceText } from '../facts/extract-from-fence.ts';
 import { importFromContent } from '../import-file.ts';
+import { screenImportContent, type ContentRefusal } from '../import-screen.ts';
 import { assertSourceFilesystemActive, withSourceFilesystemLock } from '../minions/source-filesystem.ts';
 import { OperationError } from '../ops/contract.ts';
 import { withPageLock } from '../page-lock.ts';
@@ -49,7 +51,7 @@ import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { managedPersistenceEnabled } from '../persistence/ownership.ts';
 import { clearApprovedSet, loadApprovedSet, previewChangedError, previewHash, saveApprovedSet, type ApprovedSetKey } from '../persistence/preview-approval.ts';
 import { resolveSlugForPath } from '../sync.ts';
-import { isOwnedClone, trackedChanges, urlCloneReadOnly, urlCloneRepairPreviewArgv } from '../url-clone.ts';
+import { isUrlCloneRecord, trackedChanges, urlCloneReadOnly, urlCloneRepairPreviewArgv } from '../url-clone.ts';
 import { afterCursor, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairListing, type RepairPlan } from './core.ts';
 
 const DOCS = 'docs/guides/repair.md#url-clone-fences';
@@ -84,7 +86,7 @@ export function proveFenceRowsOnly(head: string | null, work: string | null): Pr
   if (head === null) return { ok: false, class: 'not_in_head', reason: 'HEAD has no such file' };
   const before = parseFactsFence(head);
   const after = parseFactsFence(work);
-  if (before.warnings.length || after.warnings.length) return { ok: false, class: 'unparsed_fence', reason: 'a facts fence does not parse cleanly' };
+  if (fenceRewriteWarnings(before).length || fenceRewriteWarnings(after).length) return { ok: false, class: 'unparsed_fence', reason: 'a facts fence does not parse cleanly' };
   const prefix = before.facts.length < after.facts.length && before.facts.every((row, i) => JSON.stringify(row) === JSON.stringify(after.facts[i]));
   if (!prefix || replaceOrInsertFactsFence(head, renderFactsTable(after.facts)) !== work) {
     return { ok: false, class: 'non_fence_edit', reason: 'the file differs from HEAD by more than appended fence rows' };
@@ -111,6 +113,12 @@ async function identityChange(engine: BrainEngine, file: ClonedFile): Promise<st
   return null;
 }
 
+/** #7897: why HEAD's bytes would not import as the page (`visibility_noncanonical` and the other import holds), or null. */
+const headHold = (head: string, slug: string): ContentRefusal | null => {
+  const screen = screenImportContent({ content: head, path: `${slug}.md`, holdNoncanonicalPrivate: true });
+  return screen.status === 'refused' ? screen.refusal : null;
+};
+
 /** Every changed file of every owned clone in scope, proven or refused. */
 async function survey(engine: BrainEngine, sourceIds: string[]): Promise<{ files: ClonedFile[]; listing: RepairListing[] }> {
   const files: ClonedFile[] = [];
@@ -119,12 +127,12 @@ async function survey(engine: BrainEngine, sourceIds: string[]): Promise<{ files
     'SELECT id, incarnation::text AS incarnation, local_path, config FROM sources WHERE id = ANY($1::text[]) ORDER BY id', [sourceIds]);
   for (const source of sources) {
     const root = canonicalRoot(source.local_path);
-    if (!root || !isOwnedClone(source)) continue;
+    if (!root || !isUrlCloneRecord(source)) continue;
     let paths: string[];
     let staged: Set<string>;
     try {
       paths = trackedChanges(root);
-      staged = new Set(git(root, ['diff', '--cached', '--name-only', '-z', 'HEAD', '--']).split('\0').filter(Boolean));
+      staged = new Set(git(root, ['diff', '--cached', '--name-only', '--relative', '-z', 'HEAD', '--']).split('\0').filter(Boolean));
     } catch (error) {
       listing.push({ item: `${source.id}:.`, class: 'unreadable_checkout', detail: `git cannot read the checkout (${(error as Error).message.split('\n')[0]}); fix the checkout, then preview again: ${preview(source.id)}` });
       continue;
@@ -139,9 +147,12 @@ async function survey(engine: BrainEngine, sourceIds: string[]): Promise<{ files
         continue;
       }
       const { slug, page_id } = await pageOf(engine, source.id, path);
+      const hold = headHold(head!, slug);
       files.push({ source_id: source.id, incarnation: source.incarnation, root, path, slug, page_id, head_sha256: sha256(head!), work_sha256: sha256(work!),
         rows: proof.added.map(row => row.rowNum), selection: sourceIds });
-      listing.push({ item, class: 'fence_rows_only', detail: `${proof.added.length} fence row(s) gbrain appended to ${slug}: kept database-only, then the file is restored from HEAD` });
+      listing.push(hold
+        ? { item, class: hold.code, detail: `${proof.added.length} fence row(s) gbrain appended to ${slug}: kept database-only, then the file is restored from HEAD so the clone can pull again, but HEAD's bytes are not imported as the page: ${hold.message} The page keeps its last imported version: the restored file equals HEAD, so sync does not screen it again and records no hold; the page changes once a commit that fixes the file upstream is pulled and synced.` }
+        : { item, class: 'fence_rows_only', detail: `${proof.added.length} fence row(s) gbrain appended to ${slug}: kept database-only, then the file is restored from HEAD` });
     }
   }
   return { files, listing };
@@ -156,9 +167,7 @@ async function keepRowsDatabaseOnly(engine: BrainEngine, file: ClonedFile, added
     let moved = 0;
     let inserted = 0;
     for (const row of added) {
-      const updated = await tx.executeRaw<{ id: number }>(
-        'UPDATE facts SET row_num = NULL, source_markdown_slug = NULL WHERE source_id = $1 AND source_markdown_slug = $2 AND row_num = $3 RETURNING id',
-        [file.source_id, file.slug, row.rowNum]);
+      const updated = await tx.detachFenceRowFacts(file.source_id, file.slug, row.rowNum);
       moved += updated.length;
       if (updated.length) continue;
       const kept = await tx.executeRaw<{ id: number }>(
@@ -176,7 +185,7 @@ async function restoreFile(engine: BrainEngine, file: ClonedFile, runId: string)
   const changed = await identityChange(engine, file);
   if (changed) return { applied: false, outcome: 'preview_changed', reason: changed, detail: { path: file.path } };
   if (!await urlCloneReadOnly(engine, file.source_id)) return { applied: false, outcome: 'refused', reason: 'not_url_clone', detail: { path: file.path } };
-  if (git(file.root, ['diff', '--cached', '--name-only', '-z', 'HEAD', '--', file.path])) {
+  if (git(file.root, ['diff', '--cached', '--name-only', '--relative', '-z', 'HEAD', '--', file.path])) {
     return { applied: false, outcome: 'preview_changed', reason: `${file.path} has a staged change since the preview, which gbrain never makes`, detail: { path: file.path } };
   }
   const abs = join(file.root, file.path);
@@ -188,10 +197,12 @@ async function restoreFile(engine: BrainEngine, file: ClonedFile, runId: string)
   }
   const backup = createFrontmatterBackup(abs, { sourcePath: file.root, backupRoot: gbrainPath('backups', 'url-clone-fences', runId) });
   const { moved, inserted } = await keepRowsDatabaseOnly(engine, file, proof.added);
-  await importFromContent(engine, file.slug, head!, { sourceId: file.source_id, sourcePath: file.path, sourceRoot: file.root, noEmbed: true });
+  const hold = headHold(head!, file.slug)
+    ?? (await importFromContent(engine, file.slug, head!, { sourceId: file.source_id, sourcePath: file.path, sourceRoot: file.root, noEmbed: true, holdNoncanonicalPrivate: true })).refusal;
   assertSourceFilesystemActive();
   atomicWriteFileSync(abs, head!);
-  return { applied: true, outcome: 'restored', detail: { path: file.path, slug: file.slug, backup, rows_moved: moved, rows_inserted: inserted } };
+  const detail = { path: file.path, slug: file.slug, backup, rows_moved: moved, rows_inserted: inserted };
+  return hold ? { applied: true, outcome: 'held', reason: hold.code, detail: { ...detail, message: hold.message } } : { applied: true, outcome: 'restored', detail };
 }
 
 export const urlCloneFencesRepair: RepairHandler = {
@@ -216,7 +227,8 @@ export const urlCloneFencesRepair: RepairHandler = {
     }
     const { files, listing } = await survey(engine, scope.source_ids);
     const residuals: Record<string, number> = {};
-    for (const entry of listing) if (entry.class !== 'fence_rows_only') residuals[entry.class] = (residuals[entry.class] ?? 0) + 1;
+    const planned = new Set(files.map(file => `${file.source_id}:${file.path}`));
+    for (const entry of listing) if (!planned.has(entry.item)) residuals[entry.class] = (residuals[entry.class] ?? 0) + 1;
     const hash = previewHash({ kind: 'url-clone-fences-v2', brain_id: scope.brain_id, selection: scope.source_ids,
       files: files.map(f => [f.source_id, f.incarnation, f.root, f.path, f.slug, f.page_id, f.head_sha256, f.work_sha256, f.rows]) });
     if (files.length) await saveApprovedSet<ClonedFile>(engine, { ...APPROVAL, hash }, files);

@@ -10,7 +10,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { failureSignature, parseArgs, readReport } from '../../scripts/stress/run.ts';
+import { failureSignature, parseArgs, readReport, skipReason } from '../../scripts/stress/run.ts';
+import { withEnv } from '../helpers/with-env.ts';
 
 const RUNNER = join(import.meta.dir, '..', '..', 'scripts', 'stress', 'run.ts');
 const dirs: string[] = [];
@@ -78,6 +79,54 @@ describe('test:stress runner', () => {
     expect(r.manifest.not_stressed.map((n: { file: string }) => n.file)).toEqual(['test/platform.test.ts']);
   });
 
+  describe('a sampled file in which nothing runs', () => {
+    const off = "import { test } from 'bun:test';\ntest.skipIf(process.env.GBRAIN_TEST_FIXTURE_SWITCH !== '1')('smoke', () => {});\n";
+    const runs = "import { test } from 'bun:test';\ntest('runs', () => {});\n";
+    const work = (file: string, spares?: string[]) => ['--work', JSON.stringify([{ file, first: 1, count: 2, spares }])];
+    const statuses = (r: ReturnType<typeof stress>) => r.manifest.files.map((f: { file: string; status: string; iterations: unknown[] }) => [f.file, f.status, f.iterations.length]);
+
+    test('is reported as "nothing ran" and the next importer is stressed in its place', () => {
+      const root = tree({ 'test/off.test.ts': off, 'test/off2.test.ts': off, 'test/runs.test.ts': runs, 'test/unused.test.ts': runs });
+      const r = stress(root, ...work('test/off.test.ts', ['test/off2.test.ts', 'test/runs.test.ts', 'test/unused.test.ts']));
+      expect(r.code, r.out).toBe(0);
+      expect(statuses(r)).toEqual([['test/off.test.ts', 'not-stressed', 1], ['test/off2.test.ts', 'not-stressed', 1], ['test/runs.test.ts', 'pass', 2]]);
+      expect(r.manifest.files[0].reason).toBe('nothing ran: every test is switched off here (GBRAIN_TEST_FIXTURE_SWITCH not set); stressed test/runs.test.ts in its place');
+      expect(r.manifest.files[0].replaced).toBe(true);
+      expect(r.out).toContain('1 passed, 0 failed, 2 not stressed');
+    });
+
+    test('fails when nothing runs in any replacement', () => {
+      const root = tree({ 'test/off.test.ts': off, 'test/off2.test.ts': off });
+      const r = stress(root, ...work('test/off.test.ts', ['test/off2.test.ts']));
+      expect(r.code, r.out).toBe(1);
+      expect(r.manifest.failures).toMatchObject([{ file: 'test/off2.test.ts', message: 'zero tests executed in test/off.test.ts, test/off2.test.ts' }]);
+    });
+
+    test('fails without replacements: a changed test file has to run', () => {
+      const root = tree({ 'test/off.test.ts': off });
+      const r = stress(root, ...work('test/off.test.ts'));
+      expect(r.code, r.out).toBe(1);
+      expect(r.manifest.failures).toMatchObject([{ file: 'test/off.test.ts', message: 'zero tests executed' }]);
+    });
+
+    test('fails when no switch explains it, replacements or not', () => {
+      const root = tree({ 'test/empty.test.ts': "import { test } from 'bun:test';\ntest.skip('never', () => {});\n", 'test/none.test.ts': off.replace(/^test.*$/m, 'void process.env.GBRAIN_TEST_FIXTURE_SWITCH; void test;'), 'test/runs.test.ts': runs });
+      for (const file of ['test/empty.test.ts', 'test/none.test.ts']) {
+        const r = stress(root, ...work(file, ['test/runs.test.ts']));
+        expect(r.code, r.out).toBe(1);
+        expect(statuses(r).map((s: unknown[]) => s.slice(0, 2))).toEqual([[file, 'fail']]);
+      }
+    });
+
+    test('a replacement that fails fails the run, and two files never get the same replacement', () => {
+      const root = tree({ 'test/off.test.ts': off, 'test/off2.test.ts': off, 'test/runs.test.ts': runs, 'test/red.test.ts': "import { test } from 'bun:test';\ntest('red', () => { throw new Error('boom'); });\n" });
+      const spares = ['test/runs.test.ts', 'test/red.test.ts'];
+      const r = stress(root, '--work', JSON.stringify(['test/off.test.ts', 'test/off2.test.ts'].map(file => ({ file, first: 1, count: 1, spares }))));
+      expect(r.code, r.out).toBe(1);
+      expect(statuses(r)).toEqual([['test/off.test.ts', 'not-stressed', 1], ['test/runs.test.ts', 'pass', 1], ['test/off2.test.ts', 'not-stressed', 1], ['test/red.test.ts', 'fail', 1]]);
+    });
+  });
+
   test('a file that skips without a prerequisite its owning heavy-tests job installs is not stressed', () => {
     const root = tree({
       'test/door.serial.test.ts': "import { describe, test } from 'bun:test';\nconst BIN = Bun.which('some-agent-cli-not-installed');\ndescribe.skipIf(!BIN)('door', () => { test('install', () => {}); });\n",
@@ -100,6 +149,85 @@ describe('test:stress runner', () => {
     expect(byFile['test/pooled.test.ts']).toMatchObject({ status: 'not-stressed', reason: expect.stringContaining('owning pooled job in .github/workflows/persistence-validation.yml') });
     expect(byFile['test/orphan-pooled.test.ts']).toMatchObject({ status: 'fail' });
     expect(owned.code, owned.out).toBe(1);
+  });
+
+  test('a pooled file whose owning job picks it in a CI script under scripts/ is not stressed', () => {
+    const root = tree({
+      'test/script-pooled.test.ts': "import { test } from 'bun:test';\nconst pooled = process.env.GBRAIN_PGBOUNCER_URL;\ntest.skipIf(!pooled)('pooled', () => {});\n",
+      '.github/workflows/e2e.yml': 'jobs:\n  e2e:\n    steps:\n      - run: bash scripts/run-e2e.sh\n',
+      'scripts/run-e2e.sh': 'if [ "$f" = "test/script-pooled.test.ts" ] && [ "${GBRAIN_CI_REQUIRE_PGBOUNCER:-0}" = "1" ]; then exit 1; fi\n',
+    });
+    const r = stress(root, 'test/script-pooled.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(0);
+    expect(r.manifest.files[0]).toMatchObject({ status: 'not-stressed', reason: expect.stringContaining('owning pooled runner scripts/run-e2e.sh') });
+  });
+
+  test('the pooled owner must name the file in the step or statement that requires the pooler, not anywhere in the same file (#8702)', () => {
+    const body = "import { test } from 'bun:test';\nconst pooled = process.env.GBRAIN_PGBOUNCER_URL;\ntest.skipIf(!pooled)('pooled', () => {});\n";
+    const root = tree({
+      'test/other-step.test.ts': body,
+      'test/far-script.test.ts': body,
+      '.github/workflows/e2e.yml': "jobs:\n  matrix:\n    steps:\n      - name: pooled matrix\n        env:\n          GBRAIN_CI_REQUIRE_PGBOUNCER: '1'\n        run: bash scripts/run-e2e.sh\n  graduation:\n    steps:\n      - name: graduation\n        run: bun test test/other-step.test.ts\n",
+      'scripts/run-e2e.sh': 'if [ "${GBRAIN_CI_REQUIRE_PGBOUNCER:-0}" = "1" ]; then echo pooled; fi\n' + '#\n'.repeat(10) + 'for f in test/far-script.test.ts; do bun test "$f"; done\n',
+    });
+    const r = stress(root, 'test/other-step.test.ts', 'test/far-script.test.ts', '--iterations', '2');
+    const byFile = Object.fromEntries(r.manifest.files.map((f: { file: string }) => [f.file, f]));
+    expect(byFile['test/other-step.test.ts']).toMatchObject({ status: 'fail' });
+    expect(byFile['test/far-script.test.ts']).toMatchObject({ status: 'fail' });
+    expect(r.code, r.out).toBe(1);
+  });
+
+  test('test/e2e/graduation-cli-topologies.test.ts is not pooler-owned: the job that runs it does not require the pooler (#8702)', async () => {
+    const reason = await withEnv({ GBRAIN_PGBOUNCER_URL: undefined }, () => skipReason('test/e2e/graduation-cli-topologies.test.ts'));
+    expect(reason).toBeNull();
+  });
+
+  test('test/e2e/openclaw-skill-resolver-real.test.ts is owned by the e2e.yml job that sets GBRAIN_TEST_REQUIRE_OPENCLAW', () => {
+    expect(skipReason('test/e2e/openclaw-skill-resolver-real.test.ts')).toContain('.github/workflows/e2e.yml supplies the prerequisite, runs it through run-with-receipt.sh with GBRAIN_TEST_REQUIRE_OPENCLAW set, and fails that lane on zero executed tests');
+  });
+
+  test('test/shadow-drill-addon.test.ts is owned by the rust-engine.yml job that sets GBRAIN_TEST_REQUIRE_RUST_ADDON (it skips without the built addon)', () => {
+    expect(skipReason('test/shadow-drill-addon.test.ts')).toContain('.github/workflows/rust-engine.yml supplies the prerequisite, runs it through run-with-receipt.sh with GBRAIN_TEST_REQUIRE_RUST_ADDON set, and fails that lane on zero executed tests');
+  });
+
+  test('a job that names the file only in a comment does not claim it: still a zero-executed failure', () => {
+    const root = tree({ 'test/needs-bin.test.ts': "import { test } from 'bun:test';\nif (process.env.GBRAIN_TEST_REQUIRE_FIXTURE_BIN === '1') throw new Error('missing');\ntest.skipIf(true)('needs a binary', () => {});\n", '.github/workflows/claims.yml': "jobs:\n  claims:\n    # covers test/needs-bin.test.ts via scripts/run-with-receipt.sh fixture-lane\n    steps:\n      - run: bun test test/other.test.ts\n        env:\n          GBRAIN_TEST_REQUIRE_FIXTURE_BIN: '1'\n      - run: bun scripts/require-executed-tests.ts dir fixture-lane\n" });
+    const r = stress(root, 'test/needs-bin.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain('zero tests executed');
+  });
+
+  test('a job that sets the variable on another step does not claim it: still a zero-executed failure', () => {
+    const root = tree({ 'test/needs-bin.test.ts': "import { test } from 'bun:test';\nif (process.env.GBRAIN_TEST_REQUIRE_FIXTURE_BIN === '1') throw new Error('missing');\ntest.skipIf(true)('needs a binary', () => {});\n", '.github/workflows/claims.yml': "jobs:\n  claims:\n    steps:\n      - run: bash scripts/run-with-receipt.sh fixture-lane x -- bun test test/needs-bin.test.ts\n      - run: echo other\n        env:\n          GBRAIN_TEST_REQUIRE_FIXTURE_BIN: '1'\n      - run: bun scripts/require-executed-tests.ts dir fixture-lane\n" });
+    const r = stress(root, 'test/needs-bin.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain('zero tests executed');
+  });
+
+  test('a job that checks the receipts of another lane does not claim it: still a zero-executed failure', () => {
+    const root = tree({ 'test/needs-bin.test.ts': "import { test } from 'bun:test';\nif (process.env.GBRAIN_TEST_REQUIRE_FIXTURE_BIN === '1') throw new Error('missing');\ntest.skipIf(true)('needs a binary', () => {});\n", '.github/workflows/claims.yml': "jobs:\n  claims:\n    steps:\n      - name: run\n        run: bash scripts/run-with-receipt.sh fixture-lane x -- bun test test/needs-bin.test.ts\n        env:\n          GBRAIN_TEST_REQUIRE_FIXTURE_BIN: '1'\n      - run: bun scripts/require-executed-tests.ts dir other-lane\n" });
+    const r = stress(root, 'test/needs-bin.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain('zero tests executed');
+  });
+
+  test('a job that runs the file without run-with-receipt does not claim it: still a zero-executed failure', () => {
+    const root = tree({ 'test/needs-bin.test.ts': "import { test } from 'bun:test';\nif (process.env.GBRAIN_TEST_REQUIRE_FIXTURE_BIN === '1') throw new Error('missing');\ntest.skipIf(true)('needs a binary', () => {});\n", '.github/workflows/claims.yml': "jobs:\n  claims:\n    steps:\n      - name: run\n        run: bun test test/needs-bin.test.ts\n        env:\n          GBRAIN_TEST_REQUIRE_FIXTURE_BIN: '1'\n      - run: bun scripts/require-executed-tests.ts dir fixture-lane\n" });
+    const r = stress(root, 'test/needs-bin.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain('zero tests executed');
+  });
+
+  test('a job that runs the file through its receipt lane with the variable set and checks that lane claims it', () => {
+    const root = tree({ 'test/needs-bin.test.ts': "import { test } from 'bun:test';\nif (process.env.GBRAIN_TEST_REQUIRE_FIXTURE_BIN === '1') throw new Error('missing');\ntest.skipIf(true)('needs a binary', () => {});\n", '.github/workflows/claims.yml': "jobs:\n  claims:\n    steps:\n      - name: run\n        run: bash scripts/run-with-receipt.sh fixture-lane x -- bun test test/needs-bin.test.ts\n        env:\n          GBRAIN_TEST_REQUIRE_FIXTURE_BIN: '1'\n      - run: bun scripts/require-executed-tests.ts dir fixture-lane\n" });
+    const r = stress(root, 'test/needs-bin.test.ts', '--iterations', '2');
+    expect(r.code, r.out).toBe(0);
+    expect(r.manifest.files[0]).toMatchObject({ status: 'not-stressed' });
+  });
+
+  test('test/e2e/pgbouncer-teardown.test.ts is pooler-owned in this repository', async () => {
+    const reason = await withEnv({ GBRAIN_PGBOUNCER_URL: undefined }, () => skipReason('test/e2e/pgbouncer-teardown.test.ts'));
+    expect(reason).toContain('PgBouncer fixture');
   });
 
   test('a file that skips without an external Supavisor URL no CI job holds is not stressed', () => {

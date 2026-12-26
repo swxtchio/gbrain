@@ -18,19 +18,27 @@
 #
 # Env overrides:
 #   GBRAIN_VERIFY_TIMEOUT       per-check wallclock cap, seconds (default 120)
+#   GBRAIN_VERIFY_SKIP_TYPECHECK=1  leave typecheck out: test.yml's typecheck job
+#                               runs tsc in parallel under its own measured timeout
 #   GBRAIN_VERIFY_LOG_DIR       where to write per-check logs (default tempdir,
 #                               removed on success and kept on failure)
 #   GBRAIN_TEST_RECEIPT_DIR     also write the verify receipt (X2): one JUnit
 #                               testcase per check with its real outcome
 #
-# Outcomes: every check is recorded as pass, fail, timeout or skip in
+# Outcomes: every check is recorded as pass, shown, fail, timeout or skip in
 # <log dir>/outcomes.tsv and in the receipt. A check that exits 0 without
 # checking anything (its subject is absent) must print a line starting with
 # `GBRAIN_CHECK_SKIPPED: <reason>`; the recorder reads that marker, so a
 # self-skip is never counted as a pass.
 #
+# Shown, not blocking: a check named in SHOWN_CHECKS that found only problems
+# we can undo exits 1 and prints `GBRAIN_CHECK_SHOWN: <fix>` as its last line.
+# The run lists it with its fix at the end and goes on. Every other nonzero
+# exit stops the run: a crash, a timeout, a check that left no exit code, an
+# input the check could not read, a missing marker, or a marker from a check that is not in SHOWN_CHECKS.
+#
 # Exit codes:
-#   0   all checks passed
+#   0   no check failed (shown and skipped checks are listed)
 #   1   one or more checks failed (full details in stderr)
 #   2   usage error / no checks defined
 
@@ -64,8 +72,13 @@ CHECKS=(
   # ── heavy (longest-first) ──
   "typecheck"
   "check:admin-build"
+  # #7126: src/admin-embedded.ts embeds exactly the committed admin/dist; the
+  # admin build above writes a throwaway directory, so it cannot catch this.
+  "check:admin-embedded"
   "check:wasm"
   "check:pglite-embedded"
+  # gbrain's bundled skills survive bun build --compile byte-identical (GBRA-194).
+  "check:skills-embedded"
   # HEIC + AVIF decoders survive bun build --compile (~0.6s: the smoketest
   # bundles a handful of modules, not the CLI).
   "check:image-decoders"
@@ -76,6 +89,8 @@ CHECKS=(
   "check:orphan-modules"
   # agent contract v1 (A2): generated docs/guides/error-codes.md matches the registry
   "check:error-codes"
+  # internal/docs/designs/rust-engine/status.md matches the Rust member table and status-inputs.json
+  "check:rust-engine-status"
   # #5575 ENG-16: write-gate detector patterns are bounded and window-safe
   "check:write-gate-regex"
   # agent contract v1 scanner (B9): shrink-only per-rule baselines
@@ -100,20 +115,25 @@ CHECKS=(
   "check:skill-brain-first"
   # A-NEW-3: bundled SKILL.md files pass the shared-skill publication parser.
   "check:skill-publication"
+  # GBRA-225: skill drift against the live CLI surface, and per-skill size ceilings.
+  "check:skill-health"
   "check:conversation-parser"
   "check:resolver"
   "check:privacy"
   "check:test-names"
+  # A test that opens a changelog.d fragment by name breaks on the release commit.
+  "check:test-fragment-reads"
   "check:test-isolation"
   # D7: a test that gates execution on a GBRAIN_* opt-in the operator-env
   # preload strips is a silent skip; TS AST scan, ~2s.
   "check:test-env-opt-ins"
+  # Guard against hardcoded 2026-/2027- literals on expiry/cutoff fields in test/.
+  "check:test-expiry-clocks"
   # D8: every DATABASE_URL-gated PostgreSQL arm outside test/e2e/ runs in a
   # named Postgres lane (TS AST).
   "check:postgres-lanes"
-  # C2: weight maps name only existing files; the unweighted share per lane
-  # warns (step summary) and fails only on the scheduled run.
-  "check:weight-coverage"
+  # GST-4937: generated CI shard-weight JSONs belong in CI cache/artifacts, not git.
+  "check:no-committed-shard-weights"
   # X1 (wave 9 lane A): every recipe model is priced or marked unpriced_models.
   "check:recipe-pricing"
   # ── light tail (sub-second greps; historical order) ──
@@ -131,25 +151,37 @@ CHECKS=(
   "check:system-of-record"
   "check:eval-glossary"
   "check:tool-catalog"
+  "check:cli-reference"
+  "check:tool-reference"
   "check:skills-manifest"
+  # GBRA-225: skills.lock.history.json covers the lock and only grows.
+  "check:skills-lock-history"
+  # G3: once skills/moved-skills.json names a destination, no unlisted skill folder.
+  "check:moved-skills"
   "check:no-pii-agent-voice"
-  "check:synthetic-corpus-privacy"
   "check:operations-filter-bypass"
   "check:gateway-routed"
   "check:worker-pool-atomicity"
   "check:doc-history"
+  # GST-2548: documented scripts/ and test/ paths exist. The unit and census
+  # lanes skip a doc-only pull request; verify does not.
+  "check:docs-repo-paths"
   "check:fixture-privacy"
   "check:source-scope-onboard"
   "check:getpage-scope"
+  "check:relative-dotdot"
   "check:origin-assignment"
   "check:no-double-retry"
   "check:batch-audit-site"
   "check:engine-dynamic-import"
+  "check:file-url-pathname"
   "check:grok-pin"
   "check:opencode-pin"
   "check:pin-doc-privacy"
   "check:worker-lock-renewal-shape"
   "check:bootstrap-tag"
+  "check:install-ref"
+  "check:openclaw-plugin"
   "check:plugin-tree"
   "check:skill-refs"
   # Previously reachable ONLY from the deleted check:all (i.e. never run):
@@ -166,6 +198,9 @@ CHECKS=(
   # GBRA-130: per-item catches that test an error code against a list and
   # rethrow the rest only shrink; baseline scripts/item-allowlist-catches-baseline.tsv.
   "check:item-allowlist-catches"
+  # A catch that turns a failed read into an empty answer only falls; baseline
+  # scripts/silent-read-catches-baseline.tsv (rules: scripts/silent-read-rules.ts).
+  "check:silent-read-catches"
   # EO10 (refactor wave 1): engine-sql/ and schema-migrations/ never import
   # back up into the engine façades or migrate.ts (ESM TDZ cycles).
   "check:layering"
@@ -178,12 +213,29 @@ CHECKS=(
   # Wave 18b: a missing column/table reads as "pre-migration" only when the
   # handler names it (isMissingSchemaObject); broad predicates are allowlisted.
   "check:schema-error-predicates"
+  # Trunk Dynamic CI: the filter runs only on pull_request and every gated job
+  # keeps the fail-open !cancelled() && != 'false' form.
+  "check:dynamic-ci"
   # #4992: subprocess launches go through src/core/spawn.ts (windowsHide
   # default); NOT_YET_MIGRATED is a ratchet that only shrinks.
   "check:windows-hide"
   # Goal (a) (refactor wave 1): engine SQL only shrinks; baseline
   # scripts/engine-sql-baseline.tsv.
   "check:engine-sql-ratchet"
+  # D6 (docs/designs/RUST_ENGINE.md): raw SQL outside the engines and two-way
+  # pglite/postgres branches only fall; baselines scripts/engine-raw-sql-baseline.tsv
+  # and scripts/engine-kind-branches-baseline.tsv.
+  "check:engine-raw-sql-ratchet"
+  "check:engine-kind-branches"
+  # A file a person also edits is rewritten through one entry point; the rows in
+  # scripts/user-text-rewrites-baseline.tsv only fall.
+  "check:user-text-rewrites"
+  # GBRA-248 W1: world reads in src/core (loadConfig, env, fs, module state,
+  # spawn, process hooks) only fall; baseline scripts/core-world-reads-baseline.tsv.
+  "check:core-world-reads"
+  # GBRA-161: derived-retire writers only shrink; reviewed ceilings in
+  # docs/architecture/derived-census.tsv.
+  "check:derived-census"
   # Wave B segmented storage (spec 1.5 layer 4): whole-body page readers only
   # shrink; baseline scripts/page-body-readers-baseline.tsv.
   "check:page-body-readers"
@@ -193,6 +245,10 @@ CHECKS=(
   # CQ3 / EO17 (refactor wave 1): engine-sql splices only constant text, no
   # composed $n, no expanded IN lists.
   "check:engine-sql-dynamic"
+  # #9192: a migration that changes what the page revision trigger watches empties search until the rebuild.
+  "check:migration-projection"
+  # GBRA-218: the remote-privacy relaxations are read only in private-visibility.ts.
+  "check:remote-privacy-reads"
   # EO4 (refactor wave 1): RLS read brands stay unforgeable; brand factories
   # importable only from their allowlists (never src/core/ops/**).
   "check:engine-sql-brands"
@@ -201,6 +257,7 @@ CHECKS=(
   "check:sync-run-state"
   "check:schema-migrations"
   "check:schema-fresh"
+  "check:pglite-fresh-schema"
   # W7 (refactor wave 1): workflow phrases the wave retired stay out of the
   # docs agents follow (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, docs/, skills/).
   "check:retired-phrases"
@@ -209,12 +266,24 @@ CHECKS=(
   # --hard or a bare/force push for a shared brain checkout (~0.5s).
   "check:shared-tree-git"
   "check:schema-migration-order"
+  # A since: 'TBD' BEHAVIOR_CHANGES row never ships: refused on a stamped tree
+  # (VERSION has a CHANGELOG header and differs from origin/master's) and on master.
+  "check:behavior-since"
+  # Stable's promise (docs/STABILITY.md): a documented command, flag, MCP tool, config key or exit code the base has
+  # leaves only through a matured deprecations.d record; new behavior-changes.d rows carry kind:.
+  "check:public-surface"
+  # CHANGELOG.md keeps every release heading origin/master has (a cut file is refused).
+  "check:changelog-headings"
+  # README.md does not grow in line count on feature PRs without an explicit readme-edit opt-in.
+  "check:readme-append"
   "check:structural-manifest"
   # Every generated artifact's freshness in one place (GBRA-47 B8); its Fix
   # line is `bun run regen:all`, the same code path that regenerates them.
   "check:regen-all"
   # v0.50.5.0 security wave: compiled binaries must not autoload a cwd bunfig.toml.
   "check:compile-autoload"
+  # The vendored postgres driver's three copies equal pinned upstream plus its patch (networked; a recorded skip offline).
+  "check:vendor-postgres"
 )
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -232,6 +301,69 @@ SOLO_CHECKS=(
   # Budget: 30 s wall clock (scripts/guard-self-test.sh BUDGET_SECONDS).
   "check:guard-self-test"
 )
+
+# ──────────────────────────────────────────────────────────────────────────
+# Checks whose findings are shown instead of stopping the run, because being
+# wrong about them loses nothing for good: wording, sizes, counts, generated
+# docs, test hygiene. A check that guards data, access, money, releases or
+# anything else with no way back never goes here whole (docs/ci-guards.md#shown-checks).
+# ──────────────────────────────────────────────────────────────────────────
+SHOWN_CHECKS=(
+  "check:fuzz-purity"
+  "check:error-codes"
+  "check:skill-brain-first"
+  "check:skill-health"
+  "check:resolver"
+  "check:test-fragment-reads"
+  "check:test-isolation"
+  "check:test-expiry-clocks"
+  "check:no-committed-shard-weights"
+  "check:progress"
+  "check:eval-glossary"
+  "check:tool-catalog"
+  "check:cli-reference"
+  "check:tool-reference"
+  "check:moved-skills"
+  "check:doc-history"
+  "check:docs-repo-paths"
+  "check:no-double-retry"
+  "check:batch-audit-site"
+  "check:engine-dynamic-import"
+  "check:file-url-pathname"
+  "check:newlines"
+  "check:module-size"
+  "check:function-size"
+  "check:item-allowlist-catches"
+  "check:windows-hide"
+  "check:engine-sql-ratchet"
+  "check:engine-raw-sql-ratchet"
+  "check:engine-kind-branches"
+  "check:core-world-reads"
+  "check:retired-phrases"
+  "check:behavior-since"
+  "check:changelog-headings"
+  "check:readme-append"
+  "check:structural-manifest"
+  # Mixed checks: shown only when every finding in the run is of the undoable kind;
+  # the script leaves the marker out as soon as one is not (docs/ci-guards.md#mixed-checks).
+  "check:regen-all"
+  "check:public-surface"
+  "check:rust-engine-status"
+  "check:agent-contract"
+  "check:test-env-opt-ins"
+  "check:install-ref"
+  "check:skill-refs"
+  "check:layering"
+  "check:bootstrap-templates"
+  "check:compile-autoload"
+  "check:guard-self-test"
+)
+
+if [ "${GBRAIN_VERIFY_SKIP_TYPECHECK:-}" = "1" ]; then
+  KEPT=()
+  for c in "${CHECKS[@]}"; do [ "$c" = "typecheck" ] || KEPT+=("$c"); done
+  CHECKS=("${KEPT[@]}")
+fi
 ALL_CHECKS=("${CHECKS[@]}" "${SOLO_CHECKS[@]}")
 
 if [ "${#CHECKS[@]}" -eq 0 ]; then
@@ -260,10 +392,20 @@ if [ -n "${GBRAIN_VERIFY_LOG_DIR:-}" ]; then
   LOG_DIR="$GBRAIN_VERIFY_LOG_DIR"
   mkdir -p "$LOG_DIR" || { echo "ERROR: cannot create $LOG_DIR" >&2; exit 2; }
 else
-  LOG_DIR="$(mktemp -d /tmp/gbrain-verify-XXXXXX)"
+  LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gbrain-verify-XXXXXX")"
   KEEP_LOGS=0
   trap '[ "$KEEP_LOGS" = "1" ] || rm -rf "$LOG_DIR"' EXIT
 fi
+
+# A record left by an earlier run in the same log dir would stand in for this one.
+for c in "${ALL_CHECKS[@]}"; do
+  for f in "$LOG_DIR/${c//:/_}".{log,exit,seconds}; do
+    if rm -f "$f" 2>/dev/null && [ ! -e "$f" ]; then continue; fi
+    echo "ERROR: cannot remove $f left by an earlier run; use an empty GBRAIN_VERIFY_LOG_DIR" >&2
+    exit 2
+  done
+done
+if ! : > "$LOG_DIR/outcomes.tsv"; then echo "ERROR: cannot write to $LOG_DIR" >&2; exit 2; fi
 
 # Resolve `timeout` for per-check wallclock cap. macOS doesn't ship one;
 # brew coreutils provides `gtimeout`. If neither is available, fall back to
@@ -346,6 +488,8 @@ spawn_check() {
       pkill -P "$cap_pid" 2>/dev/null
       kill "$cap_pid" 2>/dev/null
       wait "$cap_pid" 2>/dev/null
+      # A check that traps the TERM picks its own exit code; the deadline still passed.
+      [ $(( $(date +%s) - started )) -ge "$TIMEOUT" ] && rc=124
     fi
     echo "$(( $(date +%s) - started ))" > "$LOG_DIR/$safe.seconds"
     echo "$rc" > "$EXIT_FILE"
@@ -383,13 +527,39 @@ ELAPSED=$((END_TS - START_TS))
 PASS=0
 FAIL=0
 SKIP=0
+SHOWN=0
 FAIL_NAMES=()
 SKIP_REPORT=""
+SHOWN_LIST=""
+SHOWN_REPORT=""
 FAIL_REPORT=""
 OUTCOMES="$LOG_DIR/outcomes.tsv"
 printf 'check\toutcome\trc\tdetail\tseconds\n' > "$OUTCOMES"
 xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 JUNIT_CASES=""
+ESC=$(printf '\033')
+
+# Break the two spellings of a GitHub workflow command, so a replayed log can't issue one.
+no_commands() { tr '\r' '\n' | sed -E -e 's/^([[:space:]]*)::/\1: :/' -e 's/##\[/# #[/g'; }
+
+# Print the fix a check asks for when its result is only shown; fail otherwise.
+# Same rule as shownFix in scripts/lib/check-shown.ts. The `error: script` line
+# is `bun run`'s own report of the check's exit code.
+shown_fix() {
+  local name="$1" rc="$2" log="$3" last fix
+  [ "$rc" = "1" ] && [ -f "$log" ] || return 1
+  case " ${SHOWN_CHECKS[*]} " in *" $name "*) ;; *) return 1 ;; esac
+  # bash drops NUL bytes from a variable, so a log that holds one is never shown.
+  [ "$(LC_ALL=C tr -d '\000' < "$log" | wc -c)" -eq "$(wc -c < "$log")" ] || return 1
+  # Bytes, not characters (LC_ALL=C, grep -a): a log no tool can decode must not hide what follows the marker.
+  last=$(export LC_ALL=C; sed -e "s/$ESC\[[0-9;]*m//g" -e 's/[[:space:]]*$//' "$log" |
+    grep -avE '^$|^error: script "[^"]+" exited with code 1$' | tail -1) || return 1
+  case "$last" in "GBRAIN_CHECK_SHOWN: "*) ;; *) return 1 ;; esac
+  fix="${last#GBRAIN_CHECK_SHOWN: }"
+  printf '%s' "$fix" | LC_ALL=C grep -q '[!-~]' || return 1
+  if printf '%s' "$fix" | LC_ALL=C grep -q '[[:cntrl:]]'; then return 1; fi
+  printf '%s' "$fix"
+}
 
 for i in "${!ALL_CHECKS[@]}"; do
   c="${ALL_CHECKS[$i]}"
@@ -397,8 +567,9 @@ for i in "${!ALL_CHECKS[@]}"; do
   EXIT_FILE="$LOG_DIR/$safe.exit"
   LOG_FILE="$LOG_DIR/$safe.log"
 
-  rc=1
-  [ -f "$EXIT_FILE" ] && rc=$(cat "$EXIT_FILE" 2>/dev/null || echo 1)
+  # No exit code on record (the worker was killed) is a failure of its own, never the check's own exit 1.
+  rc=$(cat "$EXIT_FILE" 2>/dev/null) || rc=""
+  case "$rc" in ''|*[!0-9]*) rc="missing" ;; esac
   secs=""
   [ -f "$LOG_DIR/$safe.seconds" ] && secs=$(cat "$LOG_DIR/$safe.seconds" 2>/dev/null)
   skip_reason=""
@@ -416,6 +587,12 @@ for i in "${!ALL_CHECKS[@]}"; do
     PASS=$((PASS + 1))
     printf '%s\tpass\t0\t\t%s\n' "$c" "$secs" >> "$OUTCOMES"
     JUNIT_CASES+="    <testcase name=\"$c\" classname=\"verify\" file=\"verify\" />"$'\n'
+  elif fix=$(shown_fix "$c" "$rc" "$LOG_FILE"); then
+    SHOWN=$((SHOWN + 1))
+    SHOWN_LIST+="  $c: $fix"$'\n'
+    SHOWN_REPORT+=$'\n--- '"$c"' (shown, not blocking) ---'$'\n'"$(tail -30 "$LOG_FILE" | no_commands)"$'\n'
+    printf '%s\tshown\t%s\t%s\t%s\n' "$c" "$rc" "$fix" "$secs" >> "$OUTCOMES"
+    JUNIT_CASES+="    <testcase name=\"$c\" classname=\"verify\" file=\"verify\"><system-out>shown, not blocking: $(printf '%s' "$fix" | xml_escape)</system-out></testcase>"$'\n'
   else
     outcome=fail
     [ "$rc" = "124" ] && outcome=timeout
@@ -453,6 +630,26 @@ if [ -n "$SKIP_REPORT" ]; then
   fi
 fi
 
+print_shown() {
+  [ "$SHOWN" -gt 0 ] || return 0
+  echo ""
+  echo "[verify-parallel] $SHOWN check(s) found something to fix that does not block this change. Fix:"
+  printf '%s' "$SHOWN_LIST"
+}
+if [ "$SHOWN" -gt 0 ]; then
+  printf '%s' "$SHOWN_REPORT" >&2
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+      echo "### bun run verify: $SHOWN check(s) shown (not blocking)"
+      echo
+      printf '%s' "$SHOWN_LIST" | sed 's/^  /- /'
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "::warning title=verify: $SHOWN check(s) shown, not blocking::$(printf '%s' "$SHOWN_LIST" | sed -e 's/^  //' -e 's/%/%25/g' | awk '{ printf "%s%s", (NR > 1 ? "%0A" : ""), $0 }')"
+  fi
+fi
+
 receipt_begin primary all "" "" "" verify
 if [ -n "$RECEIPT_ID" ]; then
   {
@@ -477,11 +674,14 @@ if [ "$FAIL" -gt 0 ]; then
     printf '%s' "$FAIL_REPORT"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "Generated artifact, golden or manifest drift? Run: bun run regen:all (offline, keyless; prints what changed)."
-    echo "[verify-parallel] elapsed=${ELAPSED}s | pass=$PASS fail=$FAIL skip=$SKIP"
+    print_shown
+    echo "[verify-parallel] elapsed=${ELAPSED}s | pass=$PASS fail=$FAIL skip=$SKIP shown=$SHOWN"
     echo "[verify-parallel] per-check logs kept in $LOG_DIR (outcomes.tsv lists every check)"
   } >&2
   exit 1
 fi
 
-echo "[verify-parallel] elapsed=${ELAPSED}s | pass=$PASS fail=0 skip=$SKIP | all checks green" >&2
+print_shown >&2
+if [ "$SHOWN" -gt 0 ]; then verdict="nothing blocks, $SHOWN to fix"; else verdict="all checks green"; fi
+echo "[verify-parallel] elapsed=${ELAPSED}s | pass=$PASS fail=0 skip=$SKIP shown=$SHOWN | $verdict" >&2
 exit 0

@@ -10,9 +10,12 @@ import type { BrainEngine } from './engine.ts';
 import { LATEST_VERSION } from './migrate.ts';
 import { GRADUATION_INVENTORY } from './persistence/graduation-inventory.ts';
 import { isRebuildableCache } from './persistence/rebuildable-cache.ts';
+import { sqlEngineKind } from './sql-engine-kind.ts';
 import { v055 } from './schema-migrations/v055-query-cache-search-lite.ts';
 import { v056 } from './schema-migrations/v056-query-cache-knobs-hash.ts';
 import { v059 } from './schema-migrations/v059-code-traversal-cache-v0-34.ts';
+import { protectTables } from './schema-migrations/v275-rls-backfill-unguarded-tables.ts';
+import { recreateChunkFtsTable } from './postgres-engine/chunk-fts-schema.ts';
 import { hnswIndexExpected, readExistingEmbeddingShape } from './vector-index.ts';
 import type { LossKind } from './persistence/engine-graduation.types.ts';
 
@@ -53,14 +56,19 @@ const RECREATE: Readonly<Record<string, (engine: BrainEngine) => Promise<void>>>
     await engine.runMigration(91, 'ALTER TABLE query_cache ADD COLUMN IF NOT EXISTS max_generation_at_store BIGINT NOT NULL DEFAULT 0;');
   },
   code_traversal_cache: async engine => { await engine.runMigration(59, v059.sql); },
+  chunk_fts: async engine => { await recreateChunkFtsTable(engine); },
 };
 
 /** The migration that first creates each recreatable cache; below it the table is not expected yet. */
-const CREATED_BY: Readonly<Record<string, number>> = { query_cache: 55, code_traversal_cache: 59 };
+const CREATED_BY: Readonly<Record<string, number>> = { query_cache: 55, code_traversal_cache: 59, chunk_fts: 354 };
 
-/** The recreate step for a rebuildable cache, or undefined for any other name. */
+/** The recreate step for a rebuildable cache, or undefined for any other name. On Postgres the table comes back with RLS on (v275's gate; a role that cannot is named on stderr). */
 export function recreateStep(table: string): ((engine: BrainEngine) => Promise<void>) | undefined {
-  return Object.hasOwn(RECREATE, table) && isRebuildableCache(table) ? RECREATE[table] : undefined;
+  if (!Object.hasOwn(RECREATE, table) || !isRebuildableCache(table)) return undefined;
+  return async engine => {
+    await RECREATE[table](engine);
+    await protectTables(engine, [table], 'repair missing-tables');
+  };
 }
 
 /** The tables `gbrain repair missing-tables` can recreate. */
@@ -83,7 +91,8 @@ export async function readMissingTables(engine: BrainEngine): Promise<MissingTab
   const version = parseInt((await engine.getConfig('version')) || '0', 10);
   if (version > LATEST_VERSION) return { status: 'skipped', reason: 'client_behind', version, latest: LATEST_VERSION };
   const atHead = version === LATEST_VERSION;
-  const expected = GRADUATION_INVENTORY.entries.filter(e => e.kind === 'table' && e.engines[engine.kind]
+  const kind = sqlEngineKind(engine.kind, 'schema missing-tables check');
+  const expected = GRADUATION_INVENTORY.entries.filter(e => e.kind === 'table' && e.engines[kind]
     && (atHead || (recreateStep(e.relation) !== undefined && version >= CREATED_BY[e.relation]!)));
   const rows = await engine.executeRaw<{ relation: string }>('SELECT r AS relation FROM unnest($1::text[]) AS r WHERE to_regclass(r) IS NULL ORDER BY r',
     [expected.map(e => e.relation)]);

@@ -119,12 +119,36 @@ describe('progress-aware deadline integration (Bun-pinned)', () => {
   }, 15000);
 });
 
-describe('serve watchdog integration (Bun-pinned, #4281)', () => {
-  test('starved loop process is killed by the watchdog despite its SIGTERM listener', async () => {
-    // The inert listener prevents the OS default SIGTERM action from ending the
-    // process while its loop is starved. Bun 1.4.2 can drop the worker's stderr
-    // writes when SIGKILL lands, so this pins process death and elapsed time;
-    // test/process-watchdog.test.ts pins the SIGTERM-then-SIGKILL state order.
+// GBRA-133 PR 3a: the sync watchdog counts only committed work. A run that screens for its whole deadline and commits
+// nothing is stopped at the deadline with the stall notice, never extended as "still progressing".
+describe('committed-progress deadline integration (Bun-pinned)', () => {
+  test('a run that only screens (forward progress, no commit) is stopped at the deadline with the stall notice', async () => {
+    const r = await runHarness({ mode: 'screen-only', deadlineMs: 300, graceMs: 150, hardCapMs: 6000, extraArgs: ['400'] });
+    expect(r.killedByTest).toBe(false);
+    expect(r.signalled).toBe(true);
+    expect(r.stdout).toContain('STALL-NOTICE');
+    expect(r.stdout).not.toContain('STOP-NOTICE');
+    expect(r.stdout).not.toContain('COMPLETED');
+    expect(r.stderr).toContain('committed nothing');
+    expect(r.stderr).not.toContain('still progressing');
+  }, 15000);
+
+  test('a run that keeps committing past the deadline is never stopped', async () => {
+    const r = await runHarness({ mode: 'commit-with', deadlineMs: 300, graceMs: 150, hardCapMs: 6000, extraArgs: ['400'] });
+    expect(r.killedByTest).toBe(false);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toContain('COMPLETED');
+    expect(r.stdout).not.toContain('STALL-NOTICE');
+    expect(r.stderr).toContain('still progressing');
+  }, 15000);
+});
+
+describe('loop-stall watchdog integration (Bun-pinned, #4281)', () => {
+  test('starved loop with a SIGTERM listener is SIGTERMed then SIGKILLed around stall+grace', async () => {
+    // stall 300 + grace 250 = ~550ms expected death (plus worker boot). The
+    // harness registers a SIGTERM listener, so only the SIGKILL escalation can
+    // actually kill it — exactly the serve-http shape (process-cleanup's
+    // handler can't run on a starved loop).
     const r = await runHarness({ mode: 'stall-with', deadlineMs: 300, graceMs: 250, hardCapMs: 5000 });
     expect(r.stdout).not.toContain('SURVIVED'); // the bug symptom
     expect(r.killedByTest).toBe(false);          // watchdog, not the test, killed it

@@ -15,8 +15,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import { assertHeldPageKeys } from '../page-state/guards.ts';
-import { MANAGED_MODE_ROWS_JSON_SQL, managedModeFromRows } from '../persistence/managed-mode.ts';
-import { COVERAGE_KEY, heldKey, lifetimeRef, pageKey, sha256Hex, canonicalJson, factKeySubject, slugRef } from './keys.ts';
+import { managedModeFromRows } from '../persistence/managed-mode.ts';
+import type { LedgerSource } from '../engine-sql/belief.ts';
+import { heldKey, lifetimeRef, pageKey, sha256Hex, canonicalJson, factKeySubject, slugRef } from './keys.ts';
 import { readBeliefState, readFactsById, type RawPage, type RawState } from './state.ts';
 import { keyedSubjects, keyFact, pageNeeds, type KeyContext, type Subject } from './subjects.ts';
 import { endLifetime, mintLifetime, readOpenLifetimes, renameLifetime, resolveLifetimes } from './lifetimes.ts';
@@ -28,7 +29,8 @@ export type BeliefNote =
   | { kind: 'held'; holdKind: string; fingerprint: string; holdId: number; slug: string; tier: string; valueHash: string }
   | { kind: 'withdrawn'; factIds: number[] }
   | { kind: 'superseded'; oldId: number; newId: number | null }
-  | { kind: 'purged'; table: 'facts' | 'takes' | 'pages'; ids: number[]; request: string; derivedWalk?: 'truncated' }
+  | { kind: 'purged'; table: 'facts' | 'takes' | 'pages'; ids: number[]; request: string; derivedWalk?: 'truncated'; markPurged?: boolean }
+  | { kind: 'derived_hidden'; table: 'pages'; ids: number[] }
   | { kind: 'transferred'; fromSlug: string; table: 'facts' | 'takes' | 'links'; ids: number[] }
   /** A tier change another writer caused (derived propagation): the batch's own `trust.retiered` for the row carries this cause. */
   | { kind: 'retier_cause'; table: 'facts' | 'takes' | 'pages'; rowId: number; cause: Record<string, unknown> }
@@ -89,20 +91,8 @@ export const insideBeliefBatch = (): boolean => !!store.getStore();
  * `batch` (a batch beginning) also reads the managed mode and, when coverage is active, switches the transaction to
  * generic plans for the state read that follows, returning the mode to restore (`readBeliefState`'s `planModePrev`).
  */
-export async function readLedgerSource(tx: Pick<BrainEngine, 'executeRaw'>, sourceId: string, opts: { batch?: boolean } = {}): Promise<{ incarnation: string; purgeEpoch: number;
-  coverage: string | null; purgesPossible: boolean; managedRows?: Array<{ enabled: unknown }>; planModePrev?: string } | null> {
-  const [row] = await tx.executeRaw<Record<string, unknown>>(`${opts.batch ? `SELECT q.*, ${MANAGED_MODE_ROWS_JSON_SQL} AS managed_rows, current_setting('plan_cache_mode') AS plan_mode_prev,
-      set_config('plan_cache_mode', CASE WHEN q.coverage IS NOT NULL AND q.coverage <> 'coverage.stopped' THEN 'force_generic_plan'
-        ELSE current_setting('plan_cache_mode') END, true) FROM (` : ''}SELECT s.incarnation::text AS incarnation, s.purge_epoch,
-      (SELECT e.event_type FROM belief_events e WHERE e.source_id = s.id AND e.subject_kind = 'coverage' AND e.subject_key = $2
-        AND e.source_incarnation = s.incarnation AND e.event_type <> 'coverage.restored' ORDER BY e.id DESC LIMIT 1) AS coverage,
-      (s.purge_epoch > 0 OR EXISTS (SELECT 1 FROM fact_purges WHERE source_id = s.id) OR EXISTS (SELECT 1 FROM take_purges WHERE source_id = s.id)
-        OR EXISTS (SELECT 1 FROM page_purges WHERE source_id = s.id)) AS purges
-    FROM sources s WHERE s.id = $1${opts.batch ? ') q' : ''}`, [sourceId, COVERAGE_KEY]);
-  if (!row) return null;
-  return { incarnation: String(row.incarnation), purgeEpoch: Number(row.purge_epoch), coverage: (row.coverage as string | null) ?? null,
-    purgesPossible: row.purges === true,
-    ...(opts.batch ? { managedRows: row.managed_rows as Array<{ enabled: unknown }>, planModePrev: String(row.plan_mode_prev) } : {}) };
+export function readLedgerSource(tx: Pick<BrainEngine, 'readLedgerSource'>, sourceId: string, opts: { batch?: boolean } = {}): Promise<LedgerSource | null> {
+  return tx.readLedgerSource(sourceId, opts);
 }
 
 export const coverageActive = (coverage: string | null) => coverage != null && coverage !== 'coverage.stopped';
@@ -273,17 +263,22 @@ function subjectDrafts(d: DiffContext, slug: string, before: Subject[], after: S
   const { batch, writerTier } = d;
   const withdrawn = new Set(batch.notes.flatMap(n => n.kind === 'withdrawn' ? n.factIds : []));
   const superseded = new Map(batch.notes.flatMap(n => n.kind === 'superseded' ? [[n.oldId, n.newId] as const] : []));
-  const purged = new Map(batch.notes.flatMap(n => n.kind === 'purged' ? n.ids.map(id => [`${n.table}:${id}`, n.request] as const) : []));
+  const purged = new Map(batch.notes.flatMap(n => n.kind === 'purged' ? n.ids.map(id => [`${n.table}:${id}`, { request: n.request, markPurged: n.markPurged === true }] as const) : []));
   const out: BeliefEventDraft[] = [];
   const preMap = new Map(before.map(s => [`${s.kind}\u0000${s.key}`, s]));
   const postMap = new Map(after.map(s => [`${s.kind}\u0000${s.key}`, s]));
-  const draft = (s: Subject, eventType: string, value: Record<string, unknown> | null, prior: Subject | null, extra: Record<string, unknown> = {}) => {
+  const preFactIds = new Set(batch.pre.facts.map(f => f.id));
+  const preTakeIds = new Set(batch.pre.takes.filter(t => t.active).map(t => t.id));
+  const draft = (s: Subject, eventType: string, value: Record<string, unknown> | null, prior: Subject | null, extra: Record<string, unknown> = {}, markPurged = false) => {
     const link = s.kind === 'link' || s.kind === 'link_transition';
+    const stillMarked = value !== null && s.needsRederive === true
+      && (prior !== null || s.rowIds.some(id => s.kind === 'fact' ? preFactIds.has(id) : s.kind === 'take' ? preTakeIds.has(id) : false));
     out.push({ sourceId: d.opts.sourceId, incarnation: batch.incarnation, lifetime: d.lifetimeAt(slug), slug, stream: slug,
       subjectKind: s.kind, subjectKey: s.key, eventType, trustTier: link ? writerTier : s.tier, writerTier: link ? null : writerTier,
       tierBasis: link ? 'writer' : 'row', visibility: s.visibility, value, priorHash: prior?.vhash ?? null, stateHash: d.streamHash(slug),
       claimFp: s.claimFp, validFrom: s.validFrom, validUntil: s.validUntil,
-      cause: d.cause({ ...(s.rowNum != null ? { row: s.rowNum } : {}), label: s.label, ...extra }) });
+      ...(markPurged ? { purged: true } : {}),
+      cause: d.cause({ ...(s.rowNum != null ? { row: s.rowNum } : {}), label: s.label, ...(stillMarked ? { needs_rederive: true } : {}), ...extra }) });
   };
   const transferOf = (s: Subject) => s.rowIds.map(id => d.transfers.get(`${s.kind}:${id}`)).find(t => t && t.from.key !== s.key);
   const removed = [...preMap].filter(([id]) => !postMap.has(id)).map(([, s]) => s)
@@ -312,19 +307,20 @@ function subjectDrafts(d: DiffContext, slug: string, before: Subject[], after: S
   }
   for (const r of removed) {
     if (adoptedSources.has(r)) continue;
-    const purgeRequest = r.rowIds.map(id => purged.get(`${r.kind === 'take' ? 'takes' : 'facts'}:${id}`)).find(Boolean);
+    const purgeInfo = r.rowIds.map(id => purged.get(`${r.kind === 'take' ? 'takes' : 'facts'}:${id}`)).find(Boolean);
     const supersededBy = r.kind === 'fact' ? r.rowIds.map(id => superseded.get(id)).find(v => v !== undefined) : undefined;
-    const type = purgeRequest ? `${r.kind}.purged` : r.kind === 'fact' && r.rowIds.some(id => withdrawn.has(id)) ? 'fact.withdrawn'
+    const type = purgeInfo ? `${r.kind}.purged` : r.kind === 'fact' && r.rowIds.some(id => withdrawn.has(id)) ? 'fact.withdrawn'
       : supersededBy !== undefined ? 'fact.superseded' : retractType(r.kind);
     const successorKey = supersededBy != null ? d.postSubjects.find(s => s.kind === 'fact' && s.rowIds.includes(supersededBy))?.key : replacedBy.get(r)?.key;
-    draft(r, type, null, r, { ...(successorKey ? { replaced_by: successorKey } : {}), ...(purgeRequest ? { purge_request: purgeRequest } : {}) });
+    draft(r, type, null, r, { ...(successorKey ? { replaced_by: successorKey } : {}), ...(purgeInfo ? { purge_request: purgeInfo.request } : {}) }, purgeInfo?.markPurged === true);
   }
   for (const s of fresh) {
     if (transferred.has(s)) continue;
     const from = adoptedFrom.get(s);
     if (from) { draft(s, 'fact.adopted', s.value, from, { from_key: from.key }); continue; }
     const replaced = [...replacedBy].find(([, v]) => v === s)?.[0];
-    draft(s, assertType(s.kind), s.value, null, replaced ? { replaces: replaced.key } : {});
+    const replacedMarked = replaced?.needsRederive === true && replaced.claimFp != null && replaced.claimFp === s.claimFp;
+    draft(s, assertType(s.kind), s.value, null, { ...(replaced ? { replaces: replaced.key } : {}), ...(replacedMarked ? { needs_rederive: true } : {}) });
   }
   for (const [id, s] of postMap) {
     const prior = preMap.get(id);
@@ -340,8 +336,9 @@ function subjectDrafts(d: DiffContext, slug: string, before: Subject[], after: S
 function pageDrafts(d: DiffContext, stream: Stream, lifetime: string, after: Subject[], push: (draft: BeliefEventDraft) => void): boolean {
   const { pre: p0, post: p1 } = stream;
   const page = p1 ?? p0!;
+  const marked = p1?.needs_rederive ? { needs_rederive: true } : {};
   const base = { sourceId: d.opts.sourceId, incarnation: d.batch.incarnation, lifetime, slug: page.slug, stream: page.slug, subjectKind: 'page' as const,
-    subjectKey: pageKey(lifetime), writerTier: d.writerTier, visibility: page.visible ? 'world' : 'private', stateHash: d.streamHash(page.slug), cause: d.cause() };
+    subjectKey: pageKey(lifetime), writerTier: d.writerTier, visibility: page.visible ? 'world' : 'private', stateHash: d.streamHash(page.slug), cause: d.cause(marked) };
   const emit = (eventType: string, value: Record<string, unknown>, tier: string) => push({ ...base, eventType, trustTier: tier, value });
   if (p0 && !p1) {
     const purge = d.batch.notes.find(n => n.kind === 'purged' && n.table === 'pages' && n.ids.includes(p0.id));
@@ -358,7 +355,10 @@ function pageDrafts(d: DiffContext, stream: Stream, lifetime: string, after: Sub
   }
   let silenced = false;
   if (p0!.slug !== p1!.slug) emit('page.renamed', { old_slug: p0!.slug, new_slug: p1!.slug }, p1!.tier);
-  if (!p0!.deleted && p1!.deleted) { emit('page.deleted', { revision_before: p0!.revision, revision_after: p1!.revision }, p0!.tier); silenced = true; }
+  if (!p0!.deleted && p1!.deleted) {
+    if (d.batch.notes.some(n => n.kind === 'derived_hidden' && n.table === 'pages' && n.ids.includes(p1!.id))) return true;
+    emit('page.deleted', { revision_before: p0!.revision, revision_after: p1!.revision }, p0!.tier); silenced = true;
+  }
   else if (p0!.deleted && !p1!.deleted) { emit('page.restored', { revision_before: p0!.revision, revision_after: p1!.revision }, p1!.tier); silenced = true; }
   else if (p0!.revision !== p1!.revision) emit(d.opts.pageEventType ?? 'page.published', { revision_before: p0!.revision, revision_after: p1!.revision }, p1!.tier);
   else if (p0!.visible !== p1!.visible) emit('page.visibility_changed', { visible: p1!.visible }, p1!.tier);
@@ -366,7 +366,7 @@ function pageDrafts(d: DiffContext, stream: Stream, lifetime: string, after: Sub
     emit('page.view_changed', { revision_before: p0!.revision, revision_after: p1!.revision, materialized: true }, p1!.tier);
   }
   if (p0!.tier !== p1!.tier) push({ ...base, eventType: 'trust.retiered', trustTier: p1!.tier, value: { from: p0!.tier, to: p1!.tier },
-    cause: d.cause(retierCauseOf(d.batch.notes, { kind: 'page', rowIds: [p1!.id] })) });
+    cause: d.cause({ ...retierCauseOf(d.batch.notes, { kind: 'page', rowIds: [p1!.id] }), ...marked }) });
   return silenced || (p0!.deleted && p1!.deleted);
 }
 
@@ -450,7 +450,8 @@ export async function finalizeBeliefEvents(tx: BrainEngine, batch: Batch): Promi
     }
   }
   if (preimageInvariantEnforced()) {
-    const needs = streams.flatMap(s => s.pre && s.post && s.pre.id === s.post.id && s.pre.revision !== s.post.revision && !s.pre.large && !s.post.large
+    const hiddenPages = new Set(batch.notes.flatMap(n => n.kind === 'derived_hidden' && n.table === 'pages' ? n.ids : []));
+    const needs = streams.flatMap(s => s.pre && s.post && s.pre.id === s.post.id && s.pre.revision !== s.post.revision && !s.pre.large && !s.post.large && !hiddenPages.has(s.post.id)
       ? [{ pageId: s.post.id, slug: s.pre.slug, revision: s.pre.revision }] : []);
     const missing = await missingPreimages(tx, needs);
     if (missing.length) {
@@ -518,6 +519,12 @@ export { stateHashOf };
  * redaction; sync (`submit_job`), gate release, held accept, backfill, revert, restore and retention never do.
  * append.ts still requires the writer tier at or above OWNER_TIER_FLOOR, and the trust channel records these verbs
  * as agent_written even from the local CLI, so today `trust confirm` is the release that reaches it.
+ *
+ * append_page stays out (#7123). The redaction release is this list's only consumer (`ownerEdit` reaches nothing else;
+ * the ledger attributes every publication by its `op`, so an append's events say `append_page` either way). An append
+ * cannot set a fact or take field (its text refuses fence markers), so as an owner edit it could only release a
+ * redaction on a field its publication re-derives from text the owner did not edit. Its intent's `kind` keeps it out
+ * a second time. Pinned by test/belief-ledger-append-owner.test.ts.
  */
 const OWNER_EDIT_OPERATIONS: ReadonlySet<string> = new Set(['put_page', 'edit_page', 'takes_update', 'takes_resolve']);
 let allowlistDropped = false;
@@ -531,5 +538,7 @@ export function publicationBeliefOptions(row: { id: string; source_id: string; s
     publicationId: row.id, op: row.operation, remote: row.authority.remote !== false,
     ...(row.authority.remote === false && (allowlistDropped || OWNER_EDIT_OPERATIONS.has(row.operation) && row.intent?.kind == null) ? { ownerEdit: true } : {}),
     ...(row.operation === 'revert_version' ? { pageEventType: 'page.reverted' as const } : {}),
+    ...(row.operation === 'trust_release' ? { cause: { hold: `wh${row.intent?.hold_id}` } } : {}),
+    ...(row.operation === 'forget' || row.operation === 'forget_fact' ? { pageEventType: 'page.view_changed' as const } : {}),
     ...(row.operation === 'delete_page' && row.intent?.retention === true ? { hardDeleteEvent: 'page.expired' as const } : {}), ...(report ? { report } : {}) };
 }

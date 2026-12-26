@@ -10,6 +10,7 @@
 import { randomBytes } from 'node:crypto';
 import type { OperationContext } from '../ops/contract.ts';
 import type { BrainEngine } from '../engine.ts';
+import { isReadOnlyEngine } from '../read-only-state.ts';
 import { hasScope } from '../scope.ts';
 import { registerBackgroundWorkDrainer } from '../background-work.ts';
 import { loadFeedbackSettings } from './settings.ts';
@@ -145,6 +146,8 @@ async function runQueue(q: QueueState): Promise<void> {
     }
   } finally {
     q.running = null;
+    // A drained queue holds nothing, so it does not keep its engine alive (a host may open an engine per request).
+    if (q.jobs.length === 0 && queues.get(q.engine) === q) queues.delete(q.engine);
   }
 }
 
@@ -185,6 +188,7 @@ export interface RecordAnswerInput {
  * never waits on the database write.
  */
 export async function recordAnswer(ctx: OperationContext, input: RecordAnswerInput): Promise<AnswerFeedbackMeta | null> {
+  if (isReadOnlyEngine(ctx.engine) || ctx.stdioSurface?.readOnly) return null;
   try {
     const settings = await loadFeedbackSettings(ctx.engine);
     if (!settings.enabled) return null;

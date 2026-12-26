@@ -1,9 +1,10 @@
 import type { BrainEngine } from '../engine.ts';
-import { effectiveLinkExtractorWatermark } from '../link-extraction-watermark.ts';
+import { effectiveLinkExtractorWatermark, laterInstant } from '../link-extraction-watermark.ts';
 import { isQuarantined } from '../quarantine.ts';
 import { prepareAutomaticLinks } from './links-preparation.ts';
 import { preparationConfigView } from './config-snapshot.ts';
 import { withCoordinatedWrite } from './context.ts';
+import { yieldToEventLoop } from './journal.ts';
 import { maintenanceAttribution } from './attribution.ts';
 import { storedCanonicalTimeline, unrecordedCanonicalTimeline } from './canonical-projections.ts';
 import { runMentionPass, type MentionPassResult } from '../mentions/pass.ts';
@@ -12,12 +13,18 @@ import { plannerStatsForLinkDrain } from '../planner-stats.ts';
 import { STALE_TIME_BUDGET_MS, formatStaleCounts, staleExtractionCounts, type StaleExtractionCounts } from '../extraction-lag.ts';
 import { ItemRun, type ItemFailure } from '../item-failure.ts';
 import type { OperationError } from '../ops/contract.ts';
+import { rethrowIfAborted } from '../abort-check.ts';
 import { clearLinkExtractionHolds, linkExtractionRetryFix, recordLinkExtractionFailures, type LinkExtractionFailure } from './links-extraction-holds.ts';
 export type { LinkExtractionFailure };
 
 export interface ManagedLinkExtraction { pages: number; created: number; removed: number; timeline: number; skipped: number; remaining: number;
+  /** #6820: of `skipped`, the pages skipped for unresolved attendance (the rest changed while the run read them). */
+  attendance_skipped?: number;
   /** The mention pass (absent when the caller ran links only, as sync does). */
   mentions?: MentionPassResult; mention_due?: number; mention_last_pass_at?: string | null;
+  /** Pages the run took up, those that need no links (gone or quarantined since) included. */
+  reached?: number;
+  limit?: number; selected_stale_pages?: number; selected_mention_due_pages?: number;
   /** #6803 (D3): the terminal counts (`gbrain extract --stale` only; sync's tail does not read them). */
   counts?: StaleExtractionCounts;
   /** GBRA-130 A-1 (present when a page failed): pages whose derivation failed this run; the first `LINK_FAILURE_REPORT_LIMIT` are listed. */
@@ -35,40 +42,49 @@ export const LINK_FAILURE_REPORT_LIMIT = 50;
  * `STALE_TIME_BUDGET_MS` budget and the next resumes, `catchUp` runs until nothing is stale (#6803 D2).
  */
 export async function runManagedStaleExtraction(engine: BrainEngine,
-  opts: { sourceId?: string; dryRun?: boolean; catchUp?: boolean; timeBudgetMs?: number; counts?: boolean; retryHeld?: boolean }): Promise<ManagedLinkExtraction> {
+  opts: { sourceId?: string; dryRun?: boolean; catchUp?: boolean; timeBudgetMs?: number; maxPages?: number; counts?: boolean; retryHeld?: boolean; signal?: AbortSignal; mentions?: boolean; slugs?: readonly string[]; backlog?: boolean }): Promise<ManagedLinkExtraction> {
   const counts = async () => opts.counts === false ? {} : { counts: await staleExtractionCounts(engine, opts.sourceId) };
   if (!opts.dryRun) {
     if (opts.retryHeld) await clearLinkExtractionHolds(engine, opts.sourceId);
-    const result = await extractManagedStaleLinks(engine, { sourceId: opts.sourceId, ...(opts.catchUp ? {} : { timeBudgetMs: opts.timeBudgetMs ?? STALE_TIME_BUDGET_MS }) });
+    const result = await extractManagedStaleLinks(engine, { sourceId: opts.sourceId, signal: opts.signal, ...(opts.maxPages !== undefined ? { maxPages: opts.maxPages } : {}), ...(opts.mentions !== undefined ? { mentions: opts.mentions } : {}), ...(opts.slugs ? { slugs: opts.slugs } : {}), ...(opts.backlog !== undefined ? { backlog: opts.backlog } : {}), ...(opts.catchUp ? {} : { timeBudgetMs: opts.timeBudgetMs ?? STALE_TIME_BUDGET_MS }) });
     return { ...result, ...await counts() };
   }
-  const remaining = await engine.countStalePagesForExtraction({ sourceId: opts.sourceId, versionTs: await effectiveLinkExtractorWatermark(engine), held: 'exclude' });
+  const remaining = await engine.countStalePagesForExtraction({ sourceId: opts.sourceId, versionTs: await effectiveLinkExtractorWatermark(engine), held: opts.retryHeld ? undefined : 'exclude' });
   const m = await previewMentionPass(engine, opts.sourceId);
-  return { pages: 0, created: 0, removed: 0, timeline: 0, skipped: 0, remaining, mention_due: m.due, mention_last_pass_at: m.last_pass_at, ...await counts() };
+  const limitFields = opts.maxPages !== undefined ? { limit: opts.maxPages, selected_stale_pages: Math.min(remaining, opts.maxPages), selected_mention_due_pages: Math.min(m.due, Math.max(0, opts.maxPages - remaining)) } : {};
+  return { pages: 0, created: 0, removed: 0, timeline: 0, skipped: 0, remaining, ...limitFields, mention_due: m.due, mention_last_pass_at: m.last_pass_at, ...await counts() };
 }
 
 /** The `extract --stale` report for a managed brain, in the same text and JSON shapes as the unmanaged sweep. */
 export function formatManagedStaleExtraction(result: ManagedLinkExtraction, dryRun: boolean, json: boolean): string {
   const counts = result.counts;
   if (json) {
-    return JSON.stringify({ ...(dryRun ? { action: 'extract_stale_dry_run', stale_pages: result.remaining, mention_due_pages: result.mention_due ?? 0,
+    return JSON.stringify({ ...(dryRun ? { action: 'extract_stale_dry_run', stale_pages: result.remaining,
+      ...(result.limit !== undefined ? { limit: result.limit, selected_stale_pages: result.selected_stale_pages, selected_mention_due_pages: result.selected_mention_due_pages } : {}),
+      mention_due_pages: result.mention_due ?? 0,
       mention_last_pass_at: result.mention_last_pass_at ?? null } : {
       action: 'extract_stale_done', links_created: result.created, links_removed: result.removed, timeline_created: result.timeline,
       pages_processed: result.pages, stale_remaining: result.remaining + (result.mentions?.remaining ?? 0),
-      ...(result.skipped ? { skipped_changed: result.skipped } : {}), ...(result.mentions ? mentionJsonFields(result.mentions) : {}),
+      ...(changedSkips(result) ? { skipped_changed: changedSkips(result) } : {}), ...(result.attendance_skipped ? { skipped_attendance_incomplete: result.attendance_skipped } : {}),
+      ...(result.mentions ? mentionJsonFields(result.mentions) : {}),
       ...(result.failed ? { failed: result.failed, failures: result.failures } : {}), ...(result.systemic?.length ? { systemic: result.systemic } : {}),
     }), ...(counts ?? {}) });
   }
   const countsLine = counts ? `\n${formatStaleCounts(counts)}` : '';
   if (dryRun) {
-    return `(dry run) ${result.remaining} page(s) need link/timeline extraction; ${result.mention_due ?? 0} page(s) need a mention pass ` +
+    const limitNote = result.limit !== undefined ? ` (${result.selected_stale_pages ?? Math.min(result.remaining, result.limit)} selected by --limit ${result.limit})` : '';
+    return `(dry run) ${result.remaining} page(s) need link/timeline extraction${limitNote}; ${result.mention_due ?? 0} page(s) need a mention pass ` +
       `(last pass: ${result.mention_last_pass_at ?? 'never'}). Run without --dry-run to extract.${countsLine}`;
   }
   const mentionLine = result.mentions ? formatMentionSummary(result.mentions) : null;
   return `Extract --stale: ${result.created} link(s) created, ${result.removed} removed, ${result.timeline} timeline entr(ies) from ${result.pages} page(s).` +
-    (result.skipped ? ` Skipped ${result.skipped} page(s) edited during extraction or with unresolved attendance; they stay stale.` : '') +
+    (changedSkips(result) ? ` Skipped ${changedSkips(result)} page(s) edited during extraction; they stay stale.` : '') +
+    (result.attendance_skipped ? ` Skipped ${result.attendance_skipped} page(s) with unresolved attendance; they wait for the attendee's person page.` : '') +
     (result.remaining ? ` ${result.remaining} page(s) remain stale (raw total).` : '') + formatLinkFailures(result) + (mentionLine ? `\n${mentionLine}` : '') + countsLine;
 }
+
+/** Pages a run skipped because they changed while it read them (the rest of `skipped` waits on attendance). */
+const changedSkips = (result: ManagedLinkExtraction) => result.skipped - (result.attendance_skipped ?? 0);
 
 /** The failure lines of a run: each listed page with its code and state, then each source the breaker stopped, each with its fix. */
 function formatLinkFailures(result: ManagedLinkExtraction): string {
@@ -89,6 +105,9 @@ export const MANAGED_LINK_EXTRACTION_WIDTH = 4;
  * their link targets existed; then pages whose watermark is stale follow. Each
  * page's links and watermark commit together, bound to the revision that was
  * read; a page edited meanwhile, or with unresolved attendance, stays stale.
+ * With `backlog: false` only `slugs` are derived and the stale backlog is left
+ * for a later run (a refresh derives its own imports under its lock and drains
+ * the backlog after releasing it).
  * Then, unless `mentions: false` (sync's inline extraction), the mention pass
  * runs (mentions/pass.ts); a budgeted run gives link work half the budget
  * while mention-due pages exist.
@@ -100,10 +119,13 @@ export const MANAGED_LINK_EXTRACTION_WIDTH = 4;
  * coordinated transaction, insert-only. This is the one managed extraction
  * path: sync, `extract --stale` (every caller of extractStaleFromDB) and the
  * PGLite owner delegation all run it, in the process that owns the brain.
+ * Each page yields to the event loop when it finishes: PGLite statements
+ * resolve as one microtask chain, so a long drain would otherwise hold every
+ * timer and in-process request until its last page.
  */
 export async function extractManagedStaleLinks(engine: BrainEngine,
-  opts: { sourceId?: string; slugs?: readonly string[]; maxPages?: number; timeBudgetMs?: number; signal?: AbortSignal; mentions?: boolean } = {}): Promise<ManagedLinkExtraction> {
-  const result: ManagedLinkExtraction = { pages: 0, created: 0, removed: 0, timeline: 0, skipped: 0, remaining: 0 };
+  opts: { sourceId?: string; slugs?: readonly string[]; maxPages?: number; timeBudgetMs?: number; signal?: AbortSignal; mentions?: boolean; backlog?: boolean } = {}): Promise<ManagedLinkExtraction> {
+  const result: ManagedLinkExtraction = { pages: 0, created: 0, removed: 0, timeline: 0, skipped: 0, attendance_skipped: 0, remaining: 0 };
   const startMs = Date.now();
   const withMentions = opts.mentions !== false;
   const deadline = withMentions ? await linkPhaseDeadline(engine, opts.sourceId, startMs, opts.timeBudgetMs)
@@ -123,6 +145,7 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
     if (!snapshot || isQuarantined(snapshot.page.frontmatter)) return;
     read.revision = snapshot.revision;
     const prepared = await prepareAutomaticLinks(settings, slug, snapshot.page, sourceId);
+    if (prepared.unfinished) throw prepared.unfinished;
     const canonical = await storedCanonicalTimeline(engine, snapshot.page, slug);
     const outcome = await engine.transaction(async tx => withCoordinatedWrite(tx, [sourceId], async () => {
       await tx.lockPageKeys(prepared.pageKeys);
@@ -130,18 +153,22 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
       if (current?.revision !== snapshot.revision) return null;
       if (!prepared.attendanceComplete) {
         await tx.markPagesAttendanceBlocked([{ slug, source_id: sourceId, revision: current.revision }]);
-        return null;
+        return 'attendance' as const;
       }
       const written = await prepared.apply(tx);
       if (written.errors) return null;
       const timeline = (await unrecordedCanonicalTimeline(tx, current.page.id, canonical, slug)).map(entry => ({ slug, date: entry.date,
         source: entry.source, summary: entry.summary, detail: entry.detail || '', source_id: sourceId }));
       const added = timeline.length ? await tx.addTimelineEntriesBatch(timeline, { auditSite: 'extract.stale' }) : 0;
-      const at = stamp ?? new Date().toISOString();
+      const updatedIso = prepared.originUpdatedAtIso && prepared.originKnowledgeRevision === current.revision
+        ? prepared.originUpdatedAtIso
+        : current.page.updated_at instanceof Date ? current.page.updated_at.toISOString()
+        : typeof current.page.updated_at === 'string' ? current.page.updated_at : versionTs;
+      const at = stamp ?? laterInstant(versionTs, updatedIso);
       await tx.markPagesExtractedBatch([{ slug, source_id: sourceId, extractedAt: at }], at);
       return { ...written, timeline: added };
     }, attribution));
-    if (!outcome) { result.skipped++; return; }
+    if (!outcome || outcome === 'attendance') { result.skipped++; if (outcome) result.attendance_skipped!++; return; }
     result.pages++;
     result.created += outcome.created;
     result.removed += outcome.removed;
@@ -157,7 +184,8 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
   // that source and reports it in `systemic`. Nothing of a tripped source is recorded.
   const width = engine.kind === 'postgres' ? MANAGED_LINK_EXTRACTION_WIDTH : 1;
   const runs = new Map<string, ItemRun>();
-  const failed: Array<ItemFailure & { slug: string; source_id: string; revision: string | null }> = [];
+  const failed: Array<ItemFailure & { slug: string; source_id: string; revision: string | null; order: number }> = [];
+  let taken = 0;
   const tripped = new Map<string, OperationError>();
   let stop: { error: unknown } | null = null;
   const each = async (items: ReadonlyArray<{ slug: string; sourceId: string; stamp?: string }>) => {
@@ -165,8 +193,9 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
     const settled = await Promise.allSettled(Array.from({ length: Math.min(width, items.length) }, async () => {
       while (!stop && next < items.length && budget()) {
         const { slug, sourceId, stamp } = items[next++]!;
+        const order = taken++;
         if (tripped.has(sourceId)) continue;
-        try { opts.signal?.throwIfAborted(); } catch (error) { stop ??= { error }; break; }
+        try { rethrowIfAborted(opts.signal, 'link maintenance aborted'); } catch (error) { stop ??= { error }; break; }
         started++;
         await plannerTick(started);
         const run = runs.get(sourceId) ?? runs.set(sourceId, new ItemRun('links.extract_stale')).get(sourceId)!;
@@ -174,8 +203,9 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
         try {
           await derive(slug, sourceId, stamp, read);
           run.succeed();
+          await yieldToEventLoop();
         } catch (error) {
-          try { failed.push({ ...run.fail(`${sourceId}:${slug}`, error), slug, source_id: sourceId, revision: read.revision }); } catch (stopped) {
+          try { failed.push({ ...run.fail(`${sourceId}:${slug}`, error), slug, source_id: sourceId, revision: read.revision, order }); } catch (stopped) {
             if (stopped !== error && !opts.sourceId) tripped.set(sourceId, stopped as OperationError);
             else stop ??= { error: stopped };
           }
@@ -190,13 +220,15 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
     Math.min(maxPages, await engine.countStalePagesForExtraction({ sourceId: opts.sourceId, versionTs, held: 'exclude' })));
   if (opts.slugs?.length && opts.sourceId) await each([...new Set(opts.slugs)].map(slug => ({ slug, sourceId: opts.sourceId! })));
   let afterPageId = 0;
-  while (budget()) {
+  while (opts.backlog !== false && budget() && !opts.signal?.aborted) {
     const rows = await engine.listStalePagesForExtraction({ batchSize: 25, afterPageId, sourceId: opts.sourceId, versionTs, held: 'exclude' });
     if (!rows.length) break;
     afterPageId = rows[rows.length - 1]!.id;
     await each(rows.filter(row => !done.has(`${row.source_id}\0${row.slug}`)).map(row => ({ slug: row.slug, sourceId: row.source_id,
       stamp: row.updated_at.getTime() >= Date.parse(versionTs) ? row.updated_at_iso : versionTs })));
   }
+  // Concurrent Postgres workers fail in completion order; report failures in drain order, as PGLite's single worker does.
+  failed.sort((a, b) => a.order - b.order);
   // Holds are counted only for sources whose failures look like their pages' own (ItemRun.systemic).
   const recorded = await recordLinkExtractionFailures(engine, versionTs,
     failed.filter(f => f.class === 'content' && !tripped.has(f.source_id) && !runs.get(f.source_id)!.systemic()));
@@ -210,9 +242,12 @@ export async function extractManagedStaleLinks(engine: BrainEngine,
   }
   if (tripped.size) result.systemic = [...tripped].map(([sourceId, error]) => ({ source_id: sourceId, code: error.code, reason: error.reason ?? null,
     message: error.message, fix: linkExtractionRetryFix(sourceId, false) }));
+  result.reached = started;
   result.remaining = await engine.countStalePagesForExtraction({ sourceId: opts.sourceId, versionTs, held: 'exclude' });
-  if (withMentions) {
+  if (withMentions && !opts.signal?.aborted) {
+    const mentionBudget = opts.maxPages !== undefined && !opts.slugs?.length ? Math.max(0, opts.maxPages - started) : undefined;
     result.mentions = await runMentionPass(engine, { sourceId: opts.sourceId, signal: opts.signal,
+      ...(mentionBudget === undefined ? {} : { maxPages: mentionBudget }),
       ...(opts.timeBudgetMs === undefined ? {} : { deadline: startMs + opts.timeBudgetMs }) });
   }
   return result;

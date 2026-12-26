@@ -56,7 +56,7 @@ import { handleToolCall } from '../src/mcp/server.ts';
 import { ALL_SOURCES } from '../src/core/source-id.ts';
 import { withEnv } from './helpers/with-env.ts';
 import { capture } from './helpers/wave-scenarios.ts';
-import { createConnectorFixture, options, json, googleConfig, githubConfig, issueFixture, githubFetch, contact, withGoogleAccount, withPausedOwnerBudget } from './helpers/connector-fixture.ts';
+import { asOwnPages, createConnectorFixture, options, json, googleConfig, githubConfig, issueFixture, githubFetch, contact, withGoogleAccount, withPausedOwnerBudget } from './helpers/connector-fixture.ts';
 import { parseGitHubSourceConfig, runGitHubSync } from '../src/core/github-source.ts';
 import { renderFactsTable } from '../src/core/facts-fence.ts';
 
@@ -146,8 +146,8 @@ test('check 2 (S1): the no-op skip holds across a user timeline entry, a withdra
     expect(await engine.executeRaw('SELECT 1 FROM persistence_source_bindings WHERE source_id=$1', [f.id])).toHaveLength(bound ? 1 : 0);
     // A withdrawn fact and a live fact on the same page.
     const ctx = ctxFor(engine, f.id);
-    const live = await submitRememberMutation(ctx, { fact: 'Example live detail', entity: slug, provenance: 'integration', visibility: 'world' }) as { id: number };
-    const remembered = await submitRememberMutation(ctx, { fact: 'Example retired detail', entity: slug, provenance: 'integration', visibility: 'world' }) as { id: number };
+    const live = await asOwnPages(engine, f.id, () => submitRememberMutation(ctx, { fact: 'Example live detail', entity: slug, provenance: 'integration', visibility: 'world' })) as { id: number };
+    const remembered = await asOwnPages(engine, f.id, () => submitRememberMutation(ctx, { fact: 'Example retired detail', entity: slug, provenance: 'integration', visibility: 'world' })) as { id: number };
     await submitForgetMutation(ctx, 'forget', { id: remembered.id });
     // An upstream change re-renders the page from the provider: the user's entry survives (#5567).
     org = 'Renamed Example Org';
@@ -404,14 +404,19 @@ test('check 8 (S1, Postgres): an unbound write, binding between admission and pu
     const registration = await registerLocalWriter(engine, 'cli');
     await withVerifiedLocalRegistration(engine, registration, async () => {
       const preview = await runReconcilePreview(engine, { source_id: f.id, slug: 'notes/kept' });
+      // GST-2579: sync never imported the checkout's file, so taking the database copy over it is refused and writes nothing.
+      await expect(runReconcilePreview(engine, { source_id: f.id, slug: 'notes/kept', from: preview.preview,
+        decisions: ((preview.conflict_paths ?? []) as string[]).map(path => ({ path, action: 'take_database' })) }))
+        .rejects.toMatchObject({ code: 'source_changed', detail: 'unimported_file_edit' });
+      expect(readFileSync(join(f.dir, 'notes/kept.md'), 'utf8')).toContain('Written into the checkout.');
       const resolved = await runReconcilePreview(engine, { source_id: f.id, slug: 'notes/kept', from: preview.preview,
-        decisions: ((preview.conflict_paths ?? []) as string[]).map(path => ({ path, action: 'take_database' })) });
+        decisions: ((preview.conflict_paths ?? []) as string[]).map(path => ({ path, action: 'take_file' })) });
       expect((await runReconcileApply(engine, { source_id: f.id, slug: 'notes/kept', preview: resolved.preview, request_id: randomUUID() })).state).toBe('committed');
     });
     expect((await engine.executeRaw<{ reason: string | null; path: string | null }>('SELECT database_only_reason AS reason,source_path AS path FROM pages WHERE source_id=$1 AND slug=$2',
       [f.id, 'notes/kept']))[0]).toEqual({ reason: null, path: 'notes/kept.md' });
     expect((await checkUnboundSource(engine)).status).toBe('ok');
-    expect(readFileSync(join(f.dir, 'notes/kept.md'), 'utf8')).toContain('Written while unbound.');
+    expect(readFileSync(join(f.dir, 'notes/kept.md'), 'utf8')).toContain('Written into the checkout.');
     await engine.setConfig('persistence.unbound_write', 'refuse');
     await disposePersistenceConsumer(engine);
   }
@@ -432,7 +437,7 @@ test('check 9: every registered repair kind reaches the remediation plan with it
     await engine.executeRaw("UPDATE pages SET contextual_retrieval_mode=NULL,chunker_version=1,text_projection_revision=gen_random_uuid() WHERE source_id=$1 AND slug='people/second-example'", [f.id]);
     await engine.executeRaw("INSERT INTO op_checkpoints(op,fingerprint,completed_keys,updated_at) VALUES('managed-connector',$1,'[]'::jsonb,now()-interval '9 days')", [`orphan-${randomUUID()}`]);
     const kinds = AUTO_REPAIR_REGISTRY.map(spec => spec.kind);
-    expect(kinds).toEqual(['timeline', 'visibility', 'safe-chunks', 'contextual-mode', 'connector-checkpoints', 'request-indexes', 'connector-fences', 'take-supersession', 'orphan-bindings', 'embedding-effects', 'attribution-backfill', 'planner-stats', 'fences', 'slug-conflicts']);
+    expect(kinds).toEqual(['timeline', 'visibility', 'safe-chunks', 'contextual-mode', 'connector-checkpoints', 'request-indexes', 'connector-fences', 'take-supersession', 'orphan-bindings', 'embedding-effects', 'attribution-backfill', 'planner-stats', 'fences', 'slug-conflicts', 'access']);
     const planned = Object.fromEntries((await planRepairSteps(engine, { noEmbed: true })).map(step => [step.kind, step]));
     expect(planned['contextual-mode']).toMatchObject({ paid: false, embeds: 'inline', command: 'gbrain repair contextual-mode --no-embed --apply' });
     expect(planned['connector-checkpoints']).toMatchObject({ paid: false, embeds: 'none' });

@@ -25,6 +25,8 @@
  */
 
 import type { BrainEngine } from '../engine.ts';
+import { lacksRawSql } from '../engine-capabilities.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 import type { SearchOpts, SearchResult } from '../types.ts';
 import { normalizeAlias } from './alias-normalize.ts';
 import { ALIAS_ORIGIN_RANK, titleName, type AliasOrigin } from '../mentions/aliases.ts';
@@ -76,7 +78,18 @@ export async function searchAliasRequired(engine: BrainEngine, alias: string, te
   return engine.searchKeyword(phrase, { ...opts, orFallback: false, offset: 0, rankQuery: aliasRankQuery(phrase, terms) });
 }
 
-interface Scope { sourceId?: string; sourceIds?: string[]; excludePrivate: boolean }
+interface Scope { sourceId?: string; sourceIds?: string[]; excludePrivate: boolean; beforeDate?: string; beforeDateInclusive?: boolean }
+
+/** Filter candidate page refs to those dated on or before `scope.beforeDate` (fail-closed if unreadable). */
+async function filterRefsByCutoff(
+  engine: BrainEngine,
+  refs: ReadonlyArray<{ slug: string; source_id: string }>,
+  scope: Scope,
+): Promise<Set<string> | null> {
+  if (!scope.beforeDate || refs.length === 0) return null;
+  const dates = await engine.getEffectiveDates([...refs], scope);
+  return new Set([...dates.keys()].map(k => k.replace('::', '\0')));
+}
 
 export interface ResolvedEntity { pages: Array<{ slug: string; source_id: string }>; tokens: [number, number] }
 
@@ -99,30 +112,40 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
   }
   const norms = [...new Set(grams.map(g => g.norm))];
   const sources = scope.sourceIds?.length ? scope.sourceIds : [scope.sourceId ?? 'default'];
-  const { privatePagesFilterFragment } = await import('./private-visibility.ts');
   // The alias, title and case-sensitive reads depend on nothing but the n-grams (the title read also on the
   // linkable types, which the request's config snapshot answers), so they run at once: on a pooled Postgres
   // one round trip of wall time instead of three in series (#6721). A policy or pack failure still throws.
   const titleRead = (async () => {
     const policy = await readMentionPolicy(engine);
     const types = [...new Set((await Promise.all(sources.map(async s => linkableTypesFor(await loadSourcePack(engine, s), policy)))).flat())];
-    return engine.executeRaw<{ slug: string; source_id: string; t: string }>(
-      `SELECT slug, source_id, lower(title) AS t FROM pages
-        WHERE lower(title) = ANY($1::text[]) AND source_id = ANY($2::text[]) AND type = ANY($3::text[]) AND deleted_at IS NULL
-        ${scope.excludePrivate ? `AND ${privatePagesFilterFragment('pages')}` : ''}`, [norms, sources, types]).catch(() => []);
+    return engine.findPagesByTitles(norms, sources, types, { excludePrivate: scope.excludePrivate }).catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return []; });
   })();
+  // The title read's rejection must never go unhandled: when another leg of the
+  // Promise.all below throws before the array is built (a caller without a
+  // member engine method), titleRead would be the only rejected promise nobody
+  // awaits. The no-op catch only marks it handled; Promise.all still propagates
+  // its real failures (a policy or pack failure still throws).
+  // silent-read-ok: an unhandled-rejection guard only; the Promise.all below awaits this read and propagates every real failure.
+  titleRead.catch(() => {});
   const [aliasHits, titleRows, caseRows] = await Promise.all([
-    engine.resolveAliases(norms, scope).catch(() => new Map<string, Array<{ slug: string; source_id: string }>>()),
+    engine.resolveAliases(norms, scope).catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return new Map<string, Array<{ slug: string; source_id: string }>>(); }),
     titleRead,
-    engine.executeRaw<{ slug: string; alias_norm: string; alias_text: string | null }>(
-      `SELECT slug, alias_norm, alias_text FROM page_aliases WHERE alias_norm = ANY($1::text[]) AND case_sensitive AND source_id = ANY($2::text[])`,
-      [norms, sources]).catch(() => []),
+    !scope.beforeDate && lacksRawSql(engine)
+      ? Promise.resolve([])
+      : engine.resolveCaseSensitiveAliases(norms, sources).catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return []; }),
   ]);
+  const allRefs = scope.beforeDate
+    ? [...titleRows.map(r => ({ slug: r.slug, source_id: r.source_id })), ...[...aliasHits.values()].flat()]
+    : [];
+  const allowedByCutoff = scope.beforeDate
+    ? await filterRefsByCutoff(engine, allRefs, scope).catch((err) => { rethrowCapabilityRefusal(err); return new Set<string>(); })
+    : null;
+  const withinCutoff = (r: { slug: string; source_id: string }) => !allowedByCutoff || allowedByCutoff.has(`${r.source_id}\0${r.slug}`);
   const covered = new Set<number>();
   for (const g of grams) {
     if ([...Array(g.to - g.from + 1).keys()].some(k => covered.has(g.from + k))) continue;
-    const titled = titleRows.filter(r => r.t === g.norm).map(r => ({ slug: r.slug, source_id: r.source_id }));
-    const aliased = (aliasHits.get(g.norm) ?? []).filter(h => !caseRows.some(c => c.slug === h.slug && c.alias_norm === g.norm && c.alias_text !== g.text));
+    const titled = titleRows.filter(r => r.t === g.norm && withinCutoff(r)).map(r => ({ slug: r.slug, source_id: r.source_id }));
+    const aliased = (aliasHits.get(g.norm) ?? []).filter(h => withinCutoff(h) && !caseRows.some(c => c.slug === h.slug && c.alias_norm === g.norm && c.alias_text !== g.text));
     const hits = titled.length ? titled : aliased;
     if (!hits.length) continue;
     const gramTokens = tokens.slice(g.from, g.to + 1).map(t => t.text);
@@ -131,7 +154,7 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
     const [first] = hits;
     let pages: ResolvedEntity['pages'] | null = hits.length === 1 ? hits : null;
     if (!pages) {
-      const sib = await readIdentitySiblings(engine, first!.source_id, { slug: first!.slug, title: await titleOf(engine, first!) }, { excludePrivate: scope.excludePrivate });
+      const sib = await readIdentitySiblings(engine, first!.source_id, { slug: first!.slug, title: await titleOf(engine, first!) }, { excludePrivate: scope.excludePrivate, ...(scope.beforeDate ? { beforeDate: scope.beforeDate, beforeDateInclusive: scope.beforeDateInclusive } : {}) });
       const group = new Set([first!.slug, ...sib.pages.map(p => p.slug)]);
       if (hits.every(h => h.source_id === first!.source_id && group.has(h.slug))) pages = hits;
     }
@@ -143,8 +166,7 @@ export async function resolveQueryEntities(engine: BrainEngine, query: string, s
 }
 
 async function titleOf(engine: BrainEngine, ref: { slug: string; source_id: string }): Promise<string | null> {
-  const [row] = await engine.executeRaw<{ title: string | null }>('SELECT title FROM pages WHERE source_id = $1 AND slug = $2', [ref.source_id, ref.slug]).catch(() => []);
-  return row?.title ?? null;
+  return engine.readPageTitle(ref.source_id, ref.slug).catch(() => null);
 }
 
 /** The names to fan out over: every alias of `pages` and their identity siblings, ordered by origin then length. */
@@ -153,13 +175,18 @@ async function namesOf(engine: BrainEngine, pages: Array<{ slug: string; source_
   for (const p of pages) {
     const title = await titleOf(engine, p);
     all.set(`${p.source_id}\0${p.slug}`, { ...p, title });
-    const sib = await readIdentitySiblings(engine, p.source_id, { slug: p.slug, title }, { excludePrivate: scope.excludePrivate });
+    const sib = await readIdentitySiblings(engine, p.source_id, { slug: p.slug, title }, { excludePrivate: scope.excludePrivate, ...(scope.beforeDate ? { beforeDate: scope.beforeDate, beforeDateInclusive: scope.beforeDateInclusive } : {}) });
     for (const s of sib.pages) all.set(`${p.source_id}\0${s.slug}`, { slug: s.slug, source_id: p.source_id, title: s.title });
   }
-  const refs = [...all.values()];
-  const rows = await engine.executeRaw<{ slug: string; source_id: string; alias_norm: string; alias_text: string | null; origin: string | null }>(
-    `SELECT slug, source_id, alias_norm, alias_text, origin FROM page_aliases
-      WHERE source_id = ANY($1::text[]) AND slug = ANY($2::text[])`, [[...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)]).catch(() => []);
+  let refs = [...all.values()];
+  if (scope.beforeDate && refs.length > 0) {
+    const allowed = await filterRefsByCutoff(engine, refs, scope).catch((err) => { rethrowCapabilityRefusal(err); return new Set<string>(); });
+    if (allowed) refs = refs.filter(r => allowed.has(`${r.source_id}\0${r.slug}`));
+  }
+  if (refs.length === 0) return [];
+  const rows = !scope.beforeDate && lacksRawSql(engine)
+    ? []
+    : await engine.readPageAliasRows([...new Set(refs.map(r => r.source_id))], refs.map(r => r.slug)).catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return []; });
   const names = new Map<string, { alias: string; page: string; origin: string; rank: number }>();
   const add = (alias: string, page: string, origin: string) => {
     const norm = normalizeAlias(alias);
@@ -198,20 +225,25 @@ export async function aliasFanoutMax(engine: BrainEngine): Promise<number> {
 /**
  * Splice rows found under the entity's other names into `results`. `fallback`
  * supplies (name, alias) pairs the top rows declare, used when no entity
- * resolves. Fail-soft: any error returns `results` unchanged.
+ * resolves. `resolving` is `resolveQueryEntity` for the same query and scope,
+ * when the caller started it before the search. Fail-soft: any error returns
+ * `results` unchanged.
  */
 export async function withAliasFanOut(engine: BrainEngine, results: SearchResult[], queryText: string, scope: Scope, searchOpts: SearchOpts,
-  fallback: () => Array<{ name: string; alias: string; slug: string }>): Promise<{ results: SearchResult[]; fanout?: FanoutMeta; entity?: ResolvedEntity }> {
+  fallback: () => Array<{ name: string; alias: string; slug: string }>, resolving?: Promise<ResolvedEntity | null>): Promise<{ results: SearchResult[]; fanout?: FanoutMeta; entity?: ResolvedEntity }> {
   try {
     const max = await aliasFanoutMax(engine);
-    if (max === 0) return { results, ...(await resolveEntityQuiet(engine, queryText, scope)) };
+    if (max === 0) {
+      const entity = await (resolving ?? resolveQueryEntity(engine, queryText, scope)).catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return null; });
+      return { results, ...(entity ? { entity } : {}) };
+    }
     const words = (text: string) => normalizeAlias(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     const queryWords = words(queryText);
     const inQuery = (name: string) => {
       const w = words(name);
       return w.length > 0 && queryWords.some((_, i) => w.every((t, k) => queryWords[i + k] === t));
     };
-    const resolved = await resolveQueryEntity(engine, queryText, scope);
+    const resolved = await (resolving ?? resolveQueryEntity(engine, queryText, scope));
     let names: Array<{ alias: string; page: string }>;
     let usedTokens: [number, number] | null = null;
     if (resolved) {
@@ -230,7 +262,7 @@ export async function withAliasFanOut(engine: BrainEngine, results: SearchResult
     const searched = names.slice(0, max);
     const skipped = names.slice(max).map(n => n.alias);
     const found = await Promise.all(searched.map(n => searchAliasRequired(engine, n.alias, terms, { ...searchOpts, limit: FANOUT_ROWS_PER_ALIAS })
-      .catch(() => [] as SearchResult[])));
+      .catch((err) => { if (scope.beforeDate) rethrowCapabilityRefusal(err); return [] as SearchResult[]; })));
     const seen = new Set(results.map(r => `${r.source_id ?? ''}\0${r.slug}`));
     const fresh: SearchResult[] = [];
     searched.forEach((n, i) => {
@@ -249,12 +281,8 @@ export async function withAliasFanOut(engine: BrainEngine, results: SearchResult
     };
     if (!fresh.length) return { results, fanout, ...(entity ? { entity } : {}) };
     return { results: [...results.slice(0, 2), ...fresh, ...results.slice(2)], fanout, ...(entity ? { entity } : {}) };
-  } catch {
+  } catch (err) {
+    if (scope.beforeDate) rethrowCapabilityRefusal(err);
     return { results };
   }
-}
-
-async function resolveEntityQuiet(engine: BrainEngine, query: string, scope: Scope): Promise<{ entity?: ResolvedEntity }> {
-  const entity = await resolveQueryEntity(engine, query, scope).catch(() => null);
-  return entity ? { entity } : {};
 }

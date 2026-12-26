@@ -28,7 +28,9 @@ import { persistenceConsumerStatus } from '../core/persistence/service.ts';
 import { readCheckpointBlockerMap, readTerminalFailureSummary, type TerminalSourceSummary, type TerminalSummary } from '../core/persistence/terminal-failures.ts';
 import { consumerRestartRequired, selfExitSuppressed, serveTransport, type ServeTransport } from './serve-health.ts';
 import { VERSION } from '../version.ts';
+import { serveBuild } from '../core/runtime-build.ts';
 import type { ServeHttpContext } from './serve-http.ts';
+import { redactedErrorMessage } from '../core/audit/redact-connection-info.ts';
 
 export interface MetricsCounters {
   requests: number;
@@ -117,7 +119,7 @@ export function cachedTerminalSummary(engine: BrainEngine, now: number = Date.no
   if (hit && now - hit.at < TERMINAL_METRICS_TTL_MS) return hit.summary;
   const summary = readCheckpointBlockerMap(engine)
     .then(checkpointBlockers => readTerminalFailureSummary(engine, { checkpointBlockers }))
-    .catch((error): TerminalSummary => ({ status: 'unknown', window_days: 0, reason: error instanceof Error ? error.message : String(error) }));
+    .catch((error): TerminalSummary => ({ status: 'unknown', window_days: 0, reason: redactedErrorMessage(error) }));
   terminalSummaries.set(engine, { at: now, summary });
   return summary;
 }
@@ -308,7 +310,7 @@ export async function probeLiveness(
  * `transport` serve read at startup (serve-health.ts). The endpoint is
  * unauthenticated, so it only reports: it never retires a connection.
  */
-type DeepHealthCode = 'persistence_restart_required' | 'pool_inflight_over_budget' | 'deep_health_probe_failed';
+type DeepHealthCode = 'persistence_restart_required' | 'pool_inflight_over_budget' | 'deep_health_probe_failed' | 'direct_database_mismatch';
 export type DeepHealthResult =
   | { ok: true; status: 200; body: { status: 'ok'; deep: true; version: string; engine: string; probe_ms: number; pool: PoolHealthSnapshot | null; transport: ServeTransport | null } }
   | { ok: false; status: 503; body: { error: 'service_unavailable'; code: DeepHealthCode; reason?: 'pending' | 'timeout' | 'error'; error_description: string; fix: string; docs: string; self_exit_suppressed?: true; deep: true; pool: PoolHealthSnapshot | null; transport: ServeTransport | null } };
@@ -340,7 +342,26 @@ export async function probeDeepHealth(
   }
   if (pendingDeepProbes.has(engine)) return unavailable('deep_health_probe_failed', 'Deep health probe still pending from an earlier request (a pooled SELECT 1 has not answered)', 'pending');
   const started = Date.now();
-  const probe = engine.executeRaw('SELECT 1');
+  const cm = (engine as unknown as {
+    connectionManager?: {
+      isDualPoolActive?: () => boolean;
+      verifyDirectRoute?: (opts?: { timeoutMs?: number; mutateKillSwitch?: boolean }) => Promise<void>;
+    } | null;
+  }).connectionManager;
+  const probe = (async () => {
+    await engine.executeRaw('SELECT 1');
+    // #13130: verify an active Postgres direct route inside the shared probe & timeout without mutating _killSwitch.
+    if (cm?.isDualPoolActive?.() && cm.verifyDirectRoute) {
+      const remaining = Math.max(1, timeoutMs - (Date.now() - started));
+      try {
+        await cm.verifyDirectRoute({ timeoutMs: remaining, mutateKillSwitch: false });
+      } catch (e: unknown) {
+        if (e && typeof e === 'object' && (e as { code?: unknown }).code === 'direct_database_mismatch') {
+          throw e;
+        }
+      }
+    }
+  })();
   pendingDeepProbes.set(engine, probe);
   probe.then(() => pendingDeepProbes.delete(engine), () => pendingDeepProbes.delete(engine));
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -350,6 +371,13 @@ export async function probeDeepHealth(
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('health_timeout')), timeoutMs); }),
     ]);
   } catch (e: unknown) {
+    if (e && typeof e === 'object' && (e as { code?: unknown }).code === 'direct_database_mismatch') {
+      // Unauthenticated /health never echoes internal DB hostnames, ports, or database names.
+      return unavailable(
+        'direct_database_mismatch',
+        'GBRAIN_DIRECT_DATABASE_URL connects to a different Postgres database than database_url.',
+      );
+    }
     const msg = e instanceof Error ? e.message : 'unknown';
     return msg === 'health_timeout'
       ? unavailable('deep_health_probe_failed', `Deep health probe timed out: a pooled SELECT 1 did not answer within ${timeoutMs} ms`, 'timeout')
@@ -368,7 +396,11 @@ export async function probeDeepHealth(
   return { ok: true, status: 200, body: { status: 'ok', deep: true, version, engine: engineName, probe_ms: Date.now() - started, pool: pool(), transport } };
 }
 
-/** GET /health: liveness only (full stats are the admin-only /admin/api/full-stats); `?deep=1` probes through the ordinary pool. */
+/**
+ * GET /health: liveness only (full stats are the admin-only /admin/api/full-stats); `?deep=1` probes through the ordinary pool.
+ * #7245: a 200 carries `build` (this serve's version and the version its install holds on disk now, never a path), so a
+ * serve that kept running an old build after an upgrade on disk says `restart_pending: true` while it stays healthy.
+ */
 export function mountHealth(app: Express, ctx: ServeHttpContext): void {
   const { engine, config } = ctx;
   // ---------------------------------------------------------------------------
@@ -380,7 +412,7 @@ export function mountHealth(app: Express, ctx: ServeHttpContext): void {
     const result = deep === '1' || deep === 'true'
       ? await probeDeepHealth(engine, config.engine || 'pglite', VERSION)
       : await probeLiveness(engine, config.engine || 'pglite', VERSION);
-    res.status(result.status).json(result.body);
+    res.status(result.status).json(result.ok ? { ...result.body, build: serveBuild() } : result.body);
   });
 }
 
@@ -392,7 +424,7 @@ export function mountMetrics(app: Express, ctx: ServeHttpContext): void {
   // is not a public surface (the original PR served it unauthenticated).
   app.get('/metrics', requireAdmin, async (_req: Request, res: Response) => {
     const summary = await cachedTerminalSummary(ctx.engine);
-    const capacity = await cachedCapacitySnapshot(ctx.engine);
+    const capacity = await cachedCapacitySnapshot(ctx.engine, Date.now(), { sharedCache: null });
     res.set('Content-Type', 'text/plain; version=0.0.4');
     res.send(renderPrometheusMetrics(metricsCounters) + renderTerminalFailureMetrics(summary) + renderCapacityMetrics(capacity));
   });

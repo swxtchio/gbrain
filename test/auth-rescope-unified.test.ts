@@ -144,6 +144,46 @@ describe('tokens', () => {
 });
 
 describe('9. OAuth clients', () => {
+  test('inactive sources are annotated on inspection and on a rejected rescope, without changing the grant', async () => {
+    await withBrain(async engine => {
+      await engine.executeRaw(`INSERT INTO sources(id,name,archived) VALUES ('src-a','src-a',true), ('src-b','src-b',true), ('src-unused','src-unused',true)`);
+      await engine.executeRaw(`INSERT INTO oauth_clients(client_id,client_name,scope,source_id,federated_read,grant_revision)
+        VALUES ('example-client','example-client','read write','src-a','{default,src-b,src-c}',7)`);
+    });
+    const before = await clientRow('example-client');
+    const args = ['auth', 'rescope', '--client', 'example-client'];
+    const inactive = { write: [{ id: 'src-a', status: 'archived' }], read: [{ id: 'src-b', status: 'archived' }, { id: 'src-c', status: 'missing' }] };
+    const inspect = await cli(...args, '--json');
+    expect(inspect.exitCode).toBe(0);
+    const report = JSON.parse(inspect.stdout);
+    expect(report).toMatchObject({ revision: 7, changed: false, written: false, inactive_sources: inactive });
+    expect(report.before).toEqual(report.after);
+    expect(report.before).not.toHaveProperty('inactive_sources');
+    const human = await cli(...args);
+    expect(human.exitCode).toBe(0);
+    expect(human.stdout).toMatch(/Inactive sources:.*write src-a \(archived\).*read src-b \(archived\).*read src-c \(missing\).*--source <write-id> and --federated-read <read-id,\.\.\.>/);
+    expect(human.stdout).toContain('No change made.');
+    const rejected = await cli(...args, '--scopes', 'read', '--json');
+    expect(rejected.exitCode).toBe(1);
+    expect(JSON.parse(rejected.stdout).error).toEqual({
+      code: 'invalid_grant', reasons: ['source_inactive', 'read_source_inactive'],
+      message: 'Invalid client grant: source_inactive, read_source_inactive', inactive_sources: inactive,
+    });
+    const preview = await cli(...args, '--source', 'src-d', '--dry-run');
+    expect(preview.exitCode).toBe(1);
+    for (const { stderr } of [preview, rejected]) {
+      expect(stderr).toContain('read src-b (archived)');
+      expect(stderr).toContain('read src-c (missing)');
+      expect(stderr).toContain('--source');
+      expect(stderr).toContain('--federated-read');
+      expect(stderr).not.toMatch(/src-unused|prune/);
+    }
+    expect(preview.stderr).toContain('write src-d (missing)');
+    expect(preview.stderr).not.toContain('src-a');
+    expect(rejected.stderr).toContain('write src-a (archived)');
+    expect(await clientRow('example-client')).toEqual(before);
+  }, 180_000);
+
   test('rescope --client and rescope-client write identical rows; --sources none refuses', async () => {
     const [a, b] = await withBrain(async engine => {
       const provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
@@ -190,6 +230,46 @@ describe('9. OAuth clients', () => {
     expect(token.exitCode).toBe(1);
     expect(token.stderr).toContain('--reset-default operations');
     expect((await tokenRow('tok-all')).allowed_operations).toBeNull();
+  }, 180_000);
+
+  test('rescope --client with no grant flag prints the operation snapshot and the slug prefixes', async () => {
+    const client = await withBrain(async engine => {
+      const provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+      return provider.registerClientManual('client-ops-example', ['client_credentials'], 'read write');
+    });
+    expect((await cli('auth', 'rescope', '--client', client.clientId, '--operations', 'get_page,put_page')).exitCode).toBe(0);
+    const human = await cli('auth', 'rescope', '--client', client.clientId);
+    expect(human.stdout).toMatch(/Operations: get_page, put_page\n/);
+    expect(human.stdout).toContain('Slug prefixes: <none>');
+  }, 180_000);
+
+  test('#6993 rescope --client with no grant flag prints the stored grants and writes nothing; an unknown id is client_not_found', async () => {
+    const client = await withBrain(async engine => {
+      const provider = new GBrainOAuthProvider({ sql: sqlQueryForEngine(engine), transaction: fn => engine.transaction(tx => fn(sqlQueryForEngine(tx))) });
+      return provider.registerClientManual('client-print-example', ['client_credentials'], 'read write');
+    });
+    const before = await clientRow(client.clientId);
+    const human = await cli('auth', 'rescope', '--client', client.clientId);
+    expect(human.exitCode).toBe(0);
+    expect(human.stdout).toContain(`OAuth client grants: client-print-example (${client.clientId})`);
+    expect(human.stdout).toContain('No change made.');
+    const alias = await cli('auth', 'rescope-client', client.clientId, '--json');
+    expect(alias.exitCode).toBe(0);
+    const body = JSON.parse(alias.stdout) as { written: boolean; changed: boolean; revision: number; principal_grant: unknown };
+    expect(body).toMatchObject({ written: false, changed: false, revision: before.grant_revision });
+    expect(body.principal_grant).toBeDefined();
+    expect(await clientRow(client.clientId)).toEqual(before);
+
+    const missing = await cli('auth', 'rescope', '--client', 'client-missing-example', '--json');
+    expect(missing.exitCode).toBe(1);
+    const error = JSON.parse(missing.stdout) as { error: { code: string; fix: { argv: string[] } } };
+    expect(error.error.code).toBe('client_not_found');
+    expect(error.error.fix.argv.slice(0, 4)).toEqual(['gbrain', 'auth', 'clients', '--json']);
+    expect(missing.stderr).toContain('Fix: Run gbrain auth clients --json');
+
+    const repairOnly = await cli('auth', 'rescope', '--client', client.clientId, '--repair');
+    expect(repairOnly.exitCode).toBe(1);
+    expect(repairOnly.stderr).toContain('with --repair');
   }, 180_000);
 
   test('a bare name that matches both a token and a client refuses as ambiguous', async () => {

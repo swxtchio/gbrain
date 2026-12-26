@@ -32,18 +32,21 @@ describe('budget table', () => {
     expect(preparationBudgetMs({ operation: 'submit_job', intent: { kind: 'managed_maintenance_adopt_fact_fence' } }, policy, 30_000)).toBe(2222);
     expect(preparationBudgetMs({ operation: 'put_page', intent: { kind: 'canonical_reconcile' } }, policy, 30_000)).toBe(2222);
     expect(preparationBudgetMs({ operation: 'takes_add', intent: null }, policy, 30_000)).toBe(2222);
+    // A staged upload is a large body that needs the maintenance budget, not the 30 s foreground cut.
+    expect(preparationKind({ operation: 'put_page', intent: { body_ref: { kind: 'staging' } } })).toBe('maintenance');
+    expect(preparationBudgetMs({ operation: 'put_page', intent: { body_ref: { kind: 'staging' } } }, policy, 30_000)).toBe(2222);
   });
 });
 
 describe('config key family', () => {
-  test('defaults: 120 s budgets, 600 s ceiling, 2 attempts', () => {
-    expect(resolvePreparationPolicy(new Map())).toEqual({ syncMs: 120_000, maintenanceMs: 120_000, ceilingMs: 600_000, maxAttempts: 2 });
+  test('defaults: 120 s budgets, 600 s ceiling, 2 attempts, 5 transient retries', () => {
+    expect(resolvePreparationPolicy(new Map())).toEqual({ syncMs: 120_000, maintenanceMs: 120_000, ceilingMs: 600_000, maxAttempts: 2, transientRetries: 5 });
   });
   test('configured values are read; invalid ones keep their default; the ceiling floors at the larger budget plus 30 s', () => {
     const policy = resolvePreparationPolicy(new Map([
       [PREPARATION_BUDGET_KEYS.syncMs, '300000'], [PREPARATION_BUDGET_KEYS.maintenanceMs, 'abc'],
       [PREPARATION_BUDGET_KEYS.ceilingMs, '60000'], [PREPARATION_BUDGET_KEYS.maxAttempts, '3']]));
-    expect(policy).toEqual({ syncMs: 300_000, maintenanceMs: 120_000, ceilingMs: 330_000, maxAttempts: 3 });
+    expect(policy).toEqual({ syncMs: 300_000, maintenanceMs: 120_000, ceilingMs: 330_000, maxAttempts: 3, transientRetries: 5 });
     expect(resolvePreparationPolicy(new Map([[PREPARATION_BUDGET_KEYS.maxAttempts, '11']])).maxAttempts).toBe(2);
   });
   test('config set refuses out-of-range values with the range and example, and ignores other keys', () => {

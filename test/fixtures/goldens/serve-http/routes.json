@@ -10,7 +10,8 @@
     },
     {
       "handlers": [
-        "cookieParser()"
+        "cookieParser()",
+        "adminSessions.readOwnCookie"
       ],
       "method": "use",
       "path": null,
@@ -201,6 +202,15 @@
       ],
       "method": "get",
       "path": "/metrics",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/sign-out",
       "when": []
     },
     {
@@ -457,6 +467,522 @@
     {
       "handlers": [
         "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/members",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/members",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/member-links",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/member-links",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/attest",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/access/handover/:id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/access/handover",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/memory-proposals",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/memory-proposals/:request_id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/memory-proposals/:request_id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/policy",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/accept",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/enforce",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/approve",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/summary",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions/:id/timeseries",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/sessions/:id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/cache-health",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/runs",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "requireLoopback",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/usage/status",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/v1/capabilities",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/v1/connections",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/show",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "answer(<inline>, null)"
+      ],
+      "method": "get",
+      "path": "/admin/api/v1/key-files",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/encryption/new-recovery-key",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/encryption/confirm",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/encryption/encrypt",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>, MAX_UPLOAD_BYTES)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/key-files",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/key-files/:id/show",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "answer(<inline>)"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/key-files/:id/remove",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/secret",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/use",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/details",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/client",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/oauth/start",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/oauth/complete",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/test",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "connectionsLimit",
+        "guardMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/connections/:id/revoke",
+      "when": []
+    },
+    {
+      "handlers": [
+        "oauthCallbackLimit",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/oauth/callback/:provider",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/tasks",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/v1/continuity/tasks/:task_id",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/tasks/:task_id/lease",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/task_correct",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/v1/continuity/worker_context",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/action_propose",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/action_approve",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/action_claim_execute",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/action_confirm",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "continuityLimit",
+        "guardContinuityMutation",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/v1/continuity/task_complete",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
         "express.json()",
         "<inline>"
       ],
@@ -471,6 +997,106 @@
       ],
       "method": "get",
       "path": "/admin/events",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/grants",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/grants",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/grants/:grantId",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/grants/:grantId/revoke",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "delete",
+      "path": "/admin/grants/:grantId",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/handoff",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/handoff",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/handoff/:handoffId",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/handoff/:handoffId/revoke",
+      "when": []
+    },
+    {
+      "handlers": [
+        "adminLimits.failures",
+        "requireRelayAdmin",
+        "<inline>"
+      ],
+      "method": "delete",
+      "path": "/admin/handoff/:handoffId",
       "when": []
     },
     {
@@ -523,8 +1149,12 @@
     },
     {
       "handlers": [
+        "ipLimit",
         "watchdog.requestWatchdog",
-        "watchdog.trackAuthorization(withBearerScopeHint(requireBearerAuth({ verifier : resourceVerifier , resourceMetadataUrl }), [ 'read' , 'write' ]))",
+        "watchdog.trackAuthorization(scopedPreAuth)",
+        "watchdog.trackAuthorization(bearerOrScoped)",
+        "mcpForegroundMiddleware",
+        "tokenLimit",
         "watchdog.trackTransport(<inline>)"
       ],
       "method": "post",

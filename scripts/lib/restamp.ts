@@ -1,7 +1,7 @@
 /**
  * Pure helpers for `bun run release:restamp` (scripts/release-restamp.ts):
  * version arithmetic, CHANGELOG entry capture and re-insertion, version-stamp
- * rewriters for the CLAUDE.md "Version locations" table, schema-migration
+ * rewriters for the docs/RELEASING.md "Version locations" table, schema-migration
  * renumbering with a payload identity check, the leftover-reference scan, and
  * version-only merge-conflict hunk resolution. No git, no filesystem, no
  * database: the CLI owns every side effect.
@@ -28,7 +28,7 @@ export function nextPatchVersion(masterVersion: string): string {
   if (!m) {
     fail(`master's VERSION "${masterVersion.trim()}" is not MAJOR.MINOR.PATCH.MICRO`,
       'restamp derives the branch version from master\'s VERSION file.',
-      'fix VERSION on master first (CLAUDE.md "Version locations"), then rerun: bun run release:restamp');
+      'fix VERSION on master first (docs/RELEASING.md "Version locations"), then rerun: bun run release:restamp');
   }
   return `${m[1]}.${m[2]}.${Number(m[3]) + 1}.0`;
 }
@@ -137,7 +137,7 @@ function jsonVersionStamp(file: string): Stamp {
 const RUNBOOK_STAMP = /<!-- gbrain-runbook-stamp: ([^ ]+) -->/;
 
 /**
- * Hand-maintained rows of the CLAUDE.md "Version locations" Required table
+ * Hand-maintained rows of the docs/RELEASING.md "Version locations" Required table
  * (CHANGELOG.md, TODOS.md and the generated template repo are handled by the
  * CLI). test/scripts/release-restamp.test.ts fails when the table names a file
  * restamp does not cover.
@@ -162,13 +162,27 @@ export const STAMPS: Stamp[] = [
   },
 ];
 
-/** Files restamp keeps in step beyond STAMPS (named so the coverage test can match the CLAUDE.md table). */
+/** Files restamp keeps in step beyond STAMPS (named so the coverage test can match the docs/RELEASING.md table). */
 export const OTHER_STAMPED_FILES = ['CHANGELOG.md', 'TODOS.md', 'templates/bootstrap/template-repo/'];
+
+/** The BEHAVIOR_CHANGES registry whose since: 'TBD' rows restamp gives the new version. */
+export const BEHAVIOR_NOTICE_FILE = 'src/core/behavior-change-notice.ts';
+
+/** Rewrite every `since: 'TBD'` row to `since: '<version>'`. */
+export function stampTbdSince(text: string, version: string): string {
+  return text.replace(/since:(\s*)'TBD'/g, (_match, space: string) => `since:${space}'${version}'`);
+}
 
 /** Rewrite `vOLD` to `vNEW` in branch-added TODOS.md lines (1-based line numbers). */
 export function restampTodoLines(text: string, addedLines: Set<number>, oldVersion: string, newVersion: string): string {
   if (oldVersion === newVersion) return text;
   return text.split('\n').map((l, i) => (addedLines.has(i + 1) ? l.split(`v${oldVersion}`).join(`v${newVersion}`) : l)).join('\n');
+}
+
+/** Rewrite `since: 'OLD'` to `since: 'NEW'` on branch-added lines (1-based): a stamped branch's own BEHAVIOR_CHANGES rows follow a restamp. */
+export function restampSinceLines(text: string, addedLines: Set<number>, oldVersion: string, newVersion: string): string {
+  if (oldVersion === newVersion) return text;
+  return text.split('\n').map((l, i) => (addedLines.has(i + 1) ? l.split(`since: '${oldVersion}'`).join(`since: '${newVersion}'`) : l)).join('\n');
 }
 
 // ---------------------------------------------------------------- migrations
@@ -237,6 +251,7 @@ export interface LeftoverRef extends AddedLine { oldVersion: number }
 
 /** Generated or regenerated paths: never scanned for leftover references. */
 export const GENERATED_PATHS = [
+  'src/core/pglite-fresh-schema.generated.ts',
   `${MIGRATIONS_DIR}/registry.generated.ts`,
   `${MIGRATIONS_DIR}/latest.generated.ts`,
   'test/fixtures/goldens/migrations/records.json',
@@ -245,6 +260,7 @@ export const GENERATED_PATHS = [
   'bun.lock',
   'plugin/',
   'plugin-variants/',
+  'plugins/gbrain-context-engine/',
   'templates/bootstrap/template-repo/',
 ];
 

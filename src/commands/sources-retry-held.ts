@@ -23,14 +23,15 @@
  */
 import type { BrainEngine } from '../core/engine.ts';
 import type { Action } from '../core/agent-output.ts';
-import { OperationError } from '../core/ops/contract.ts';
+import { OperationError, opError } from '../core/ops/contract.ts';
 import { managedBrain, readAllSourceHolds, readHoldRetryKeys, requestHoldRetry, writeHeldRetryPointer } from '../core/connectors/item-holds-store.ts';
 import { isConnectorSourceKind } from '../core/persistence/connector-identity.ts';
-import { outOfAttemptsHold, fenceAutoRepairFor, holdRepairSteps, readGitHoldRetryPaths, readGitSourceHolds, requestGitHoldRetry, type GitHoldRecord } from '../core/persistence/sync-holds.ts';
+import { GIT_HOLD_OP, gitHoldFingerprint, outOfAttemptsHold, fenceAutoRepairFor, holdRepairSteps, readGitHoldRetryPaths, readGitSourceHolds, requestGitHoldRetry, type GitHoldRecord } from '../core/persistence/sync-holds.ts';
+import { reconcileEmptyHoldSummary } from '../core/persistence/sync-hold-reconcile.ts';
 import { readManagedSyncBacklog } from '../core/persistence/sync-drain.ts';
 import type { FenceAutoRepair } from '../core/fence-repair/hold-fix.ts';
 import { companyBrainProfile } from '../core/company-brain/policy.ts';
-import { findUnindexedFiles, refreshUnindexedFiles, UNINDEXED_SCAN_BUDGET_MS, type UnindexedScan } from '../core/persistence/unindexed-files.ts';
+import { findUnindexedFiles, plainUnindexedSource, refreshUnindexedFiles, unindexedScanBudgetMs, type UnindexedScan } from '../core/persistence/unindexed-files.ts';
 
 export interface RetryHeldReceipt {
   source_id: string;
@@ -38,15 +39,17 @@ export interface RetryHeldReceipt {
   kind: 'connector' | 'git';
   dry_run: boolean;
   scheduled: number;
-  items: Array<{ key: string; code: string; reason?: string; action: 'would_retry' | 'retry_scheduled'; next_action: string }>;
+  items: Array<{ key: string; code: string; reason?: string; fingerprint?: string; action: 'would_retry' | 'retry_scheduled'; next_action: string }>;
+  /** #7364 (git): the hold rows this receipt read (`op_checkpoints` op `sync-hold` of the source's current incarnation), so a refusal that names a hold this listing missed shows which row each one read. */
+  hold_rows?: { op: string; source_id: string; incarnation: string; read: number };
   next_action: string;
   /** Git sources with held files: the one next step (the sync that re-screens them, or the scheduling command after a dry run). */
   fix?: Action;
   /** `--unindexed`: what the detector pass covered and found (counts only). */
-  unindexed?: { complete: boolean; target: string | null; scanned: number; unindexed: number; slug_taken: number; already_scheduled: number; by_code: Record<string, number>; metafile_skipped: number };
+  unindexed?: { complete: boolean; target: string | null; scanned: number; unindexed: number; slug_taken: number; deleted_page: number; already_scheduled: number; by_code: Record<string, number>; metafile_skipped: number };
 }
 
-interface Scheduled { items: Array<{ key: string; code: string; reason?: string; already: boolean }>; sync: string[]; fenceAuto?: FenceAutoRepair }
+interface Scheduled { items: Array<{ key: string; code: string; reason?: string; fingerprint?: string; already: boolean }>; sync: string[]; fenceAuto?: FenceAutoRepair }
 
 async function scheduleConnectorItems(engine: BrainEngine, sourceId: string, incarnation: string, dryRun: boolean): Promise<Scheduled> {
   const held = (await readAllSourceHolds(engine, { sourceIds: [sourceId] }))[0]?.held ?? [];
@@ -79,12 +82,15 @@ async function scheduleGitFiles(engine: BrainEngine, sourceId: string, incarnati
   const held = (await readGitSourceHolds(engine, { sourceIds: [sourceId] }))[0]?.holds ?? [];
   // Managed sync refuses to pull; the plain command is the classic one.
   const sync = await gitFollowUpSync(engine, sourceId, held);
-  if (!held.length) return { items: [], sync };
+  if (!held.length) {
+    if (!dryRun) await reconcileEmptyHoldSummary(engine, sourceId, incarnation);
+    return { items: [], sync };
+  }
   if (!dryRun) await requestGitHoldRetry(engine, sourceId, incarnation, held.map(record => record.path));
   const already = new Set(dryRun ? await readGitHoldRetryPaths(engine, sourceId, incarnation) : []);
   const fenceAuto = await fenceAutoRepairFor(engine, held);
   return { items: held.map(record => ({ key: record.path, code: record.code, ...(record.meta.reason ? { reason: record.meta.reason } : {}),
-    already: already.has(record.path) })), sync, ...(fenceAuto ? { fenceAuto } : {}) };
+    fingerprint: gitHoldFingerprint(record.source_id, record.incarnation, record.path), already: already.has(record.path) })), sync, ...(fenceAuto ? { fenceAuto } : {}) };
 }
 
 function gitNextStep(sourceId: string, dryRun: boolean, scheduled: Scheduled): { text: string; fix: Action } {
@@ -121,9 +127,10 @@ export async function retryHeld(engine: BrainEngine, sourceId: string, opts: { d
     : step ? step.text
       : dryRun ? `${count} held item(s) would be scheduled; run: gbrain sources retry-held ${sourceId}`
         : `${count} held item(s) scheduled; none has run yet. Run them now with: ${sync}, then verify with: gbrain sources status ${sourceId}`;
-  const items = scheduled.items.map(item => ({ key: item.key, code: item.code, ...(item.reason ? { reason: item.reason } : {}),
+  const items = scheduled.items.map(item => ({ key: item.key, code: item.code, ...(item.reason ? { reason: item.reason } : {}), ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
     action: dryRun && !item.already ? 'would_retry' as const : 'retry_scheduled' as const }));
-  return receiptOf({ source_id: sourceId, kind, dry_run: dryRun, scheduled: dryRun ? 0 : count, ...(step ? { fix: step.fix } : {}) }, items, next,
+  const holdRows = kind === 'git' ? { hold_rows: { op: GIT_HOLD_OP, source_id: sourceId, incarnation: source.incarnation, read: count } } : {};
+  return receiptOf({ source_id: sourceId, kind, dry_run: dryRun, scheduled: dryRun ? 0 : count, ...holdRows, ...(step ? { fix: step.fix } : {}) }, items, next,
     dryRun ? 'Run the same command without --dry-run to schedule it.' : `${kind === 'git' ? 'Re-screened' : 'Re-attempted'} on the next ${sync}.`);
 }
 
@@ -139,22 +146,29 @@ const UNINDEXED_VERIFY = { argv: ['gbrain', 'doctor', '--only', 'unindexed_files
  * on the next sync and stores the result (continuing an incomplete stored scan); a dry run lists them and writes nothing.
  */
 export async function retryUnindexed(engine: BrainEngine, sourceId: string, opts: { dryRun?: boolean; budgetMs?: number } = {}): Promise<RetryHeldReceipt> {
-  const [source] = await engine.executeRaw<{ config: Record<string, unknown> }>('SELECT config FROM sources WHERE id=$1 AND archived IS NOT TRUE', [sourceId]);
+  const [source] = await engine.executeRaw<{ config: Record<string, unknown>; local_path: string | null; last_commit: string | null }>('SELECT config, local_path, last_commit FROM sources WHERE id=$1 AND archived IS NOT TRUE', [sourceId]);
   if (!source) throw new OperationError('not_found', `Source "${sourceId}" was not found.`, 'List sources with: gbrain sources list');
   if (source.config?.kind != null || companyBrainProfile(source.config ?? {})) throw new OperationError('invalid_params',
     `Source ${sourceId} is a ${source.config?.kind != null ? 'connector' : 'company-brain'} source; --unindexed applies to managed Git sources only.`,
     `Run gbrain sources retry-held ${sourceId} without --unindexed to re-attempt its held items.`);
+  if (plainUnindexedSource(source)) throw opError('sync_not_applicable',
+    `Source ${sourceId} is a plain directory, so there is no committed Git tree to check for unindexed files.`,
+    `Run gbrain sync --source ${sourceId} to import its files; --unindexed only scans managed Git sources.`,
+    { reason: 'plain_directory', fix: { argv: ['gbrain', 'sync', '--source', sourceId], consent: [], actor: 'agent', requires_exclusive: false,
+      why: 'Sync imports a plain-directory source without Git.' } });
   const dryRun = opts.dryRun === true;
-  const deadlineAt = Date.now() + (opts.budgetMs ?? UNINDEXED_SCAN_BUDGET_MS);
+  const deadlineAt = Date.now() + (opts.budgetMs ?? await unindexedScanBudgetMs(engine, sourceId));
   let scan: UnindexedScan, scheduled: string[] = [];
   if (dryRun) scan = await findUnindexedFiles(engine, sourceId, { deadlineAt });
   else ({ scan, scheduled } = await refreshUnindexedFiles(engine, sourceId, { deadlineAt }));
   const sync = await gitFollowUpSync(engine, sourceId, []);
   const again = ['gbrain', 'sources', 'retry-held', sourceId, '--unindexed'];
-  const count = scan.files.length;
+  const schedulable = scan.files.filter(file => !file.slug_taken && !file.deleted_page);
+  const count = schedulable.length, blocked = scan.slug_taken + scan.deleted_page, unscheduled = Math.max(0, scan.unindexed - blocked - count);
   const partial = scan.complete ? '' : ` The scan stopped at its time budget after ${scan.scanned} file(s); run ${again.join(' ')} again to continue.`;
   const waiting = count + scan.scheduled;
-  const next = !count ? (scan.complete ? `No unindexed files for ${sourceId}.` : `No unindexed files found so far in ${sourceId}.`)
+  const blockedSummary = blocked ? ` (${blocked} cannot be imported as they are; run ${UNINDEXED_VERIFY.argv.join(' ')} for details)` : '';
+  const next = !count ? (unscheduled ? `${unscheduled} unindexed file(s) remain unscheduled for ${sourceId}; run: ${again.join(' ')}.` : blocked ? `No schedulable unindexed files for ${sourceId}${blockedSummary}.` : scan.complete ? `No unindexed files for ${sourceId}.` : `No unindexed files found so far in ${sourceId}.`)
       + (scan.scheduled ? ` ${scan.scheduled} file(s) already wait for a re-screen; run: ${sync.join(' ')}.` : '') + partial
     : dryRun ? `${count} unindexed file(s) would be scheduled for a re-screen; run: ${again.join(' ')}.${partial}`
       : `${count} unindexed file(s) scheduled for a re-screen; none has run yet. Run it now with: ${sync.join(' ')}, then verify with: ${UNINDEXED_VERIFY.argv.join(' ')}. `
@@ -164,11 +178,11 @@ export async function retryUnindexed(engine: BrainEngine, sourceId: string, opts
     : !dryRun && waiting
       ? { argv: sync, consent: [], actor: 'agent', requires_exclusive: false, verify: UNINDEXED_VERIFY,
         why: `The sync re-screens the ${waiting} scheduled file(s): each one that passes imports and each one that refuses is recorded as a hold.` }
-      : !scan.complete ? { argv: again, consent: [], actor: 'agent', requires_exclusive: false, verify: UNINDEXED_VERIFY, why: `Continues the scan of ${sourceId} where this pass stopped.` }
+      : (!scan.complete || unscheduled > 0) ? { argv: again, consent: [], actor: 'agent', requires_exclusive: false, verify: UNINDEXED_VERIFY, why: unscheduled > 0 ? `Schedules the remaining ${unscheduled} unindexed file(s) of ${sourceId}.` : `Continues the scan of ${sourceId} where this pass stopped.` }
         : undefined;
   return receiptOf({ source_id: sourceId, kind: 'git', dry_run: dryRun, scheduled: scheduled.length, ...(fix ? { fix } : {}),
-    unindexed: { complete: scan.complete, target: scan.target, scanned: scan.scanned, unindexed: scan.unindexed, slug_taken: scan.slug_taken, already_scheduled: scan.scheduled, by_code: scan.by_code, metafile_skipped: scan.metafile_skipped } },
-  scan.files.map(file => ({ key: file.path, code: file.code, reason: 'unindexed', action: dryRun ? 'would_retry' as const : 'retry_scheduled' as const })), next,
+    unindexed: { complete: scan.complete, target: scan.target, scanned: scan.scanned, unindexed: scan.unindexed, slug_taken: scan.slug_taken, deleted_page: scan.deleted_page, already_scheduled: scan.scheduled, by_code: scan.by_code, metafile_skipped: scan.metafile_skipped } },
+  schedulable.map(file => ({ key: file.path, code: file.code, reason: 'unindexed', action: dryRun ? 'would_retry' as const : 'retry_scheduled' as const })), next,
   dryRun ? 'Run the same command without --dry-run to schedule it.' : `Re-screened on the next ${sync.join(' ')}.`);
 }
 

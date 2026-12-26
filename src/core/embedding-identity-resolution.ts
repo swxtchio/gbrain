@@ -12,7 +12,7 @@ export type EmbeddingIdentityResolution =
   | { state: 'recovered'; model: string; dimensions: number; signature: string | null }
   | { state: 'unverified'; reasonCode: 'missing_model' | 'other'; reason: string };
 
-type IdentityReader = Pick<BrainEngine, 'executeRaw' | 'getConfig'>;
+type IdentityReader = Pick<BrainEngine, 'executeRaw' | 'getConfig' | 'readEmbeddingIdentity' | 'readChunkVectorColumn'>;
 export interface ResolveEmbeddingIdentityOptions {
   /** Mounts keep their publisher's DB-plane model out of the caller's gateway. */
   allowDbRecovery?: boolean;
@@ -99,7 +99,12 @@ export async function resolveEmbeddingIdentity(
 
   let stored: Awaited<ReturnType<typeof readStoredEmbeddingIdentity>>;
   try {
-    stored = await readStoredEmbeddingIdentity(engine, activeColumn.name);
+    if (activeColumn.name === 'embedding') {
+      stored = await readStoredEmbeddingIdentity(engine);
+    } else {
+      const column = await engine.readChunkVectorColumn(activeColumn.name);
+      stored = column.dims === null ? null : { model: dbModel, dimensions: column.dims };
+    }
   } catch (error) {
     return unverified(`The stored active embedding column could not be verified: ${(error as Error).message}`);
   }
@@ -121,13 +126,14 @@ export async function resolveEmbeddingIdentity(
   try {
     // Existing vectors are evidence for the brain-wide identity; a stale page stamp must not establish it.
     vectorProvenance = await engine.executeRaw<{ signature: string | null; chunkModel: string | null }>(`
+      -- chunk-visibility-ok: the recovery gate checks physical vector provenance and returns no stored content.
       SELECT DISTINCT p.embedding_signature AS signature, cc.model AS "chunkModel"
         FROM content_chunks cc
         LEFT JOIN pages p ON p.id = cc.page_id
        WHERE cc.${quoteIdentifier(activeColumn.name)} IS NOT NULL
        ORDER BY p.embedding_signature, cc.model
     `);
-  } catch (error) {
+  } catch (error) { // capability-refusal-ok: unverified explicitly disables embedding rather than guessing an identity.
     return unverified(`Stored page embedding signatures on content_chunks.${activeColumn.name} could not be read: ${(error as Error).message}`);
   }
 

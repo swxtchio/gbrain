@@ -77,10 +77,11 @@ function harness(opts: { ttl?: string | null } = {}): Harness {
       return /SHOW enable_seqscan/i.test(sql) ? [{ enable_seqscan: 'on' }] : [];
     },
     {
-      unsafe: async (sql: string) => {
+      unsafe: async (sql: string, params?: unknown[]) => {
         all.push(sql);
+        if (!sql.includes('WITH ranked_chunks AS')) return [];
         keywordStatements++;
-        const relaxed = inRelaxed;
+        const relaxed = inRelaxed && typeof params?.[0] === 'string' && params[0].includes(' OR ');
         inRelaxed = false;
         if (failure && (!relaxedOnly || relaxed)) throw failure;
         return [];
@@ -200,6 +201,15 @@ describe('keyword timeout negative cache: the engine runner', () => {
     expect(await outcome(() => h.engine.searchKeyword('contract terms', { ...CACHE, orFallback: true }))).toBe('skipped');
     expect(h.statements()).toBe(3);
     expect(await outcome(() => h.engine.searchKeyword('contract terms', CACHE))).toBe('ran');
+  });
+
+  test('the any-word fill (orFill) is cached apart from an ordinary search: its timeout never makes the next search skip its keyword statement', async () => {
+    const h = harness();
+    h.failNext(TIMEOUT);
+    expect(await outcome(() => h.engine.searchKeyword('contract terms', { ...CACHE, orFallback: true, orFill: true }))).toBe('57014');
+    h.failNext(null);
+    expect(await outcome(() => h.engine.searchKeyword('contract terms', CACHE))).toBe('ran');
+    expect(await outcome(() => h.engine.searchKeyword('contract terms', { ...CACHE, orFallback: true, orFill: true }))).toBe('skipped');
   });
 
   test('zero extra statements per search; one TTL read and one counter write per timeout', async () => {

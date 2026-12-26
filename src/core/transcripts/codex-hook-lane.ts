@@ -38,7 +38,9 @@ import { isPathContained } from '../path-confine.ts';
 import type { ConfineTranscriptResult, ParsedTranscript, ToolCallRecord } from './claude-code-jsonl.ts';
 import { capToolCallInput, TRANSCRIPT_HARD_CAP_BYTES, TRANSCRIPT_MAX_BYTES_DEFAULT } from './claude-code-jsonl.ts';
 import type { WindowTurn } from '../context/entity-salience.ts';
-import { isRepeatedCodexUserTurn, mapCodexLine } from './codex.ts';
+import { isRepeatedCodexUserTurn, mapCodexLine, type CodexUserLine } from './codex.ts';
+import { LibraryMarkTracker, withholdInput } from '../libraries/session-mark.ts';
+import { observeSkippedRange } from '../../libraries/transcript-side-reads.ts';
 
 /** Head window kept on over-budget reads: session_meta is byte 0 of a rollout
  * and carries the identity a pure tail read would lose (codex.ts rationale). */
@@ -113,9 +115,20 @@ export interface ParsedCodexTranscript extends ParsedTranscript {
  * documented accounting). Throws only on filesystem errors — callers confine
  * first and fail open.
  */
+/**
+ * #8016: Codex bookkeeping events that carry no turn but are expected in a
+ * session that opened and closed with no prompt. A named allowlist, so an
+ * unknown record type still reads as drift.
+ */
+const CODEX_BOOKKEEPING_EVENTS = new Set(['thread_settings_applied']);
+function isCodexBookkeeping(entry: unknown): boolean {
+  const e = entry as { type?: unknown; payload?: { type?: unknown } } | null;
+  return e?.type === 'event_msg' && typeof e.payload?.type === 'string' && CODEX_BOOKKEEPING_EVENTS.has(e.payload.type);
+}
+
 export function parseCodexHookTranscript(
   path: string,
-  opts: { maxBytes?: number; collectToolCalls?: boolean } = {},
+  opts: { maxBytes?: number; collectToolCalls?: boolean; checkSkippedForLibraries?: boolean } = {},
 ): ParsedCodexTranscript {
   // Same contract as parseTranscript's collectToolCalls: the data exists only
   // for the memorable receipt, so collection is OPT-IN — the session-end lane
@@ -123,8 +136,12 @@ export function parseCodexHookTranscript(
   const collectToolCalls = opts.collectToolCalls === true;
   const budget = Math.max(1, Math.floor(opts.maxBytes ?? TRANSCRIPT_MAX_BYTES_DEFAULT));
   const size = statSync(path).size;
+  const library = new LibraryMarkTracker();
   let raw: string;
   let bytesRead: number;
+  let headLines = -1;
+  let skippedFrom = 0;
+  let skippedTo = 0;
   if (size <= budget) {
     raw = readFileSync(path, 'utf8');
     bytesRead = size;
@@ -137,7 +154,11 @@ export function parseCodexHookTranscript(
       const hn = readSync(fd, hbuf, 0, head, 0);
       const tbuf = Buffer.alloc(tailBytes);
       const tn = readSync(fd, tbuf, 0, tailBytes, size - tailBytes);
-      raw = hbuf.subarray(0, hn).toString('utf8') + '\n' + tbuf.subarray(0, tn).toString('utf8');
+      const headText = hbuf.subarray(0, hn).toString('utf8');
+      headLines = headText.split('\n').length;
+      skippedFrom = hbuf.subarray(0, hn).lastIndexOf(0x0a) + 1; // re-read the line the head window cut
+      skippedTo = size - tailBytes;
+      raw = headText + '\n' + tbuf.subarray(0, tn).toString('utf8');
       bytesRead = hn + tn;
     } finally {
       closeSync(fd);
@@ -154,10 +175,14 @@ export function parseCodexHookTranscript(
   let parsedLines = 0;
   let skippedLines = 0;
   let headerLines = 0;
+  let previousUser: CodexUserLine | null = null;
 
-  for (const line of raw.split('\n')) {
+  for (const [i, line] of raw.split('\n').entries()) {
+    if (i === headLines && opts.checkSkippedForLibraries === true) observeSkippedRange(path, skippedFrom, skippedTo, library);
     const t = line.trim();
     if (!t) continue;
+    const lineBefore = previousUser;
+    previousUser = null;
     let entry: unknown;
     try {
       entry = JSON.parse(t);
@@ -166,6 +191,7 @@ export function parseCodexHookTranscript(
       continue;
     }
     parsedLines++;
+    library.observe(entry);
     const mapped = mapCodexLine(entry);
     switch (mapped.kind) {
       case 'session':
@@ -176,12 +202,13 @@ export function parseCodexHookTranscript(
         if (!cwd && mapped.cwd) cwd = mapped.cwd;
         break;
       case 'user':
-        if (isRepeatedCodexUserTurn(turns.at(-1), mapped.message.text)) break;
+        if (isRepeatedCodexUserTurn(lineBefore, mapped)) break;
+        previousUser = mapped;
         genuineUserTurnIndexes.push(turns.length);
         turns.push({ role: mapped.message.role, text: mapped.message.text });
         break;
       case 'assistant':
-        turns.push({ role: mapped.message.role, text: mapped.message.text });
+        turns.push(library.keep({ role: mapped.message.role, text: mapped.message.text }));
         break;
       case 'tool_call':
         // Stamped at the slot it precedes — the claude parser's semantics, so
@@ -191,7 +218,8 @@ export function parseCodexHookTranscript(
         if (collectToolCalls) {
           // Same per-string bound as the claude lane's record — one ceiling
           // for every harness, or the receipt-size cap only holds for one.
-          toolCalls.push({ name: mapped.name, input: capToolCallInput(mapped.input) });
+          const call = { name: mapped.name, input: capToolCallInput(mapped.input) };
+          toolCalls.push(library.marked && opts.checkSkippedForLibraries === true ? withholdInput(call) : call);
           toolCallTurnIndexes.push(turns.length);
         }
         break;
@@ -199,6 +227,7 @@ export function parseCodexHookTranscript(
         boundaryTurnIndexes.push(turns.length);
         break;
       case 'skip':
+        if (isCodexBookkeeping(entry)) headerLines++; // #8016: recognized, carries no turn
         break;
     }
   }
@@ -216,6 +245,7 @@ export function parseCodexHookTranscript(
     toolCallTurnIndexes,
     sessionId,
     cwd,
+    ...(library.marked ? { libraryMarked: true as const } : {}),
     recognizedOnly: parsedLines > 0 && skippedLines === 0 && headerLines === parsedLines,
   };
 }

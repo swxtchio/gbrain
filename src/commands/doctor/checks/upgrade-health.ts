@@ -10,13 +10,24 @@ import { existsSync, readFileSync } from 'fs';
 import type { BrainEngine } from '../../../core/engine.ts';
 import { gbrainPath } from '../../../core/config.ts';
 import { LATEST_VERSION } from '../../../core/migrate.ts';
-import { MINIMUM_BUN_VERSION, unsupportedBunMessage } from '../../../core/runtime-version.ts';
+import { MINIMUM_BUN_VERSION, SECURE_BUN_VERSION, bunVersionMeets, unsupportedBunMessage } from '../../../core/runtime-version.ts';
 import { isNewerVersion, isValidVersionString } from '../../../core/semver.ts';
 import type { SelfUpgradeAction } from '../../../core/self-upgrade.ts';
 import type { SelfUpgradeAuditEvent } from '../../../core/audit/self-upgrade-audit.ts';
+import { launcherName, type RestartPlan } from '../../../core/upgrade-restart.ts';
 import { VERSION as GBRAIN_BINARY_VERSION } from '../../../version.ts';
 import type { Check } from '../../doctor.ts';
-import { agentFix } from '../check-fix.ts';
+import { agentFix, doctorVerify } from '../check-fix.ts';
+import {
+  isMacOsVolumeCheckActive,
+  MACOS_REMOVABLE_VOLUME_TROUBLESHOOT_DOCS,
+  removableVolumeTccAction,
+  type ConfiguredLocalPath,
+  type MacOsVolumeProbeOpts,
+} from '../../../core/macos-removable-volume.ts';
+import { runtimeInstallRoot } from '../../../core/runtime-build.ts';
+import { cloneRecovery, unfinishedCloneUpgrade } from '../../upgrade-clone.ts';
+import { assessHostMacOsLaunchAgentUpgradeRisk } from '../../macos-removable-volume-host.ts';
 
 /**
  * #4517: is the latest upgrade-errors.jsonl record superseded? True when the
@@ -62,7 +73,7 @@ export function upgradeErrorResolved(
  * in ts order.
  */
 function heldAutoUpgrade(recent: SelfUpgradeAuditEvent[], runningVersion: string): SelfUpgradeAuditEvent | null {
-  const last = recent.filter((e) => e.channel === 'autopilot').at(-1);
+  const last = recent.filter((e) => e.channel === 'autopilot' && e.action !== 'restart_serve').at(-1);
   if (last?.action !== ('unsupported_runtime' satisfies SelfUpgradeAction) || !last.latest) return null;
   return isNewerVersion(runningVersion, last.latest) ? last : null;
 }
@@ -73,17 +84,28 @@ function heldAutoUpgrade(recent: SelfUpgradeAuditEvent[], runningVersion: string
  * and any recent failed auto-upgrade attempts. File-plane only (no DB) so it
  * runs on thin clients. Warn on a held auto-upgrade or recent failures,
  * otherwise ok.
+ *
+ * #8776: `restart` is the plan the next `gbrain upgrade` makes before it installs
+ * (commands/upgrade-restart.ts upgradeRestartReadiness), passed by the local
+ * doctor only, so a remote report never carries host processes. A manual step in
+ * it means that upgrade refuses: warn, naming each blocker (an autopilot started
+ * outside gbrain's service, a process from another install). A hand-off to an
+ * autopilot launcher and a second Bun global install the upgrade replaces are
+ * named in the message.
  */
-export function checkSelfUpgradeHealth(): Check {
+export function checkSelfUpgradeHealth(
+  restart?: RestartPlan | null,
+  opts?: { sourcePaths?: ReadonlyArray<ConfiguredLocalPath>; macOsVolumeProbe?: MacOsVolumeProbeOpts; remote?: boolean },
+): Check {
   try {
-    const { loadConfig } = require('../../../core/config.ts');
+    const { tryLoadConfig } = require('../../../cli/safe-config.ts');
     const {
       resolveSelfUpgradeMode,
       pendingUpgradeVersion,
     } = require('../../../core/self-upgrade.ts');
     const { readRecentSelfUpgrades } = require('../../../core/audit/self-upgrade-audit.ts');
 
-    const cfg = loadConfig();
+    const cfg = tryLoadConfig();
     const mode = resolveSelfUpgradeMode(cfg);
     if (mode === 'off') {
       return {
@@ -93,10 +115,37 @@ export function checkSelfUpgradeHealth(): Check {
       };
     }
 
+    // GBRA-224: the effective release channel and where it came from (env > self_upgrade.channel > default stable).
+    const { resolveReleaseChannel, invalidChannelMessage, readUpdateCache } = require('../../../core/self-upgrade.ts');
+    const resolution = resolveReleaseChannel(cfg);
+    if (!resolution.ok) {
+      return {
+        name: 'self_upgrade_health',
+        status: 'warn',
+        message: `${invalidChannelMessage(resolution)} Update checks are off until it is fixed (mode=${mode}).`,
+        fix: agentFix(['gbrain', 'config', 'get', 'self_upgrade.channel'], 'Read-only: shows the configured channel; set stable or alpha with gbrain config set self_upgrade.channel <name>.', 'self_upgrade_health'),
+      };
+    }
     const parts: string[] = [`mode=${mode}`];
+    if (resolution.source !== 'default') parts.push(`channel=${resolution.channel} (${resolution.source})`);
+    for (const step of restart?.steps ?? []) {
+      if (step.kind === 'handoff') parts.push(`upgrades restart ${step.role} pid ${step.pid} through ${launcherName(step.launcher, step.role)}`);
+      if (step.kind === 'service' && step.role === 'serve' && step.argv[0] === 'systemctl' && step.argv.at(-1) !== 'gbrain-serve.service') parts.push(`upgrades restart serve pid ${step.pids.join(', ')} with \`${step.argv.join(' ')}\``);
+      if (step.kind === 'replace_copy') parts.push(`pid ${step.pids.join(', ')} run${step.pids.length === 1 ? 's' : ''} from a second install at ${step.root} (${step.from ? `v${step.from}` : 'version unknown'}), which upgrades replace too`);
+    }
     // Shared stale/foreign-cache guard: only report an upgrade strictly newer
     // than the RUNNING binary (pendingUpgradeVersion owns the rule).
-    const pendingLatest = pendingUpgradeVersion(GBRAIN_BINARY_VERSION, Date.now());
+    const pendingLatest = pendingUpgradeVersion(GBRAIN_BINARY_VERSION, Date.now(), resolution.channel);
+    const stableError = readUpdateCache(resolution.channel)?.error;
+    if (stableError) {
+      const { stableFailureMessage, stableFailureFix } = require('../../../core/stable-channel.ts');
+      return {
+        name: 'self_upgrade_health',
+        status: 'warn',
+        message: `${stableError.code}: ${stableFailureMessage(stableError)} ${stableFailureFix(stableError, resolution)} (${parts.join('; ')}).`,
+        fix: agentFix(['gbrain', 'self-upgrade', '--check-only', '--json'], 'Read-only: looks up the stable channel again and reports the channel, its source and any error code.', 'self_upgrade_health', { docs: 'docs/guides/upgrades-auto-update.md#stable-channel-errors' }),
+      };
+    }
     if (pendingLatest) {
       parts.push(`update available: ${GBRAIN_BINARY_VERSION} -> ${pendingLatest} (run: gbrain self-upgrade)`);
     }
@@ -152,6 +201,55 @@ export function checkSelfUpgradeHealth(): Check {
       };
     }
 
+    const blockers = (restart?.manual ?? []).filter((m) => !(m.role === 'mcp' && m.argv[0] === 'kill'));
+    if (blockers.length) {
+      const autopilot = blockers.find((m) => m.role === 'autopilot' && m.argv[0] === 'gbrain');
+      return {
+        name: 'self_upgrade_health',
+        status: 'warn',
+        message: `gbrain upgrade refuses on this host: ${blockers.map((m) => m.instruction).join(' ')} (${parts.join('; ')}).`,
+        fix: autopilot
+          ? agentFix(['gbrain', 'autopilot', '--install'], 'Runs autopilot under launchd, systemd or a gbrain cron line, which every upgrade restarts; the launcher that starts it now has to be retired first.', 'self_upgrade_health', {
+            ask_user: true, docs: 'docs/guides/upgrades-auto-update.md#restart',
+            user_message: `autopilot pid ${autopilot.pid} was started outside gbrain's autopilot service, so gbrain upgrade refuses on this host. May I run gbrain autopilot --install, which runs autopilot under launchd, systemd or a gbrain cron line so upgrades restart it, after you retire whatever starts it now? If that launcher starts autopilot again within 5 minutes of it exiting, gbrain config set self_upgrade.autopilot_launcher external keeps it and lets upgrades hand autopilot to it instead.`,
+          })
+          : agentFix(['gbrain', 'upgrade', '--restart-only', '--dry-run', '--json'], 'Read-only: lists every gbrain process on this host with the restart each one needs and the steps the upgrade cannot take.', 'self_upgrade_health', { docs: 'docs/guides/upgrades-auto-update.md#restart' }),
+      };
+    }
+    const shouldProbeMacOs = !opts?.remote && (opts?.macOsVolumeProbe?.platform
+      ? opts.macOsVolumeProbe.platform === 'darwin'
+      : isMacOsVolumeCheckActive());
+    if (shouldProbeMacOs) {
+      const cfgPaths: ConfiguredLocalPath[] = [...(opts?.sourcePaths ?? [])];
+      const cfgRecord = cfg as Record<string, unknown> | null;
+      const syncRepoPath = (cfgRecord?.sync as { repo_path?: unknown } | undefined)?.repo_path;
+      if (typeof syncRepoPath === 'string' && !cfgPaths.some((p) => p.path === syncRepoPath)) cfgPaths.push({ path: syncRepoPath });
+      if (typeof cfgRecord?.database_path === 'string' && !cfgPaths.some((p) => p.path === cfgRecord.database_path)) {
+        cfgPaths.push({ path: cfgRecord.database_path });
+      }
+      const volumeRisk = assessHostMacOsLaunchAgentUpgradeRisk({ sourcePaths: cfgPaths, probe: opts?.macOsVolumeProbe });
+      if (volumeRisk) {
+        const meta = {
+          macos_removable_volume: {
+            kind: volumeRisk.kind,
+            install_method: volumeRisk.installMethod,
+            launch_agent_mode: volumeRisk.launchAgentMode,
+            paths: volumeRisk.removablePaths,
+          },
+        };
+        if (volumeRisk.kind === 'blocked') {
+          return {
+            name: 'self_upgrade_health',
+            status: 'fail',
+            message: `${volumeRisk.message} (${parts.join('; ')})`,
+            details: meta,
+            fix: removableVolumeTccAction({ docs: MACOS_REMOVABLE_VOLUME_TROUBLESHOOT_DOCS, verifyCheck: 'commit_notifier' }),
+          };
+        }
+        parts.push(`macOS removable-volume note: ${volumeRisk.message}`);
+        return { name: 'self_upgrade_health', status: 'ok', message: parts.join('; '), details: meta };
+      }
+    }
     return { name: 'self_upgrade_health', status: 'ok', message: parts.join('; ') };
   } catch (e) {
     return {
@@ -185,8 +283,12 @@ export function checkSelfUpgradeHealth(): Check {
  */
 export async function checkUpgradeErrors(
   engine: Pick<BrainEngine, 'getConfig'> | null,
+  root: string | null = runtimeInstallRoot(),
 ): Promise<Check | null> {
   try {
+    // #13327: a clone runs the new version before its packages are installed, so neither the version nor the schema resolves this.
+    const unfinished = root ? unfinishedCloneUpgrade(root) : null;
+    if (unfinished) return { name: 'upgrade_errors', status: 'warn', message: `The upgrade of the clone at ${root} from gbrain ${unfinished.from_version} did not get to its end. Recovery: ${cloneRecovery(root!)}` };
     const errPath = gbrainPath('upgrade-errors.jsonl');
     if (!existsSync(errPath)) return null;
     const lines = readFileSync(errPath, 'utf-8').split('\n').filter(l => l.trim());
@@ -223,10 +325,31 @@ export async function checkUpgradeErrors(
 /**
  * The running Bun against the supported floor. The CLI refuses to start below
  * it, so a local doctor normally reports ok; the fail row keeps the fix
- * command for any caller that reaches doctor on an older runtime.
+ * command for any caller that reaches doctor on an older runtime. A supported
+ * runtime below SECURE_BUN_VERSION warns (#7373; none today, as the floor is
+ * not below it, until a later Bun fix raises SECURE_BUN_VERSION): a standalone binary embeds
+ * the Bun it was built with, so its fix is a new gbrain binary, while a bun
+ * install runs on the user's Bun and `bun upgrade` fixes it.
  */
-export function checkBunRuntime(version = typeof Bun === 'undefined' ? '' : Bun.version): Check {
+export function checkBunRuntime(version = typeof Bun === 'undefined' ? '' : Bun.version, executable = process.execPath): Check {
   const refusal = unsupportedBunMessage(version);
   if (refusal) return { name: 'bun_runtime', status: 'fail', message: refusal.replaceAll('\n', ' ') };
-  return { name: 'bun_runtime', status: 'ok', message: `Bun ${version} (minimum ${MINIMUM_BUN_VERSION})` };
+  if (bunVersionMeets(version, SECURE_BUN_VERSION)) return { name: 'bun_runtime', status: 'ok', message: `Bun ${version} (minimum ${MINIMUM_BUN_VERSION})` };
+  const standalone = !/^bun(-[\w.-]+)?(\.exe)?$/i.test(executable.split(/[\\/]/).pop() ?? '');
+  return {
+    name: 'bun_runtime',
+    status: 'warn',
+    message: `Bun ${version} carries the Brotli decoder flaw CVE-2026-111497, fixed in Bun ${SECURE_BUN_VERSION} (reachable through fetch() with Content-Encoding: br and the decompression APIs). `
+      + (standalone
+        ? 'This gbrain binary embeds that Bun: install the latest gbrain binary (`gbrain upgrade`), then restart GBrain services. Upgrading a separately installed bun does not change it.'
+        : 'Run `bun upgrade`, then restart GBrain services.'),
+    fix: {
+      argv: standalone ? ['gbrain', 'upgrade'] : ['bun', 'upgrade'],
+      consent: [],
+      actor: 'user',
+      why: `Bun ${SECURE_BUN_VERSION} carries the Brotli fix for CVE-2026-111497; GBrain services pick it up on restart.`,
+      verify: doctorVerify('bun_runtime'),
+      requires_exclusive: false,
+    },
+  };
 }

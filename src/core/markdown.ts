@@ -1,5 +1,4 @@
-import { dataFrontmatter as matter, FrontmatterLanguageError } from './data-frontmatter.ts';
-import { load as yamlLoad } from 'js-yaml';
+import { dataFrontmatter as matter, FRONTMATTER_CLOSE_RE, FrontmatterLanguageError, loadBoundedYaml as yamlLoad, YamlAliasBoundError } from './data-frontmatter.ts';
 import type { Page, PageType } from './types.ts';
 import { resolveSlugForPath, slugifyPath } from './sync.ts';
 import {
@@ -7,6 +6,7 @@ import {
   RECOVERY_VERSION, type FrontmatterRecovery, type RecoveryKind,
 } from './frontmatter-recovery.ts';
 import { findLineOutsideFencedCode } from './fence-scan.ts';
+import { tagLengthHold } from './tag-limit.ts';
 
 export {
   recoverFrontmatter, RECOVERY_VERSION, PROTECTED_FRONTMATTER_KEYS, IDENTITY_FRONTMATTER_KEYS,
@@ -31,6 +31,7 @@ export interface ParseValidationError {
   recoverable?: boolean;
   /** YAML_PARSE only: what ingestion changed to read it; content-free, so it can be recorded as provenance. */
   recovery?: Array<{ kind: RecoveryKind; key: string; line: number; recovery_version: number }>;
+  /** YAML_PARSE only: a bound this release refuses on purpose, not a reading it cannot make. */ intended?: IntendedRefusal;
 }
 
 export type ParseWarningCode = 'FRONTMATTER_RECOVERED' | 'FRONTMATTER_COMMENT_VALUE';
@@ -124,15 +125,21 @@ export function coerceFrontmatterString(v: unknown): string {
  * i.e. where the body starts and where a body-only editor may safely operate
  * without ever touching frontmatter bytes.
  *
- * Fence semantics mirror collectValidationErrors exactly (the canonical
- * definition): leading blank lines are allowed before the opener, fences are
- * matched with trim() so CRLF line endings (`---\r`) count. Returns 0 when the
- * file has no frontmatter at all (first non-empty line is not `---`) — there
+ * The opener is the first non-empty line, matched with trim() against
+ * FRONTMATTER_OPEN_RE (`---`, or `---yaml`/`---yml`/`---json`, which
+ * parseDataFrontmatter also reads as frontmatter); leading blank lines are
+ * allowed before it. The closing fence is found exactly as
+ * parseDataFrontmatter finds it (FRONTMATTER_CLOSE_RE): `---` at column 0 with
+ * only blanks after it, so an indented `---` inside a YAML block scalar never
+ * closes the block and CRLF endings (`---\r`) still do. Returns 0 when the
+ * file has no frontmatter at all (first non-empty line is not an opener) — there
  * is no fence to protect, the whole file is body. Returns 0 for an UNCLOSED
  * fence too; callers that must not edit such files should pre-validate with
  * parseMarkdown({validate:true}) and treat MISSING_CLOSE as a blocker (the
  * backlinks fixer does).
  */
+const FRONTMATTER_OPEN_RE = /^---(?:\s*(?:yaml|yml|json))?\s*$/i;
+
 export function frontmatterBodyOffset(content: string): number {
   const lines = content.split('\n');
 
@@ -144,18 +151,11 @@ export function frontmatterBodyOffset(content: string): number {
     offset += lines[i].length + 1;
   }
   if (i >= lines.length) return 0; // empty / whitespace-only file
-  if (lines[i].trim() !== '---') return 0; // no frontmatter
+  if (!FRONTMATTER_OPEN_RE.test(lines[i].trim())) return 0; // no frontmatter
 
   offset += lines[i].length + 1; // consume the opening fence line
-  for (i = i + 1; i < lines.length; i++) {
-    const isLast = i === lines.length - 1;
-    const lineLen = lines[i].length + (isLast ? 0 : 1);
-    offset += lineLen;
-    if (lines[i].trim() === '---') {
-      return Math.min(offset, content.length);
-    }
-  }
-  return 0; // unclosed fence — no safe body offset
+  const closing = FRONTMATTER_CLOSE_RE.exec(content.slice(offset));
+  return closing ? offset + closing.index + closing[0].length : 0; // 0: unclosed fence, no safe body offset
 }
 
 /**
@@ -506,14 +506,17 @@ export function resolveParsedSubtype(
  * file and keeps going instead of failing the whole sync. Defined once here;
  * managed and legacy sync, import and `validate --importable` share it.
  */
-export const HOLD_CODES = ['invalid_frontmatter', 'frontmatter_slug_conflict', 'file_too_large', 'rename_held', 'parser_regression'] as const;
+export const HOLD_CODES = ['invalid_frontmatter', 'frontmatter_slug_conflict', 'file_too_large', 'rename_held', 'parser_regression', 'tag_too_long', 'slug_too_long'] as const;
 export type HoldCode = typeof HOLD_CODES[number];
 export const INVALID_FRONTMATTER_REASONS = ['yaml_parse', 'needs_interpretation', 'ambiguous_identity_key', 'ambiguous_protected_key'] as const;
 export type InvalidFrontmatterReason = typeof INVALID_FRONTMATTER_REASONS[number];
+/** Refusals a release makes on purpose (`yaml_alias_limit`: #7018's alias bound): validated older bytes they refuse are held alone, never a parser regression (sync-screen.ts). */
+export type IntendedRefusal = 'yaml_alias_limit';
 
 export interface ContentHold {
   code: HoldCode;
   reason?: InvalidFrontmatterReason;
+  /** A refusal this release makes on purpose; structured, never read from the message. */ intended?: IntendedRefusal;
   key?: string;
   line?: number;
   /** Safe to persist and show remotely: names the key, line and cause, never a frontmatter value. */
@@ -562,6 +565,8 @@ export function classifyImportHold(parsed: ParsedMarkdown, ctx: {
   /** The sync exemption: a page keeping its recorded origin keeps its declared slug. */
   slugExempt?: (declared: string) => boolean;
   slugConflictMessage?: (found: string, expected: string) => string;
+  /** #10080: the screen admits a new page, so a slug over 255 characters (which no later operation names) is held. */
+  createsPage?: boolean;
 } = {}): ContentHold | null {
   const size = ctx.byteLength !== undefined && ctx.maxBytes !== undefined ? contentSizeHold(ctx.byteLength, ctx.maxBytes, ctx.codeFile) : null;
   if (size) return size;
@@ -579,7 +584,7 @@ export function classifyImportHold(parsed: ParsedMarkdown, ctx: {
       : reason === 'ambiguous_identity_key' ? `ambiguous identity key "${key}"${where}`
       : reason === 'needs_interpretation' ? `key "${key}"${where} ${step!.kind === 'dup' ? 'appears more than once' : step!.kind === 'fold' ? 'continues on unquoted lines' : 'opens [ or { without closing it'}`
       : `${(yaml?.message ?? '').replace(/^YAML parse failed:\s*/, '') || 'malformed YAML'}${key ? ` (key "${key}")` : ''}`;
-    return { code: 'invalid_frontmatter', reason, ...(key ? { key } : {}), ...(line !== undefined ? { line } : {}),
+    return { code: 'invalid_frontmatter', reason, ...(key ? { key } : {}), ...(line !== undefined ? { line } : {}), ...(yaml?.intended ? { intended: yaml.intended } : {}),
       message: `Invalid YAML frontmatter: ${detail}. ${HOLD_GUIDANCE[reason]}` };
   }
   const expected = ctx.expectedSlug;
@@ -587,7 +592,9 @@ export function classifyImportHold(parsed: ParsedMarkdown, ctx: {
     return { code: 'frontmatter_slug_conflict', key: 'slug',
       message: ctx.slugConflictMessage?.(parsed.slug, expected) ?? `Frontmatter slug "${parsed.slug}" does not match path-derived slug "${expected}".` };
   }
-  return null;
+  const slug = ctx.createsPage ? parsed.slug || expected : null;
+  if (slug && slug.length > 255) return { code: 'slug_too_long', key: 'slug', message: `The page slug is ${slug.length} characters; a slug can be at most 255, so the page was not written. Shorten the file's path (or its slug: line), then write the page again.` };
+  return tagLengthHold(parsed.tags);
 }
 
 /** The NULL_BYTES finding for the first NUL on 1-based `line`. */
@@ -600,7 +607,7 @@ export function validatorFrontmatterFence(lines: readonly string[]): { firstNonE
   let firstNonEmpty = 0;
   while (firstNonEmpty < lines.length && lines[firstNonEmpty]!.trim().length === 0) firstNonEmpty++;
   if (firstNonEmpty === lines.length) return { firstNonEmpty: -1, opens: false, closeLine: -1 };
-  const opens = /^---(?:\s*(?:yaml|yml|json))?\s*$/i.test(lines[firstNonEmpty]!.trim());
+  const opens = FRONTMATTER_OPEN_RE.test(lines[firstNonEmpty]!.trim());
   let closeLine = firstNonEmpty + 1;
   while (opens && closeLine < lines.length && lines[closeLine]!.trim() !== '---') closeLine++;
   return { firstNonEmpty, opens, closeLine: opens && closeLine < lines.length ? closeLine : -1 };
@@ -756,6 +763,7 @@ function collectValidationErrors(
       line: ctx.recovery?.line ?? (recoverable ? ctx.recovered[0]!.line : located?.line) ?? firstNonEmpty + 1,
       recoverable,
       ...(recoverable ? { recovery: ctx.recovered.map(step => ({ kind: step.kind, key: step.key, line: step.line, recovery_version: RECOVERY_VERSION })) } : {}),
+      ...(located?.intended ? { intended: located.intended } : {}),
     });
   }
 
@@ -816,15 +824,15 @@ export function yamlBlockError(block: string): Error | null {
   }
 }
 
-/** Where js-yaml refuses a raw block: its reason phrase and the file line and column. */
-function yamlFailureLocation(block: string, lineOffset: number): { reason: string; line: number; column: number } | null {
+/** Where js-yaml refuses a raw block: its reason phrase and the file line and column, and whether the refusal is the alias bound. */
+function yamlFailureLocation(block: string, lineOffset: number): { reason: string; line: number; column: number; intended?: IntendedRefusal } | null {
   try {
     yamlLoad(block);
     return null;
   } catch (e) {
     const err = e as { reason?: string; mark?: { line?: number; column?: number } };
     if (typeof err.mark?.line !== 'number') return null;
-    return { reason: err.reason ?? 'malformed YAML', line: lineOffset + err.mark.line + 1, column: (err.mark.column ?? 0) + 1 };
+    return { reason: err.reason ?? 'malformed YAML', line: lineOffset + err.mark.line + 1, column: (err.mark.column ?? 0) + 1, ...(e instanceof YamlAliasBoundError ? { intended: 'yaml_alias_limit' as const } : {}) };
   }
 }
 
@@ -1003,6 +1011,9 @@ export function bareTimelineSectionLine(raw: string, datedBullets: number): 'end
   return 'other';
 }
 
+/** #7738: a timeline-less body whose own dated '## Timeline …' section the bare-section fallback would split off; it ends with an empty sentinel. */
+export const needsEmptyTimelineSentinel = (body: string): boolean => { const lines = body.split('\n'); return findTimelineSplitIndex(lines) === -1 && findBareTimelineSection(lines) !== null; };
+
 /**
  * Serialize a page back to markdown format.
  * Produces: frontmatter + compiled_truth + --- + timeline
@@ -1025,10 +1036,8 @@ export function serializeMarkdown(
 
   const yamlContent = matter.stringify('', fullFrontmatter).trim();
 
-  let body = compiled_truth;
-  if (timeline) {
-    body += '\n\n<!-- timeline -->\n\n' + timeline;
-  }
+  const body = compiled_truth
+    + (timeline ? '\n\n<!-- timeline -->\n\n' + timeline : needsEmptyTimelineSentinel(compiled_truth) ? '\n\n<!-- timeline -->' : '');
 
   return yamlContent + '\n\n' + body + '\n';
 }
@@ -1229,13 +1238,11 @@ function inferTypeWithPrefixes(
  * mistaken for the page title.
  */
 function inferTitleFromBody(body: string): string {
-  let inFence = false;
+  let open: string | null = null;
   for (const raw of body.split('\n')) {
-    if (FENCE_TOGGLE_RE.test(raw)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+    if (open !== null) { if (m && m[1]![0] === open[0] && m[1]!.length >= open.length && /^[ \t]*$/.test(m[2]!)) open = null; continue; }
+    if (m && (m[1]![0] !== '`' || !m[2]!.includes('`')) && !/[\r\u2028\u2029]/.test(m[2]!)) { open = m[1]!; continue; }
     const title = h1TitleLineValue(raw);
     if (title !== null) return title;
   }
@@ -1443,16 +1450,15 @@ export function sourceGitScope(localPath: string): string[] | null {
   }
 }
 
-export function resolveSourceLocalFilePath(
-  localPath: string,
-  rawSourcePath: string | null | undefined,
-  pageSlug?: string | null,
-  slugRootMode?: 'git-root' | 'source-root',
-  gitScope?: string[] | null,
-): string | null {
+export function resolveSourceLocalFilePath(localPath: string, rawSourcePath: string | null | undefined, pageSlug?: string | null, slugRootMode?: 'git-root' | 'source-root', gitScope?: string[] | null): string | null {
+  return rawSourcePath && /\.mdx?$/i.test(rawSourcePath.trim()) ? resolveRecordedSourceFilePath(localPath, rawSourcePath, pageSlug, slugRootMode, gitScope) : null;
+}
+/** #7736: `resolveSourceLocalFilePath` for a recorded path of any extension (a code or image page records its own file, `decisions.json`):
+ * the same placement, or null when the path cannot name a file inside the source (absolute, `..`, NUL, empty). */
+export function resolveRecordedSourceFilePath(localPath: string, rawSourcePath: string | null | undefined, pageSlug?: string | null, slugRootMode?: 'git-root' | 'source-root', gitScope?: string[] | null): string | null {
   if (!rawSourcePath) return null;
   const value = rawSourcePath.trim();
-  if (!value || value.includes('\0') || !/\.mdx?$/i.test(value)) return null;
+  if (!value || value.includes('\0')) return null;
   if (isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value)) return null;
   const sourceSegments = splitLocalPathSegments(value);
   if (sourceSegments.length === 0 || sourceSegments.some(segment => segment === '..')) return null;
