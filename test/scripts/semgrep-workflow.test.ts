@@ -45,7 +45,7 @@ describe('.github/workflows/semgrep.yml contract', () => {
     expect(workflow.name).toBe('Semgrep');
     expect(workflow.permissions).toEqual({ contents: 'read' });
     expect(workflow.on?.pull_request).toEqual({ branches: ['master'] });
-    expect(workflow.on?.schedule).toEqual([{ cron: '30 7 * * 1' }]);
+    expect(workflow.on?.schedule).toBeUndefined();
     expect(Object.prototype.hasOwnProperty.call(workflow.on ?? {}, 'workflow_dispatch')).toBe(true);
 
     expect(workflow.env?.SEMGREP_VERSION).toBe('1.170.0');

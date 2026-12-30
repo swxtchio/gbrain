@@ -27,8 +27,6 @@ on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened, labeled]
-  schedule:
-    - cron: '41 8 * * *'
   workflow_dispatch:
     inputs:
       pages:

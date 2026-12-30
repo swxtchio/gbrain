@@ -103,8 +103,6 @@ on:
       - 'test/persistence-worktree-refresh.test.ts'
       - 'test/persistence-worktree-refresh-restart.test.ts'
       - 'test/pending-import-async-git-7436.test.ts'
-  schedule:
-    - cron: '40 9 * * *'  # nightly, 09:40 UTC
   workflow_dispatch:
 
 permissions:

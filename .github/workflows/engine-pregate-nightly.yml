@@ -18,8 +18,6 @@ name: Engine pre-gate nightly
 # embedding cache kept between nights. No secret is read.
 
 on:
-  schedule:
-    - cron: '41 8 * * *'
   # A pull request that changes the pre-gate itself runs it, so a change is checked on a GitHub runner before it
   # merges (workflow_dispatch only works once this file is on master). No other pull request runs it.
   pull_request:
