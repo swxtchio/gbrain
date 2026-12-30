@@ -50,8 +50,6 @@ on:
         type: choice
         options: [none, corrupt-after-upgrade]
         default: none
-  schedule:
-    - cron: '41 6 * * *'
   pull_request:
     paths:
       - 'src/schema.sql'

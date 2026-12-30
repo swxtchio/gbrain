@@ -18,8 +18,8 @@ const starts = (job: Job, event_name: string, labels: string[] = []) => runInNew
 }, { timeout: 100 }) as boolean;
 
 describe('macos-validation.yml: which events start the macOS jobs', () => {
-  test('the nightly, a dispatch and a labelled pull request run both jobs; an unlabelled pull request runs none, and no push starts the workflow', () => {
-    expect(Object.keys(workflow.on).sort()).toEqual(['pull_request', 'schedule', 'workflow_dispatch']);
+  test('a dispatch and a labelled pull request run both jobs; an unlabelled pull request runs none, and no push starts the workflow', () => {
+    expect(Object.keys(workflow.on).sort()).toEqual(['pull_request', 'workflow_dispatch']);
     expect(Object.keys(workflow.jobs)).toEqual(['macos-26', 'typecheck']);
     for (const job of Object.values(workflow.jobs)) {
       expect(job.needs).toBeUndefined();
